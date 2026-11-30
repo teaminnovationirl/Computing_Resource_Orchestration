@@ -7,7 +7,7 @@ with their own input, and Python ML/DL jobs from a Colab-style notebook on CPU
 or GPU, all competing for limited CPU, RAM and GPU memory. The clients are the
 browser version (desktop and phone) and two Windows programs (client and
 server), as docs/PRODUCT_SPEC.md defines. One FastAPI process with four engine
-modules, one PostgreSQL 16 database of 15 tables, one Docker container per job
+modules, one PostgreSQL 16 database of 16 tables, one Docker container per job
 under cgroups v2.
 
 Read before writing code, in this order:
@@ -21,7 +21,7 @@ Read before writing code, in this order:
 ## Engines and table ownership
 | Engine        | Package            | Writes only                                         |
 |---------------|--------------------|-----------------------------------------------------|
-| E1 execution  | app/e1_execution   | attempts, problems, test_cases, test_results        |
+| E1 execution  | app/e1_execution   | attempts, problems, problem_tags, test_cases, test_results |
 | E2 scheduling | app/e2_scheduling  | jobs, workload_types, lab_sessions                  |
 | E3 allocation | app/e3_allocation  | resources, allocations, allocation_items, allocation_audit |
 | E4 monitoring | app/e4_monitoring  | users, login_sessions, worker_liveness              |

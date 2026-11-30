@@ -1,12 +1,15 @@
-"""Request checks of submit() (plan 8.1 with D-76, D-79, D-90, D-96 and D-154). No database; the only file read
-is the source it is given, a chunk at a time.
+"""Request checks of submit() (plan 8.1 with D-76, D-79, D-90, D-154, and PRODUCT_SPEC sections 7 and 12 with
+D-163, D-165, D-166 and D-193). No database; the only file read is the source it is given, a chunk at a time, and a
+Run's inputs are sized, never read.
 
 validate() checks the fields in this order and raises ApiError(400, error, field) at the first that
-fails: workload_type, problem_id, lab_session_id, time_limit_s, ram_mib, vram_mib, cpu_millicores,
-stdin, source_name, source. stdin is cheap to check, so it comes before the file is read (D-129);
-source_name comes before source because the name decides how the file is read. Error texts never
-repeat what the user sent. The upper bounds come from Refs, which submit() reads from the database for
-every request; the caps on the source come from Config.
+fails: workload_type, problem_id, lab_session_id, the inputs (their count, then input_<k> and sample_<k>
+for each), ml_profile, source_name, the derived limit's guard (problem_id), time_limit_s, ram_mib,
+vram_mib, cpu_millicores, source. The inputs are counted before any is looked at; source_name comes
+before the vector fields because the language picks a Run's profile and every derived time limit, and
+before source because the name decides how the file is read (D-193). Error texts never repeat what the
+user sent. The upper bounds come from Refs, which submit() reads from the database for every request,
+and from the profiles of Config.
 """
 from __future__ import annotations
 
@@ -23,21 +26,29 @@ from pathlib import Path
 from typing import Any, BinaryIO, Final, Literal, cast
 
 from app.common.errors import ApiError
-from app.common.types import SubmitRequest
+from app.common.types import RunInput, SubmitRequest, Vector
 from app.config import Config
 
 FileName = Literal["prog.c", "prog.cpp", "Main.java", "prog.py", "payload.zip"]
 
 ML: Final = "python_ml"
-CODE_RUN: Final = "code_run"  # a practice run (D-96): one run with the user's stdin, no problem, no verdict
-STDIN_MAX_BYTES: Final = 1 << 20  # 1 MiB, a proposal (D-96)
-INPUT_FILE: Final = "input.txt"  # a practice run's stdin, stored beside the source (D-96)
+CODE_EVAL: Final = "code_eval"  # a Submit (PRODUCT_SPEC section 7): every hidden case
+CODE_RUN: Final = "code_run"    # a Run (section 7, D-163): up to RUN_MAX_INPUTS inputs, output and sample verdicts
+INPUTS_FOLDER: Final = "inputs"      # a Run's payload: inputs/<k>.in for k = 1 to n, beside the source (D-194)
+INPUTS_LIST: Final = "inputs.json"   # [{"k": 1, "sample": 2}, ...], sample null for a custom input
+SAMPLES_MAX: Final = 5  # samples a problem may have (section 6, proposal)
 TIME_MIN_S: Final = 1
 RAM_MIN_MIB: Final = 64          # context §12 and the jobs CHECK
 VRAM_MIN_MIB: Final = 0
 CPU_MIN_MILLICORES: Final = 100  # plan 8.1 (proposal)
 # The extension (after the last dot, lower case only) picks the stored name (D-76).
 CODE_FILES: Final[dict[str, FileName]] = {"c": "prog.c", "cpp": "prog.cpp", "java": "Main.java", "py": "prog.py"}
+# E1's time factors and compile steps (judge.py's LANGUAGES and main_check_command, D-85, D-146), copied since no
+# engine imports another; tests/e2/test_profiles.py compares the copies. They derive every code job's time limit.
+TIME_FACTOR: Final[dict[str, int]] = {"prog.c": 1, "prog.cpp": 1, "Main.java": 2, "prog.py": 3}
+COMPILE_STEPS: Final[dict[str, int]] = {"prog.c": 1, "prog.cpp": 1, "Main.java": 2, "prog.py": 1}
+RUN_PROFILES: Final[dict[str, str]] = {"prog.c": "run_profile_c", "prog.cpp": "run_profile_cpp",
+                                       "Main.java": "run_profile_java", "prog.py": "run_profile_py"}
 ML_FILES: Final[dict[str, FileName]] = {"py": "prog.py", "zip": "payload.zip"}
 UTF8_FILES: Final = frozenset({"prog.c", "prog.cpp", "prog.py"})  # Main.java: extension and size only
 UTF8_CHUNK: Final = 1 << 20
@@ -68,6 +79,7 @@ _ZIP64_END: Final = b"PK\x06\x06"  # the signature of the zip64 end record
 _ZIP64_END_BYTES: Final = 56 + 20  # the zip64 end record and its locator
 _RECORD_BYTES: Final = 46  # of a directory record, before its name, extra fields and comment
 _RECORD_LENGTHS: Final = struct.Struct("<28x3H")  # the lengths of those three, in the record
+_LOCAL_HEADER_BYTES: Final = 30  # the fixed part of a local file header, which E1 reads at every file's offset
 _FIELD: Final = struct.Struct("<2xH")  # the header of one extra field: its number and the length of its data
 
 
@@ -103,10 +115,18 @@ class Session:
 
 
 @dataclass(frozen=True)
+class Problem:
+    """The problem a request names: its per-case limit, its memory limit (a Submit's ram_mib) and its cases."""
+    time_limit_ms: int
+    memory_limit_mib: int
+    cases: int
+
+
+@dataclass(frozen=True)
 class Refs:
     """What validate() needs from the database, read in one transaction by submit()."""
     types: Mapping[str, WorkloadType]  # every workload_types row by type_code
-    problem_found: bool                # the integer problem_id names a problem
+    problem: Problem | None            # the integer problem_id's problem; None when there is none
     session: Session | None            # the integer lab_session_id's session; None when there is none
     cpu_max: int                       # total - reserved of the cpu row
     ram_max: int                       # total - reserved of the ram row
@@ -115,31 +135,86 @@ class Refs:
 
 @dataclass(frozen=True)
 class Accepted:
+    """What the job gets: its class, its stored file name, and the vector and time limit it is inserted with."""
     need_class: int
     file_name: FileName
+    vector: Vector
+    time_limit_s: int
+
+
+@dataclass(frozen=True)
+class _Profile:
+    vector: Vector
+    time_limit_s: int
 
 
 def validate(req: SubmitRequest, source: object, refs: Refs, config: Config) -> Accepted:
-    """Accepted(need_class, file_name) for a request that passes every rule, or ApiError(400, error,
-    field) naming the first field that does not. source is the path of the spooled upload (D-90), read
-    only once every other field has passed; any value that is not a Path is refused. need_class is 1 for
-    an open exam session and the workload type's default otherwise; the user's role is never read
-    (FR-01)."""
+    """Accepted for a request that passes every rule, or ApiError(400, error, field) naming the first field that
+    does not. source is the path of the spooled upload (D-90), read only once every other field has passed; any
+    value that is not a Path is refused. need_class is 1 for an open exam session and the workload type's default
+    otherwise; the user's role is never read (FR-01).
+
+    code_eval, code_run and python_ml have a profile (PRODUCT_SPEC section 12, D-165): a vector field not sent
+    takes the profile's value, and one sent must lie between today's minimum and the profile's. Every value, the
+    profile's included, must then fit this server: cpu, ram and vram the allocatable maxima, time_limit_s the type's
+    maximum (D-195). The benchmark types send all four, each within today's bounds."""
     type_code, workload = _workload_type(req.workload_type, refs)
-    _problem(type_code, req.problem_id, refs)
+    problem = _problem(type_code, req.problem_id, refs)
     session = _session(req.lab_session_id, refs)
-    _in_range("time_limit_s", req.time_limit_s, TIME_MIN_S, workload.max_time_limit_s, f"maximum for {type_code}")
-    _in_range("ram_mib", req.ram_mib, RAM_MIN_MIB, refs.ram_max, "allocatable maximum")
-    if refs.vram_max == 0:
-        _in_range("vram_mib", req.vram_mib, VRAM_MIN_MIB, 0, "", text="must be 0 (this host has no GPU)")
-    else:
-        _in_range("vram_mib", req.vram_mib, VRAM_MIN_MIB, refs.vram_max, "allocatable maximum of the largest GPU")
-    _in_range("cpu_millicores", req.cpu_millicores, CPU_MIN_MILLICORES, refs.cpu_max, "allocatable maximum")
-    _stdin(type_code, req.stdin)
+    inputs = _inputs(type_code, req.inputs, problem, config)
+    gpu = _ml_profile(type_code, req.ml_profile, refs)
     file_name = _file_name(type_code, req.source_name)
+    profile = _profile(type_code, file_name, problem, inputs, gpu, config)
+    if profile is not None and problem is not None and profile.time_limit_s > workload.max_time_limit_s:
+        raise _bad("problem_id", f"has limits above the maximum for {type_code}")  # the guard of D-201
+    why = None if profile is None else f"the profile for {type_code}"
+    time_limit_s = _resolve("time_limit_s", req.time_limit_s, TIME_MIN_S,
+                            None if profile is None else profile.time_limit_s, why,
+                            workload.max_time_limit_s, f"maximum for {type_code}")
+    ram_mib = _resolve("ram_mib", req.ram_mib, RAM_MIN_MIB, None if profile is None else profile.vector.ram_mib, why,
+                       refs.ram_max, "allocatable maximum")
+    vram_mib = _resolve("vram_mib", req.vram_mib, VRAM_MIN_MIB, None if profile is None else profile.vector.vram_mib,
+                        why, refs.vram_max, "allocatable maximum of the largest GPU",
+                        text="must be 0 (this host has no GPU)" if refs.vram_max == 0 else None)
+    cpu = _resolve("cpu_millicores", req.cpu_millicores, CPU_MIN_MILLICORES,
+                   None if profile is None else profile.vector.cpu_millicores, why, refs.cpu_max, "allocatable maximum")
     _source(source, file_name, type_code == ML, config)
     need_class = 1 if session is not None and session.kind == "exam" else workload.default_need_class
-    return Accepted(need_class, file_name)
+    return Accepted(need_class, file_name, Vector(cpu, ram_mib, vram_mib), time_limit_s)
+
+
+def derived_time_limit_s(file_name: str, inputs: int, per_input_ms: int, config: Config) -> int:
+    """PRODUCT_SPEC section 12 (D-166), in integer milliseconds: ceil(steps x COMPILE_TIMEOUT_S + inputs x the
+    per-input limit x the language's factor + EXEC_ALLOWANCE_S x (steps + inputs)) + 2, where steps is 2 for Java
+    (javac and the check that class Main runs) and 1 otherwise."""
+    steps = COMPILE_STEPS[file_name]
+    total_ms = (steps * _ms(config.compile_timeout_s) + inputs * per_input_ms * TIME_FACTOR[file_name]
+                + _ms(config.exec_allowance_s) * (steps + inputs))
+    return -(-total_ms // 1000) + 2
+
+
+def _ms(seconds: float) -> int:
+    return round(seconds * 1000)
+
+
+def _profile(type_code: str, file_name: FileName, problem: Problem | None, inputs: int, gpu: bool,
+             config: Config) -> _Profile | None:
+    """The profile of section 12, None for a benchmark type. A Submit gets JUDGE_CPU_MILLICORES and its problem's
+    memory, a Run its language's profile, both a derived time limit over every case or input (a Run without inputs
+    runs once, D-194); python_ml the CPU or the GPU profile."""
+    if type_code == CODE_EVAL:
+        if problem is None:
+            raise RuntimeError("a code_eval without its problem reached _profile(): _problem() refuses it")
+        return _Profile(Vector(config.judge_cpu_millicores, problem.memory_limit_mib, 0),
+                        derived_time_limit_s(file_name, problem.cases, problem.time_limit_ms, config))
+    if type_code == CODE_RUN:
+        cpu, ram = config.profile(RUN_PROFILES[file_name])
+        per_input_ms = problem.time_limit_ms if problem is not None else _ms(config.playground_input_s)
+        return _Profile(Vector(cpu, ram, 0), derived_time_limit_s(file_name, max(inputs, 1), per_input_ms, config))
+    if type_code == ML:
+        cpu, ram, vram, time_limit_s = config.profile("ml_profile_gpu" if gpu else "ml_profile_cpu")
+        return _Profile(Vector(cpu, ram, vram), time_limit_s)
+    return None
 
 
 def _bad(field: str, error: str) -> ApiError:
@@ -155,17 +230,21 @@ def _workload_type(value: object, refs: Refs) -> tuple[str, WorkloadType]:
     return value, workload
 
 
-def _problem(type_code: str, value: object, refs: Refs) -> None:
-    if type_code != "code_eval":
+def _problem(type_code: str, value: object, refs: Refs) -> Problem | None:
+    """Required for code_eval, optional for code_run (a Run inside a problem, D-163), empty for every other type."""
+    if type_code not in (CODE_EVAL, CODE_RUN):
         if value is not None:
             raise _bad("problem_id", f"must be empty for {type_code}")
-        return
+        return None
     if value is None:
-        raise _bad("problem_id", "is required for code_eval")
+        if type_code == CODE_EVAL:
+            raise _bad("problem_id", "is required for code_eval")
+        return None
     if type(value) is not int:
         raise _bad("problem_id", "must be an integer")
-    if not refs.problem_found:
+    if refs.problem is None:
         raise _bad("problem_id", "does not exist")
+    return refs.problem
 
 
 def _session(value: object, refs: Refs) -> Session | None:
@@ -180,14 +259,26 @@ def _session(value: object, refs: Refs) -> Session | None:
     return refs.session
 
 
-def _in_range(field: str, value: object, low: int, high: int, why: str, text: str | None = None) -> None:
-    """An int, never a bool or a float (integer units only, invariant 7), from low to high."""
-    if value is None:
-        raise _bad(field, "is required")
-    if type(value) is not int:
+def _resolve(field: str, sent: object, low: int, profile: int | None, profile_why: str | None, most: int,
+             most_why: str, text: str | None = None) -> int:
+    """The value field gets. Not sent: the profile's, or "is required" without one. Sent: an int, never a bool or a
+    float (integer units only, invariant 7), from low to the profile's value, or to most without a profile. Either
+    way the value must then lie from low to most, the server's bound, so a profile larger than this server is
+    refused here rather than queued for a job that could never be admitted (D-195); text replaces that error."""
+    if sent is None:
+        if profile is None:
+            raise _bad(field, "is required")
+        value = profile
+    elif type(sent) is not int:
         raise _bad(field, "must be an integer")
-    if not low <= value <= high:
-        raise _bad(field, text or f"must be {low} to {high} ({why})")
+    else:
+        value = sent
+        if profile is not None and not low <= value <= profile:
+            span = f"{low}" if profile == low else f"{low} to {profile}"
+            raise _bad(field, f"must be {span} ({profile_why})")
+    if not low <= value <= most:
+        raise _bad(field, text or f"must be {low} to {most} ({most_why})")
+    return value
 
 
 def _file_name(type_code: str, name: object) -> FileName:
@@ -201,18 +292,48 @@ def _file_name(type_code: str, name: object) -> FileName:
     return found
 
 
-def _stdin(type_code: str, value: object) -> None:
-    """A practice run's input (D-96): None or b"" is no input (an empty field is one not given, D-79);
-    anything else is for code_run only, must be bytes and holds at most STDIN_MAX_BYTES. The input is never
-    repeated in an error or a log line."""
-    if value is None or value == b"":
-        return
+def _inputs(type_code: str, inputs: object, problem: Problem | None, config: Config) -> int:
+    """How many inputs a Run has (section 7, D-163, D-194): code_run only, a tuple of at most RUN_MAX_INPUTS, counted
+    before any is looked at; then every item's shape (a RunInput with a Path) before any file is sized, so no path a
+    caller passed unchecked is ever looked at; then each file at most STDIN_MAX_BYTES, sized and never read, with an
+    optional sample number from 1 to SAMPLES_MAX inside a problem. Fields input_<k> and sample_<k> as the API names
+    them, k from 1; anything but a tuple is refused as inputs (code review of E2-7)."""
+    if not isinstance(inputs, tuple):
+        raise _bad("inputs", "must be a list of files")
+    items = cast(tuple[object, ...], inputs)
+    if not items:
+        return 0
     if type_code != CODE_RUN:
-        raise _bad("stdin", f"must be empty for {type_code}")
-    if type(value) is not bytes:
-        raise _bad("stdin", "must be bytes")
-    if len(value) > STDIN_MAX_BYTES:
-        raise _bad("stdin", f"must be at most {STDIN_MAX_BYTES} bytes")
+        raise _bad("input_1", f"must be empty for {type_code}")
+    if len(items) > config.run_max_inputs:
+        raise _bad("inputs", f"must be at most {config.run_max_inputs} files")
+    for k, item in enumerate(items, start=1):
+        if not isinstance(item, RunInput) or not isinstance(item.path, Path):
+            raise _bad(f"input_{k}", "must be a file")
+    for k, item in enumerate(cast(tuple[RunInput, ...], items), start=1):
+        if item.path.stat().st_size > config.stdin_max_bytes:
+            raise _bad(f"input_{k}", f"must be at most {config.stdin_max_bytes} bytes")
+        if item.sample is None:
+            continue
+        if problem is None:
+            raise _bad(f"sample_{k}", "must be empty without a problem")
+        if type(item.sample) is not int or not 1 <= item.sample <= SAMPLES_MAX:
+            raise _bad(f"sample_{k}", f"must be 1 to {SAMPLES_MAX}")
+    return len(items)
+
+
+def _ml_profile(type_code: str, value: object, refs: Refs) -> bool:
+    """True for python_ml's GPU profile. ml_profile is cpu or gpu, for python_ml only; absent is the CPU profile
+    until X-7's import scan chooses (D-197); gpu needs a GPU row (section 12)."""
+    if value is None or value == "":
+        return False
+    if type_code != ML:
+        raise _bad("ml_profile", f"must be empty for {type_code}")
+    if value not in ("cpu", "gpu"):
+        raise _bad("ml_profile", "must be cpu or gpu")
+    if value == "gpu" and refs.vram_max == 0:
+        raise _bad("ml_profile", "must be cpu (this host has no GPU)")
+    return value == "gpu"
 
 
 def _source(source: object, file_name: FileName, ml: bool, config: Config) -> None:
@@ -347,6 +468,9 @@ def _entries(entries: Sequence[zipfile.ZipInfo], archive_bytes: int, config: Con
         if entry.header_offset in offsets:
             raise _bad("source", "must not name one member twice")
         offsets.add(entry.header_offset)
+        # E1 reads a file's local header at its offset: none fits below 0 or in the last 29 bytes (D-198)
+        if not entry.filename.endswith("/") and not 0 <= entry.header_offset <= archive_bytes - _LOCAL_HEADER_BYTES:
+            raise _bad("source", "must be a zip archive that can be unpacked")
         if len(entry.orig_filename.encode()) > ZIP_MAX_NAME_BYTES:  # the name before a NUL cut it short
             raise _bad("source", "must not contain a name too long to store")
         names.add(entry.filename)

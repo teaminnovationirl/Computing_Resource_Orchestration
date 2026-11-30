@@ -12,8 +12,8 @@ from typing import Any, Literal
 
 from app.common.db import assert_outside_tx
 from app.common.ports import Engines, install
-from app.common.types import (AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released, Snapshot,
-                              SubmitRequest, SubmitResult, User, Vector)
+from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
+                              Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 def s0_free() -> Snapshot:
     """The free capacity of the S0 seed, a fresh copy each time (its gpu_free dict is mutable)."""
@@ -63,6 +63,7 @@ class StubE2(_Recorder):
         self.requeue_result = True
         self.cancel_result = True
         self.queue: list[QueueEntry] = []
+        self.admission = AdmissionState(False, None, "fcfs", None, None, None)
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
         self._record("submit", user, req, source)
@@ -95,6 +96,10 @@ class StubE2(_Recorder):
         self._record("queue_view")
         with self._lock:
             return list(self.queue)
+
+    def admission_state(self) -> AdmissionState:
+        self._record("admission_state")
+        return self.admission
 
 
 class StubE3(_Recorder):
