@@ -29,12 +29,12 @@ from psycopg import errors
 
 from app.common.db import Engine, Tx, in_transaction, tx
 from app.common.errors import ApiError
-from app.common.types import QueueEntry, SubmitRequest, SubmitResult, User, Vector
+from app.common.types import QueueEntry, RunInput, SubmitRequest, SubmitResult, User, Vector
 from app.config import Config
 from app.e2_scheduling import E2Service, service, validation
-from app.e2_scheduling.validation import Accepted, Refs, Session, WorkloadType, validate
+from app.e2_scheduling.validation import Accepted, Problem, Refs, Session, WorkloadType, validate
 from scripts.capacity import Row, apply
-from tests.helpers import TempDb, assert_invariants, link_folder, spooled, zip_of
+from tests.helpers import TempDb, assert_invariants, link_folder, make_user, spooled, zip_of
 
 Spool = Callable[[bytes], Path]
 
@@ -44,14 +44,20 @@ CPP_SOURCE = b"#include <iostream>\nint main() { std::cout << 42 << '\\n'; }\n"
 JAVA_SOURCE = b'public class Main { public static void main(String[] a) { System.out.println(42); } }\n'
 PY_SOURCE = "print('r\u00e9sultat', 42)\n".encode()
 NOT_UTF8 = b"int main(void) { return 0; } /* \xff\xfe */\n"
-SAMPLE = SubmitRequest("code_eval", 1000, 512, 0, 5, problem_id=12, lab_session_id=7, source_name="prog.c")
-ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip")
+# E2-7: a Submit's ram_mib is at most its problem's memory_limit_mib (256 for problem 12), and python_ml asks
+# for VRAM only with the GPU profile (PRODUCT_SPEC section 12, D-165). The benchmark types keep explicit vectors.
+SAMPLE = SubmitRequest("code_eval", 1000, 256, 0, 5, problem_id=12, lab_session_id=7, source_name="prog.c")
+ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip", ml_profile="gpu")
 ML_PY = dataclasses.replace(ML, source_name="train.py")
+ML_VECTOR = Vector(2000, 4096, 1024)
 RUN = SubmitRequest("code_run", 1000, 512, 0, 10, source_name="main.py")
-TYPES = {"code_eval": WorkloadType(2, 60), "code_run": WorkloadType(3, 10), "cpu_bound": WorkloadType(3, 600),
+CPU_BOUND = SubmitRequest("cpu_bound", 1000, 512, 0, 5, source_name="prog.c")
+GPU_BOUND = dataclasses.replace(CPU_BOUND, workload_type="gpu_bound")
+TYPES = {"code_eval": WorkloadType(2, 300), "code_run": WorkloadType(3, 300), "cpu_bound": WorkloadType(3, 600),
          "mem_bound": WorkloadType(3, 600), "gpu_bound": WorkloadType(3, 1800), "mixed": WorkloadType(3, 600),
          "python_ml": WorkloadType(3, 3600)}
-S0 = Refs(types=TYPES, problem_found=True, session=Session("exam", True), cpu_max=28800, ram_max=117964,
+PROBLEM_12 = Problem(time_limit_ms=1000, memory_limit_mib=256, cases=10)
+S0 = Refs(types=TYPES, problem=PROBLEM_12, session=Session("exam", True), cpu_max=28800, ram_max=117964,
           vram_max=14745)
 DEFAULTS = Config()
 CODE_TYPES = ["code_eval", "code_run", "cpu_bound", "mem_bound", "gpu_bound", "mixed"]
@@ -90,16 +96,18 @@ def refusal(req: SubmitRequest, source: Any, refs: Refs = S0, config: Config = D
 # ---- validate() alone -------------------------------------------------------------------------------
 
 def test_the_section_12_sample_is_accepted_with_need_class_1(spool: Spool):
-    assert validate(SAMPLE, spool(C_SOURCE), S0, DEFAULTS) == Accepted(1, "prog.c")
+    assert validate(SAMPLE, spool(C_SOURCE), S0, DEFAULTS) == Accepted(1, "prog.c", Vector(1000, 256, 0), 5)
 
 
-@pytest.mark.parametrize(("field", "error"), [
-    ("workload_type", "is required"), ("problem_id", "is required for code_eval"), ("time_limit_s", "is required"),
-    ("ram_mib", "is required"), ("vram_mib", "is required"), ("cpu_millicores", "is required"),
-    ("source_name", "is required")])
-def test_a_missing_field_is_named(spool: Spool, field: str, error: str):
-    """Catches a missing field that crashes (a TypeError, so a 500) or is reported under another name."""
-    assert refusal(change(**{field: None}), spool(C_SOURCE)) == (field, error)
+@pytest.mark.parametrize(("field", "error", "base"), [
+    ("workload_type", "is required", SAMPLE), ("problem_id", "is required for code_eval", SAMPLE),
+    ("time_limit_s", "is required", CPU_BOUND), ("ram_mib", "is required", CPU_BOUND),
+    ("vram_mib", "is required", CPU_BOUND), ("cpu_millicores", "is required", CPU_BOUND),
+    ("source_name", "is required", SAMPLE)])
+def test_a_missing_field_is_named(spool: Spool, field: str, error: str, base: SubmitRequest):
+    """Catches a missing field that crashes (a TypeError, so a 500) or is reported under another name. The vector is
+    asked of a benchmark type: code_eval, code_run and python_ml take a missing one from their profile (D-165)."""
+    assert refusal(change(base, **{field: None}), spool(C_SOURCE)) == (field, error)
 
 
 def test_an_empty_name_or_a_missing_source_is_named(spool: Spool):
@@ -128,18 +136,26 @@ def test_text_and_file_fields_refuse_other_types(spool: Spool):
 
 
 EDGES = [
-    # field, request, lowest and highest accepted values, error one past either edge
-    ("time_limit_s", SAMPLE, 1, 60, "must be 1 to 60 (maximum for code_eval)"),
-    ("time_limit_s", ML_PY, 1, 3600, "must be 1 to 3600 (maximum for python_ml)"),
-    ("time_limit_s", RUN, 1, 10, "must be 1 to 10 (maximum for code_run)"),
-    ("ram_mib", SAMPLE, 64, 117964, "must be 64 to 117964 (allocatable maximum)"),
-    ("vram_mib", SAMPLE, 0, 14745, "must be 0 to 14745 (allocatable maximum of the largest GPU)"),
-    ("cpu_millicores", SAMPLE, 100, 28800, "must be 100 to 28800 (allocatable maximum)"),
+    # field, request, lowest and highest accepted values, error one past either edge. A benchmark type is bounded by
+    # its type's maximum and the allocatable maxima; code_eval, code_run and python_ml by their profile (D-165, D-166):
+    # problem 12 in C derives 28 s, a playground Python Run of one input 28 s, and the GPU profile is 1,800 s.
+    ("time_limit_s", CPU_BOUND, 1, 600, "must be 1 to 600 (maximum for cpu_bound)"),
+    ("time_limit_s", GPU_BOUND, 1, 1800, "must be 1 to 1800 (maximum for gpu_bound)"),
+    ("time_limit_s", SAMPLE, 1, 28, "must be 1 to 28 (the profile for code_eval)"),
+    ("time_limit_s", ML_PY, 1, 1800, "must be 1 to 1800 (the profile for python_ml)"),
+    ("time_limit_s", RUN, 1, 28, "must be 1 to 28 (the profile for code_run)"),
+    ("ram_mib", CPU_BOUND, 64, 117964, "must be 64 to 117964 (allocatable maximum)"),
+    ("vram_mib", CPU_BOUND, 0, 14745, "must be 0 to 14745 (allocatable maximum of the largest GPU)"),
+    ("cpu_millicores", CPU_BOUND, 100, 28800, "must be 100 to 28800 (allocatable maximum)"),
+    ("ram_mib", SAMPLE, 64, 256, "must be 64 to 256 (the profile for code_eval)"),
+    ("vram_mib", SAMPLE, 0, 0, "must be 0 (the profile for code_eval)"),
+    ("cpu_millicores", SAMPLE, 100, 1000, "must be 100 to 1000 (the profile for code_eval)"),
 ]
 
 
 @pytest.mark.parametrize(("field", "base", "low", "high", "error"), EDGES,
-                         ids=["time code_eval", "time python_ml", "time code_run", "ram", "vram", "cpu"])
+                         ids=["time cpu_bound", "time gpu_bound", "time code_eval", "time python_ml", "time code_run",
+                              "ram", "vram", "cpu", "ram code_eval", "vram code_eval", "cpu code_eval"])
 def test_both_edges_of_every_range(spool: Spool, field: str, base: SubmitRequest, low: int, high: int, error: str):
     """Catches < written for <= (or the reverse) at either end, a bound taken from the wrong type or
     row, and a huge integer that overflows instead of being refused."""
@@ -153,28 +169,35 @@ def test_both_edges_of_every_range(spool: Spool, field: str, base: SubmitRequest
 def test_vram_must_be_0_when_the_host_has_no_gpu(spool: Spool):
     no_gpu = dataclasses.replace(S0, vram_max=0)
     source = spool(C_SOURCE)
-    assert validate(SAMPLE, source, no_gpu, DEFAULTS) == Accepted(1, "prog.c")
-    assert refusal(change(vram_mib=1), source, refs=no_gpu) == ("vram_mib", "must be 0 (this host has no GPU)")
+    assert validate(SAMPLE, source, no_gpu, DEFAULTS) == Accepted(1, "prog.c", Vector(1000, 256, 0), 5)
+    assert refusal(change(CPU_BOUND, vram_mib=1), source, refs=no_gpu) == (
+        "vram_mib", "must be 0 (this host has no GPU)")
 
 
 def test_the_first_failing_field_is_reported_in_plan_order(spool: Spool):
     """Catches checks run in another order: every field starts bad, and each fix moves the 400 on to
-    the next field of plan 8.1, then stdin, a cheap check made before the file is read (D-129), and
-    source_name and then source last (D-79)."""
+    the next field of plan 8.1 as D-193 orders them: the inputs and ml_profile, cheap checks made before
+    the file is read, then source_name, which the profiles' vector fields need, and source last."""
     req = SubmitRequest("no_such_type", 99, 63, -1, 0, problem_id=999, lab_session_id=8, source_name="prog.h",
-                        stdin=b"7\n")
-    refs = dataclasses.replace(S0, problem_found=False, session=Session("lab", False))
+                        inputs=(RunInput(spool(b"7\n")),), ml_profile="gpu")
+    refs = dataclasses.replace(S0, problem=None, session=Session("lab", False))
     source = spool(b"")
     seen: list[str | None] = []
-    for _ in range(10):
+    for _ in range(11):
         field, _error = refusal(req, source, refs)
         seen.append(field)
         if field == "workload_type":
             req = change(req, workload_type="code_eval")
         elif field == "problem_id":
-            refs = dataclasses.replace(refs, problem_found=True)
+            refs = dataclasses.replace(refs, problem=PROBLEM_12)
         elif field == "lab_session_id":
             refs = dataclasses.replace(refs, session=Session("lab", True))
+        elif field == "input_1":
+            req = change(req, inputs=())
+        elif field == "ml_profile":
+            req = change(req, ml_profile=None)
+        elif field == "source_name":
+            req = change(req, source_name="prog.c")
         elif field == "time_limit_s":
             req = change(req, time_limit_s=5)
         elif field == "ram_mib":
@@ -183,23 +206,19 @@ def test_the_first_failing_field_is_reported_in_plan_order(spool: Spool):
             req = change(req, vram_mib=0)
         elif field == "cpu_millicores":
             req = change(req, cpu_millicores=100)
-        elif field == "stdin":
-            req = change(req, stdin=None)
-        elif field == "source_name":
-            req = change(req, source_name="prog.c")
         else:
             source = spool(C_SOURCE)
-    assert seen == ["workload_type", "problem_id", "lab_session_id", "time_limit_s", "ram_mib", "vram_mib",
-                    "cpu_millicores", "stdin", "source_name", "source"]
-    assert validate(req, source, refs, DEFAULTS) == Accepted(2, "prog.c")
+    assert seen == ["workload_type", "problem_id", "lab_session_id", "input_1", "ml_profile", "source_name",
+                    "time_limit_s", "ram_mib", "vram_mib", "cpu_millicores", "source"]
+    assert validate(req, source, refs, DEFAULTS) == Accepted(2, "prog.c", Vector(100, 64, 0), 5)
 
 
 def test_problem_id_is_required_for_code_eval_and_empty_for_every_other_type(spool: Spool):
     source = spool(C_SOURCE)
-    assert refusal(SAMPLE, source, refs=dataclasses.replace(S0, problem_found=False)) == (
+    assert refusal(SAMPLE, source, refs=dataclasses.replace(S0, problem=None)) == (
         "problem_id", "does not exist")
     cpu = change(workload_type="cpu_bound", problem_id=None, lab_session_id=None)
-    assert validate(cpu, source, S0, DEFAULTS) == Accepted(3, "prog.c")
+    assert validate(cpu, source, S0, DEFAULTS) == Accepted(3, "prog.c", Vector(1000, 256, 0), 5)
     assert refusal(change(cpu, problem_id=12), source) == ("problem_id", "must be empty for cpu_bound")
     assert refusal(change(ML, problem_id=12), spool(ML_ZIP)) == ("problem_id", "must be empty for python_ml")
 
@@ -241,8 +260,8 @@ def test_code_types_take_c_cpp_java_and_py_in_lower_case_only(spool: Spool, type
 
 def test_python_ml_takes_py_and_zip_only(spool: Spool):
     archive = spool(ML_ZIP)
-    assert validate(ML_PY, spool(PY_SOURCE), S0, DEFAULTS) == Accepted(3, "prog.py")
-    assert validate(ML, archive, S0, DEFAULTS) == Accepted(3, "payload.zip")
+    assert validate(ML_PY, spool(PY_SOURCE), S0, DEFAULTS) == Accepted(3, "prog.py", ML_VECTOR, 600)
+    assert validate(ML, archive, S0, DEFAULTS) == Accepted(3, "payload.zip", ML_VECTOR, 600)
     for name in ["prog.c", "x.cpp", "Main.java", "model.ZIP", "train.PY", "model.tar.gz", "model"]:
         assert refusal(change(ML, source_name=name), archive) == ("source_name", "must end in .py or .zip")
 
@@ -278,7 +297,7 @@ def test_a_large_utf8_source_is_accepted_whatever_falls_on_a_chunk_boundary(spoo
     so one of them straddles every boundary at a power of two."""
     big = ("\u20ac" * 700_000).encode()
     assert len(big) == 2_100_000
-    assert validate(ML_PY, spool(big), S0, DEFAULTS) == Accepted(3, "prog.py")
+    assert validate(ML_PY, spool(big), S0, DEFAULTS) == Accepted(3, "prog.py", ML_VECTOR, 600)
     assert refusal(ML_PY, spool(big + b"\xe2\x82")) == ("source", "must be UTF-8 text")
 
 
@@ -318,7 +337,7 @@ def test_a_unicode_path_field_cannot_hide_an_unsafe_name(spool: Spool, extracted
     assert entry.orig_filename == "ok.txt"
     assert (entry.filename != "ok.txt") == (sys.version_info >= (3, 12))
     if entry.filename == "ok.txt":
-        assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip")
+        assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip", ML_VECTOR, 600)
     else:
         assert refusal(ML, spool(data)) == ("source", error)
 
@@ -344,7 +363,7 @@ def test_zip_caps_come_from_config(spool: Spool):
     entries unpack to: 3 entries and 100 declared bytes pass, one more of either fails."""
     caps = Config(python_ml_max_entries=3, python_ml_unzipped_max_bytes=100)
     three = zip_of({"main.py": b"x" * 50, "a.csv": b"x" * 25, "b.csv": b"x" * 25})
-    assert validate(ML, spool(three), S0, caps) == Accepted(3, "payload.zip")
+    assert validate(ML, spool(three), S0, caps) == Accepted(3, "payload.zip", ML_VECTOR, 600)
     four = zip_of({"main.py": b"x", "a": b"x", "b": b"x", "c": b"x"})
     assert refusal(ML, spool(four), config=caps) == ("source", "must have at most 3 entries")
     over = zip_of({"main.py": b"x" * 50, "a.csv": b"x" * 51}, compression=zipfile.ZIP_DEFLATED)
@@ -399,7 +418,7 @@ def test_a_zip_stored_as_the_last_entry_adds_no_count(spool: Spool, monkeypatch:
             m.setattr(zipfile, "ZIP_FILECOUNT_LIMIT", 0)
         data = zip_of({"main.py": b"print(1)\n", "data.npz": inner})
     assert data.count(b"PK\x01\x02") == 3 and (b"PK\x06\x06" in data) == zip64  # the inner record and the two
-    assert validate(ML, spool(data), S0, Config(python_ml_max_entries=2)) == Accepted(3, "payload.zip")
+    assert validate(ML, spool(data), S0, Config(python_ml_max_entries=2)) == Accepted(3, "payload.zip", ML_VECTOR, 600)
 
 
 def test_a_zip64_archive_larger_than_the_end_copy_is_accepted(spool: Spool, monkeypatch: pytest.MonkeyPatch):
@@ -414,7 +433,7 @@ def test_a_zip64_archive_larger_than_the_end_copy_is_accepted(spool: Spool, monk
         data = zip_of({"main.py": b"print(1)\n", "weights.bin": bytes(300_000)})
     assert b"PK\x06\x06" in data and b"PK\x06\x07" in data  # a zip64 end record and its locator
     assert len(data) > 131072
-    assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip")
+    assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip", ML_VECTOR, 600)
 
 
 def test_the_end_record_reader_finds_the_archive_at_its_file_offsets(spool: Spool, monkeypatch: pytest.MonkeyPatch):
@@ -431,7 +450,7 @@ def test_the_end_record_reader_finds_the_archive_at_its_file_offsets(spool: Spoo
         return real(copy)
 
     monkeypatch.setattr(validation, "_END_RECORD", reader)
-    assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip")
+    assert validate(ML, spool(data), S0, DEFAULTS) == Accepted(3, "payload.zip", ML_VECTOR, 600)
     assert seen == [b"PK\x05\x06"]
 
 
@@ -467,9 +486,9 @@ def counts() -> tuple[int, int]:
     return row[0], row[1]
 
 
-def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Path) -> tuple[str | None, str]:
+def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Path, user: User = STUDENT) -> tuple[str | None, str]:
     with pytest.raises(ApiError) as caught:
-        e2.submit(STUDENT, req, source)
+        e2.submit(user, req, source)
     assert caught.value.status == 400
     return caught.value.field, caught.value.error
 
@@ -490,7 +509,7 @@ def test_the_section_12_sample_queues_job_1042_with_its_payload_history_and_even
     COMMIT (the stub hub refuses a push inside a transaction) or with an at other than submitted_at."""
     assert e2.submit(STUDENT, SAMPLE, spool(C_SOURCE)) == SubmitResult(1042, "queued", 1)
     *row, payload_path, submitted_at = job_row(1042)
-    assert row == ["01FE24BCS901", "code_eval", 7, 12, 1000, 512, 0, 5, 1, "queued", 0]
+    assert row == ["01FE24BCS901", "code_eval", 7, 12, 1000, 256, 0, 5, 1, "queued", 0]
     assert re.fullmatch(r"payloads/[0-9a-f]{32}", payload_path)
     assert files_under(tmp_path) == {f"{payload_path}/prog.c"}
     assert (tmp_path / payload_path / "prog.c").read_bytes() == C_SOURCE
@@ -522,7 +541,7 @@ def test_a_committed_submit_is_queued_after_commit_and_before_its_job_state_even
     assert e2.submit(STUDENT, SAMPLE, spool(C_SOURCE)) == SubmitResult(1042, "queued", 1)
     assert seen == [("push", False), ("publish", True)]
     submitted_at = job_row(1042)[12]
-    assert e2.queue.in_fifo_order() == [QueueEntry(1042, "01FE24BCS901", 1, submitted_at, Vector(1000, 512, 0))]
+    assert e2.queue.in_fifo_order() == [QueueEntry(1042, "01FE24BCS901", 1, submitted_at, Vector(1000, 256, 0))]
     assert e2.queue._lock is e2.lock                         # E2's one lock (D-104), not a second one
     assert_invariants(settled=True)
 
@@ -530,8 +549,9 @@ def test_a_committed_submit_is_queued_after_commit_and_before_its_job_state_even
 def test_the_bounds_follow_the_capacity_loaded_in_resources(e2: E2Service, seeded: TempDb, spool: Spool):
     """Catches S0's maxima written into the code or read once at start-up (SUMMARY gotcha): on S0 RAM
     stops at 117,964 MiB with the §12 text; after capacity.apply of a 4-core, 8 GiB host with no GPU,
-    the same E2Service stops at 3,600 millicores and 7,372 MiB, and VRAM must be 0."""
-    req = change(lab_session_id=None)
+    the same E2Service stops at 3,600 millicores and 7,372 MiB, and VRAM must be 0. A benchmark type sends its
+    vector; a profile larger than the server is test_profiles.py's (D-195)."""
+    req = CPU_BOUND
     e2.submit(STUDENT, change(req, ram_mib=117964), spool(C_SOURCE))
     assert refused_by_submit(e2, change(req, ram_mib=117965), spool(C_SOURCE)) == (
         "ram_mib", "must be 64 to 117964 (allocatable maximum)")
@@ -560,7 +580,9 @@ def test_need_class_comes_from_the_session_and_the_type_never_from_the_role(e2: 
              (change(cpu, lab_session_id=None), C_SOURCE, 3), (change(ML_PY, lab_session_id=7), PY_SOURCE, 1),
              (ML_PY, PY_SOURCE, 3)]
     for req, source, expected in cases:
-        result = e2.submit(user, req, spool(source))
+        # a student has one active Submit and one python_ml job at a time (section 15): one student per case
+        submitter = User(make_user("student"), "student") if user.role == "student" else user
+        result = e2.submit(submitter, req, spool(source))
         assert (result.need_class, job_row(result.job_id)[8]) == (expected, expected)
     assert_invariants(settled=True)
 
@@ -577,9 +599,9 @@ def test_every_refusal_writes_no_job_no_folder_and_no_event(e2: E2Service, seede
              (change(lab_session_id=closed), C_SOURCE, ("lab_session_id", "is not open")),
              (change(lab_session_id=future), C_SOURCE, ("lab_session_id", "is not open")),
              (change(lab_session_id=999999), C_SOURCE, ("lab_session_id", "does not exist")),
-             (change(time_limit_s=61), C_SOURCE, ("time_limit_s", "must be 1 to 60 (maximum for code_eval)")),
-             (change(vram_mib=14746), C_SOURCE, ("vram_mib", "must be 0 to 14745 (allocatable maximum of the "
-                                                 "largest GPU)")),
+             (change(CPU_BOUND, time_limit_s=601), C_SOURCE, ("time_limit_s", "must be 1 to 600 (maximum for cpu_bound)")),
+             (change(CPU_BOUND, vram_mib=14746), C_SOURCE, ("vram_mib", "must be 0 to 14745 (allocatable maximum of "
+                                                            "the largest GPU)")),
              (change(source_name="prog.C"), C_SOURCE, ("source_name", CODE_EXTENSIONS)),
              (SAMPLE, NOT_UTF8, ("source", "must be UTF-8 text")),
              (ML, zip_of({"main.py": b"1", "../evil.py": b"1"}), ("source", "must not contain a '..' part")),
@@ -713,7 +735,9 @@ def test_the_need_class_is_fixed_when_the_request_is_read(e2: E2Service, seeded:
         patch.setattr(E2Service, "_write_payload", close_then_write)
         result = e2.submit(STUDENT, SAMPLE, spool(C_SOURCE))
     assert (result.need_class, job_row(result.job_id)[8]) == (1, 1)
-    assert refused_by_submit(e2, SAMPLE, spool(C_SOURCE)) == ("lab_session_id", "is not open")
+    # another student: STUDENT's active Submit would answer 409 before the session is read (section 15)
+    assert refused_by_submit(e2, SAMPLE, spool(C_SOURCE), User("01FE24BCS902", "student")) == (
+        "lab_session_id", "is not open")
     assert_invariants(settled=True)
 
 
@@ -721,8 +745,9 @@ def test_the_log_names_the_job_and_the_refusal_but_never_the_file_name(e2: E2Ser
                                                                        json_log: Path, spool: Spool):
     """Catches a log line missing a field an operator needs, and the raw file name written to the log,
     which D-76 forbids: only the stored name (prog.c) may appear."""
-    result = e2.submit(STUDENT, change(source_name="..\\top secret plan.c"), spool(C_SOURCE))
+    # the refusal first: once STUDENT's Submit is active, a second one answers 409 before its name is read
     assert refused_by_submit(e2, change(source_name="../../still secret.h"), spool(C_SOURCE))[0] == "source_name"
+    result = e2.submit(STUDENT, change(source_name="..\\top secret plan.c"), spool(C_SOURCE))
     assert "secret" not in json_log.read_text(encoding="utf-8")
     assert [(line["job_id"], line["user_id"], line["type_code"], line["need_class"], line["file"])
             for line in logged(json_log, "submit")] == [(result.job_id, "01FE24BCS901", "code_eval", 1, "prog.c")]
@@ -773,8 +798,8 @@ def test_each_language_is_stored_under_its_fixed_name_byte_for_byte(e2: E2Servic
              (change(source_name="solution.cpp"), CPP_SOURCE, "prog.cpp"),
              (change(source_name="solve.py"), PY_SOURCE, "prog.py"),
              (ML, ML_ZIP, "payload.zip"), (ML_PY, PY_SOURCE, "prog.py")]
-    for req, source, stored in cases:
-        folder = tmp_path / job_row(e2.submit(STUDENT, req, spool(source)).job_id)[11]
+    for req, source, stored in cases:  # one student each: one active Submit and python_ml job a student
+        folder = tmp_path / job_row(e2.submit(User(make_user("student"), "student"), req, spool(source)).job_id)[11]
         assert [path.name for path in folder.iterdir()] == [stored]
         assert (folder / stored).read_bytes() == source
     assert_invariants(settled=True)
@@ -804,16 +829,18 @@ def test_two_concurrent_submits_get_distinct_job_ids_and_folders(e2: E2Service, 
     (a Barrier), 100 times; every job gets its own id, history row and payload folder, and the queue holds
     all of them in the database's (submitted_at, job_id) order, whichever INSERT commits first."""
     results: list[SubmitResult] = []
+    # two students each time: one student's second Submit would answer 409 (section 15, test_student_limits.py)
+    students = [User(make_user("student"), "student") for _ in range(2 * RUNS)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        for _ in range(RUNS):
+        for run in range(RUNS):
             barrier = threading.Barrier(2)
 
-            def submit_now(barrier: threading.Barrier = barrier) -> SubmitResult:
+            def submit_now(user: User, barrier: threading.Barrier = barrier) -> SubmitResult:
                 source = spool(C_SOURCE)
                 barrier.wait(timeout=30)
-                return e2.submit(STUDENT, SAMPLE, source)
+                return e2.submit(user, SAMPLE, source)
 
-            futures = [pool.submit(submit_now) for _ in range(2)]
+            futures = [pool.submit(submit_now, students[2 * run + i]) for i in range(2)]
             results += [future.result(timeout=60) for future in futures]
     assert len({result.job_id for result in results}) == 2 * RUNS
     assert counts() == (2 * RUNS, 2 * RUNS)

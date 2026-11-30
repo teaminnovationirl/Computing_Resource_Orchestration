@@ -3,21 +3,26 @@ admission cycle run_cycle() with capacity_changed() (E2-3, plan 8.3, D-116 to D-
 cancel_queued, pause and resume, set_policy, rebuild, the resync and queue_view (E2-4, plan 8.4, D-121 to
 D-127), all on one E2Service.
 
-submit() checks that its source is a plain file directly in DATA_DIR/spool (D-90), reads what
-validation needs in one transaction, validates, moves the upload into DATA_DIR/payloads/<uuid4 hex>/
-(with input.txt for a practice run, D-96) and inserts the queued job in a second tx("E2"). The state
-trigger writes the first history row; the queue push, the job_state event and the wake of the
-admission loop happen only after COMMIT (invariant 3).
+submit() checks that its source and a Run's inputs are plain files directly in DATA_DIR/spool (D-90), reads
+what validation needs and the student's active jobs in one transaction (a 409 at once, PRODUCT_SPEC section 15),
+validates, moves the upload into DATA_DIR/payloads/<uuid4 hex>/ (with inputs/ and inputs.json for a Run, D-194),
+waits for E2's lock at most SUBMIT_LOCK_WAIT_S (else 503), and in a second tx("E2") checks the active jobs again,
+cancels the student's queued Runs for a Submit and inserts the queued job (D-195). The state trigger writes the
+history rows; the queue changes, the job_state events and the wake of the admission loop happen only after COMMIT
+(invariant 3).
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import stat
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -28,12 +33,13 @@ from app.common.db import Tx, assert_outside_tx, retrying, tx
 from app.common.errors import ApiError, IllegalTransition, NotFound
 from app.common.logging import log
 from app.common.ports import engines
-from app.common.types import Committed, QueueEntry, Refused, Snapshot, SubmitRequest, SubmitResult, User, Vector
+from app.common.types import (AdmissionState, Committed, QueueEntry, Refused, RunInput, Snapshot, SubmitRequest,
+                              SubmitResult, User, Vector)
 from app.config import Config
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
-from app.e2_scheduling.validation import (CODE_RUN, INPUT_FILE, Accepted, FileName, Refs, Session, WorkloadType,
-                                          validate)
+from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, ML, Accepted, FileName,
+                                          Problem, Refs, Session, WorkloadType, validate)
 from app.e4_monitoring.state import JobState, clear_actor, set_actor, transition
 
 _CLOCK: Final = RealClock()
@@ -44,10 +50,33 @@ RESYNC_S: Final = 30.0  # the periodic resync of D-106 (proposal): how often run
 # and written by the server alone; on Windows chmod only sets or clears the read-only flag.
 PAYLOAD_FOLDER_MODE: Final = 0o755
 PAYLOAD_FILE_MODE: Final = 0o644
+# A submit waits for E2's lock at most this long, then answers 503 (PRODUCT_SPEC section 15, D-195): a bound on a
+# lock wait, like the pool's timeout, not a timer, so it is real time. Retry-After matches E4's per-user rate of one
+# Run or Submit per 2 s (section 19), so the retry is not refused as 429.
+SUBMIT_LOCK_WAIT_S: Final = 3.0
+RETRY_AFTER_S: Final = 2
+# More submits than this already waiting for E2's lock answer 503 at once (security review of E2-7, a proposal): the
+# 3 s bound limits how long a request thread waits, this how many of the server's 40 wait at once.
+SUBMIT_WAITERS_MAX: Final = 8
+STAFF: Final = ("faculty", "administrator")  # not limited (section 15); every other role is, so a new one fails closed
+_PAYLOAD_PATH: Final = re.compile(r"payloads/[0-9a-f]{32}")  # what _write_payload() makes
+# The per-student limits of section 15 (D-176, D-186): the types whose active job refuses a submit of each limited
+# type. A Submit is never refused by its student's Run: it cancels a queued one and goes beside one past queued.
+REFUSED_BY: Final[dict[str, tuple[str, ...]]] = {CODE_RUN: (CODE_EVAL, CODE_RUN), CODE_EVAL: (CODE_EVAL,),
+                                                 ML: (ML,)}
+# What the active-jobs query reads for each limited type: a Submit also reads its student's Runs, to replace them.
+_SEEN: Final[dict[str, list[str]]] = {CODE_RUN: [CODE_EVAL, CODE_RUN], CODE_EVAL: [CODE_EVAL, CODE_RUN], ML: [ML]}
+# One index scan of jobs_active_user_idx, whose predicate this state list matches word for word. No ORDER BY: it
+# would make jobs_user_idx (user_id, job_id DESC) the cheaper plan, a scan of the student's whole history; the
+# few rows are sorted in Python.
+ACTIVE_JOBS: Final = ("SELECT job_id, type_code, state, payload_path FROM jobs WHERE user_id = %s "
+                      "AND type_code = ANY(%s) AND state IN ('queued', 'admitted', 'allocated', 'running')")
+REPLACED: Final = "replaced by a Submit"  # the cancel reason of a Run a Submit replaces (D-186)
 _STATE: Final = "SELECT state FROM jobs WHERE job_id = %s"
-_LOCK_STATE: Final = "SELECT state FROM jobs WHERE job_id = %s FOR UPDATE"
-_LOCK_JOB: Final = ("SELECT state, retry_count, user_id, need_class, submitted_at, cpu_millicores, ram_mib, vram_mib "
-                    "FROM jobs WHERE job_id = %s FOR UPDATE")
+_LOCK_STATE: Final = "SELECT state, type_code, payload_path FROM jobs WHERE job_id = %s FOR UPDATE"
+_LOCK_JOB: Final = ("SELECT state, retry_count, user_id, need_class, submitted_at, cpu_millicores, ram_mib, vram_mib, "
+                    "type_code, payload_path FROM jobs WHERE job_id = %s FOR UPDATE")
+_PAYLOAD: Final = "SELECT type_code, payload_path FROM jobs WHERE job_id = %s"
 _COUNT_RETRY: Final = "UPDATE jobs SET retry_count = retry_count + 1 WHERE job_id = %s"
 _QUEUED: Final = ("SELECT job_id, user_id, need_class, submitted_at, cpu_millicores, ram_mib, vram_mib FROM jobs "
                   "WHERE state = 'queued' ORDER BY submitted_at, job_id")
@@ -55,7 +84,8 @@ _CANCELLED: Final = "SELECT job_id FROM jobs WHERE job_id = ANY(%s) AND state = 
 _REACHED: Final = "_reached_commit"  # set in a log line's dict once a transaction body is done (D-121)
 _Admission = tuple[bool, str | None, Policy, int | None]  # paused, reason, policy, in_doubt
 _TYPES: Final = "SELECT type_code, default_need_class, max_time_limit_s FROM workload_types"
-_PROBLEM: Final = "SELECT 1 FROM problems WHERE problem_id = %s"
+_PROBLEM: Final = ("SELECT time_limit_ms, memory_limit_mib, (SELECT count(*) FROM test_cases c "
+                   "WHERE c.problem_id = p.problem_id) FROM problems p WHERE p.problem_id = %s")
 _SESSION: Final = ("SELECT kind, opens_at <= clock_timestamp() AND clock_timestamp() < closes_at "
                    "FROM lab_sessions WHERE lab_session_id = %s")
 _MAXIMA: Final = "SELECT kind, max(total - reserved) FROM resources GROUP BY kind"
@@ -71,6 +101,46 @@ class _Tally:
     cancelled: int = 0
 
 
+class TimedLock:
+    """E2's one lock (D-104), a re-entrant lock that records when its outermost holder took it, so
+    admission_state() and C-1's watchdog read its age without taking it (D-196). waiting counts the threads
+    blocked in acquire(), for tests that open a gate once every racer waits."""
+
+    def __init__(self, clock: Clock) -> None:
+        self._lock = threading.RLock()
+        self._clock = clock
+        self._depth = 0  # changed only by the holder
+        self._waiting = threading.Lock()
+        self.held_since: float | None = None  # monotonic() of the outermost acquire, None while free
+        self.waiting = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        with self._waiting:
+            self.waiting += 1
+        try:
+            got = self._lock.acquire(blocking, timeout)
+        finally:
+            with self._waiting:
+                self.waiting -= 1
+        if got:
+            if self._depth == 0:
+                self.held_since = self._clock.monotonic()
+            self._depth += 1
+        return got
+
+    def release(self) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self.held_since = None
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
 class E2Service:
     """E2 for one process (D-77): main.py installs the instance as the E2Port and runs its run_cycle() on
     the one AdmissionLoop (loop.py)."""
@@ -82,7 +152,11 @@ class E2Service:
         self._policy: Policy = as_policy(config.default_policy)
         # E2's one lock, the outermost in the process (D-104): taken before any transaction and never
         # waited for while a database lock is held; the queue's methods take it too.
-        self.lock = threading.RLock()
+        self.lock = TimedLock(self._clock)
+        self._last_cycle_end: float | None = None  # monotonic() when the last cycle ended, for admission_state()
+        # Files of ended jobs, noted under E2's lock and removed outside it (_later_drop, _drain_drops, D-199)
+        self._drops_lock = threading.Lock()
+        self._drops: list[tuple[int, str, str]] = []
         self.queue = JobQueue(self.lock)
         # Set by capacity_changed() and after a submit's COMMIT; the admission loop waits on it (D-75).
         self.wake = threading.Event()
@@ -101,60 +175,96 @@ class E2Service:
         self._failed_state: _Admission | None = None
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
-        """Validate req and the spooled upload at source and queue the job (message 2). A source that does
-        not resolve to a plain file with one name directly in DATA_DIR/spool raises ValueError before anything
-        is read or written (D-90). A refused request raises ApiError(400, error, field) with no job, no
-        payload and no event. After either, and after any failure before the move, the upload stays where
-        it was for E4-3 to delete. An accepted upload is moved (renamed, never copied) into
-        DATA_DIR/payloads/<hex>/, with input.txt beside it for code_run (D-96). Any other failure before
-        COMMIT removes the payload folder, logs submit_failed at ERROR with its traceback and re-raises; a
-        failure at COMMIT keeps the folder, because the job may be committed, and logs submit_commit_unknown
-        at ERROR (as D-121). RuntimeError when no capacity is loaded. After COMMIT, in this order: the submit
-        log line, the queue push, the job_state event (D-105), the wake of the admission loop.
+        """Validate req, the spooled upload at source and a Run's spooled inputs, and queue the job (message 2). A
+        source or input that does not resolve to a plain file with one name directly in DATA_DIR/spool, or two that
+        are one file, raise ValueError before anything is read or written (D-90). A refused request raises
+        ApiError with no job and no event: 400 for a field; 409 {error, job_id} when the student already has an
+        active job that refuses this one (PRODUCT_SPEC section 15), read before E2's lock, so it answers at once,
+        and read again under the lock, which decides; 503 with retry_after_s when E2's lock is not free within
+        SUBMIT_LOCK_WAIT_S. After a 400, a 409 read before the lock, a ValueError and any failure before the move,
+        the uploads stay where they were for E4-3 to delete; a 409 under the lock and a 503 remove the payload
+        folder and the moved uploads with it (D-195). An accepted upload is moved (renamed, never copied) into
+        DATA_DIR/payloads/<hex>/, with a Run's inputs as inputs/<k>.in beside inputs.json (D-194). Any other
+        failure before COMMIT removes the payload folder, logs submit_failed at ERROR with its traceback and
+        re-raises; a failure at COMMIT keeps the folder, because the job may be committed, and logs
+        submit_commit_unknown at ERROR (as D-121). RuntimeError when no capacity is loaded.
 
-        E2's lock is held only around the insert transaction and those hooks (D-125), so no resync, cancel
-        or cycle runs between the COMMIT and the push; checking, reading, validating and moving the upload
-        happen before it is taken, so a large upload never holds the admission loop or another submit."""
+        A Submit cancels its student's queued Runs in the transaction that inserts it, so a Submit refused for any
+        reason leaves them queued (D-186). After COMMIT, in this order: for each replaced Run its removal from the
+        queue, its job_state event and the removal of its inputs (D-199); then the submit log line, the queue
+        push, the job_state event (D-105) and the wake of the admission loop. E2's lock is held only around the
+        insert transaction and those hooks (D-125), so no resync, cancel or cycle runs between the COMMIT and the
+        push; checking, reading, validating and moving the uploads happen before it is taken, so a large upload
+        never holds the admission loop or another submit."""
         assert_outside_tx("e2.submit")
         start = _CLOCK.monotonic()
+        # staff are not limited (section 15); a workload_type that is not text is validate()'s 400, never a TypeError
+        limited = user.role not in STAFF and isinstance(req.workload_type, str) and req.workload_type in REFUSED_BY
         try:
             spooled = self._spooled(source)
-            refs = _read_refs(req)
-            accepted = validate(req, spooled, refs, self._config)
-            stdin = (req.stdin or b"") if req.workload_type == CODE_RUN else None  # validate() refused any other
-            # validate() refused every source that is not a Path, so spooled is the resolved upload here.
-            folder, payload_path = self._write_payload(cast(Path, spooled), accepted.file_name, stdin)
+            inputs = self._spooled_inputs(req.inputs, spooled)
+            refs, active = _read_refs(req, user.user_id if limited else None)
+            ahead = _refusing(req.workload_type, active) if limited else None
+            if ahead is not None:
+                raise _still_running(ahead)  # at once, before validation and the lock (section 15)
+            accepted = validate(replace(req, inputs=cast(tuple[RunInput, ...], inputs)), spooled, refs, self._config)
+            # validate() refused every source that is not a Path and every input that is not a RunInput with one,
+            # so these are the resolved uploads here.
+            folder, payload_path = self._write_payload(
+                cast(Path, spooled), accepted.file_name,
+                cast(tuple[RunInput, ...], inputs) if req.workload_type == CODE_RUN else None)
         except ApiError as refusal:
-            log.info("submit_refused", engine="E2", user_id=user.user_id, field=refusal.field, error=refusal.error)
+            _log_refusal(user.user_id, refusal)
             raise
         except Exception:
             # Not the user's: a source outside the spool, the database, the disk. _write_payload() has removed
             # any folder it made, so none is named here.
             log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=None)
             raise
+        resolved = replace(req, cpu_millicores=accepted.vector.cpu_millicores, ram_mib=accepted.vector.ram_mib,
+                           vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s, inputs=())
         reached_commit = False
+        replaced: list[int] = []
 
         def insert_once(asked: float, locked: float) -> int:
             nonlocal reached_commit
             reached_commit = False
+            replaced.clear()
             with tx("E2") as t:
-                job_id, submitted_at = insert_job(t, user.user_id, req, accepted.need_class, payload_path)
+                if limited:
+                    rows = sorted(t.execute(ACTIVE_JOBS, (user.user_id, _SEEN[req.workload_type])).fetchall())
+                    ahead = _refusing(req.workload_type, rows)
+                    if ahead is not None:
+                        raise _still_running(ahead)  # the check under the lock decides
+                    if req.workload_type == CODE_EVAL:
+                        for run_id, type_code, state, run_payload in rows:
+                            if type_code == CODE_RUN and state == "queued":
+                                self._cancel_in(t, run_id, REPLACED, type_code, run_payload)
+                                replaced.append(run_id)
+                job_id, submitted_at = insert_job(t, user.user_id, resolved, accepted.need_class, payload_path)
                 event = {"type": "job_state", "job_id": job_id, "user_id": user.user_id, "state": "queued",
                          "reason": "submitted", "at": submitted_at.isoformat()}
                 t.after_commit(partial(_log_submit, job_id, user.user_id, req.workload_type, accepted, start, asked,
-                                       locked))
-                vector = Vector(req.cpu_millicores, req.ram_mib, req.vram_mib)
-                t.after_commit(partial(self.queue.push,
-                                       QueueEntry(job_id, user.user_id, accepted.need_class, submitted_at, vector)))
+                                       locked, list(replaced)))
+                t.after_commit(partial(self.queue.push, QueueEntry(job_id, user.user_id, accepted.need_class,
+                                                                   submitted_at, accepted.vector)))
                 t.after_commit(partial(_publish, event))
                 t.after_commit(self.wake.set)
                 reached_commit = True  # the body is done: what fails from here on is COMMIT itself
             return job_id
 
+        asked = _CLOCK.monotonic()
         try:
-            asked = _CLOCK.monotonic()
-            with self.lock:  # the insert and its hooks only (D-125)
+            if self.lock.waiting >= SUBMIT_WAITERS_MAX or not self.lock.acquire(timeout=SUBMIT_LOCK_WAIT_S):
+                raise ApiError(503, "the server is busy: try again", retry_after_s=RETRY_AFTER_S)
+            try:  # the insert and its hooks only (D-125)
                 job_id = retrying(partial(insert_once, asked, _CLOCK.monotonic()))
+            finally:
+                self.lock.release()
+        except ApiError as refusal:  # a 409 under the lock or a 503: nothing was written
+            _remove(folder)
+            _log_refusal(user.user_id, refusal, waited_ms=_ms(_CLOCK.monotonic() - asked))
+            raise
         except BaseException:
             if reached_commit:
                 log.exception("submit_commit_unknown", engine="E2", user_id=user.user_id, payload_path=payload_path)
@@ -162,7 +272,18 @@ class E2Service:
                 _remove(folder)
                 log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=payload_path)
             raise
+        self._drain_drops()  # the replaced Runs' inputs, now that E2's lock is free
         return SubmitResult(job_id, "queued", accepted.need_class)
+
+    def admission_state(self) -> AdmissionState:
+        """PRODUCT_SPEC section 17 (D-196): paused, reason, policy, the job in doubt, how long E2's lock has been
+        held (None while free) and how long ago the last cycle ended (None before the first). Read without E2's
+        lock, each field once, so it answers while a stalled cycle or submit holds the lock; two fields may come
+        from moments apart."""
+        now = self._clock.monotonic()
+        since, ended, doubt = self.lock.held_since, self._last_cycle_end, self._in_doubt
+        return AdmissionState(self._paused, self._pause_reason, self._policy, None if doubt is None else doubt.job_id,
+                              None if since is None else now - since, None if ended is None else now - ended)
 
     def capacity_changed(self) -> None:
         """Message 8. Runs in release()'s after-COMMIT hook on the releasing thread, so it only wakes the
@@ -177,6 +298,7 @@ class E2Service:
         COMMIT may leave the job committed as queued but never pushed: the resync pushes it (D-106)."""
         with self._holding("requeue", warn_on=("retries_used",), job_id=job_id) as line:
             line.update(retrying(partial(self._requeue_once, job_id, line)))
+        self._drain_drops()
         return line["outcome"] == "requeued"
 
     def cancel_queued(self, job_id: int, by: str) -> bool:
@@ -191,6 +313,7 @@ class E2Service:
         state: E4 then tries E1 (plan 8.4). NotFound for an unknown job."""
         with self._holding("cancel_queued", job_id=job_id, by=by) as line:
             line.update(retrying(partial(self._cancel_once, job_id, by, line)))
+        self._drain_drops()
         return line["outcome"] == "cancelled"
 
     def pause_admission(self, reason: str) -> None:
@@ -257,16 +380,20 @@ class E2Service:
         job is still queued), paused, failed. Raises whatever snapshot(), allocate() or a transaction
         raised; the loop logs it once per change. Calls engines only outside transactions."""
         asked = self._clock.monotonic()
-        with self.lock:
-            self._cycle_thread = threading.get_ident()
-            start = self._clock.monotonic()
-            tally = _Tally()
-            outcome = "failed"
-            try:
-                outcome = self._cycle(tally)
-            finally:
-                self._cycle_thread = None
-                self._end_cycle(outcome, tally, start - asked, start)
+        try:
+            with self.lock:
+                self._cycle_thread = threading.get_ident()
+                start = self._clock.monotonic()
+                tally = _Tally()
+                outcome = "failed"
+                try:
+                    outcome = self._cycle(tally)
+                finally:
+                    self._cycle_thread = None
+                    self._end_cycle(outcome, tally, start - asked, start)
+                    self._last_cycle_end = self._clock.monotonic()
+        finally:
+            self._drain_drops()  # what an oversized cancel ended, once the lock is free
 
     def _cycle(self, tally: _Tally) -> str:
         if self._clock.monotonic() >= self._next_resync:
@@ -358,7 +485,7 @@ class E2Service:
         """The FIFO head does not fit now: cancel it when it can never fit, because capacity shrank after
         it was submitted (D-116), so it cannot block the queue forever. True when it left the queue."""
         try:
-            cancelled = retrying(partial(_cancel_oversized, head))
+            cancelled = retrying(partial(_cancel_oversized, head, self._later_drop))
         except (IllegalTransition, NotFound) as exc:
             return self._resync(head, "cancel", exc) == "left"
         if cancelled:
@@ -415,10 +542,12 @@ class E2Service:
             row = t.execute(_LOCK_JOB, (job_id,)).fetchone()
             if row is None:
                 raise NotFound(f"job {job_id}")
-            state, retries, user_id, need_class, submitted_at, cpu, ram, vram = row
+            state, retries, user_id, need_class, submitted_at, cpu, ram, vram, type_code, payload_path = row
             if state != "released":
                 raise IllegalTransition(f"job {job_id} is {state}, not released: only a released job is requeued")
             if retries >= self._config.max_retries:
+                # Nothing else ends this job: it stays released, so its Run inputs or archive go (D-199)
+                t.after_commit(partial(self._later_drop, job_id, type_code, payload_path))
                 return {"outcome": "retries_used", "retry_count": retries}
             t.execute(_COUNT_RETRY, (job_id,))
             entry = QueueEntry(job_id, user_id, need_class, submitted_at, Vector(cpu, ram, vram))
@@ -437,16 +566,78 @@ class E2Service:
             row = t.execute(_LOCK_STATE, (job_id,)).fetchone()
             if row is None:
                 raise NotFound(f"job {job_id}")
-            if row[0] == "admitted":
+            state, type_code, payload_path = row
+            if state == "admitted":
                 raise IllegalTransition(f"job {job_id} is being admitted: no engine can cancel it until its admission "
                                         "settles, so try again (D-122)")
-            if row[0] != "queued":
-                return {"outcome": "not_queued", "state": row[0]}
-            t.after_commit(partial(self._forget, job_id))
-            transition(t, job_id, "cancelled", "E2", f"cancelled by {by}", expected="queued")
+            if state != "queued":
+                return {"outcome": "not_queued", "state": state}
+            self._cancel_in(t, job_id, f"cancelled by {by}", type_code, payload_path)
             t.after_commit(self.wake.set)  # the head may have been what blocked the queue
             line[_REACHED] = True  # the body is done: what fails from here on is COMMIT itself
         return {"outcome": "cancelled", "state": "queued"}
+
+    def _cancel_in(self, t: Tx, job_id: int, reason: str, type_code: str, payload_path: str) -> None:
+        """Move a queued job to cancelled in the caller's tx("E2"), under E2's lock. After COMMIT, in this order:
+        out of the queue, its job_state event (transition()'s hook), and its Run inputs or archive noted for
+        removal once E2's lock is free (D-199); none of it if the transaction rolls back."""
+        t.after_commit(partial(self._forget, job_id))
+        transition(t, job_id, "cancelled", "E2", reason, expected="queued")
+        t.after_commit(partial(self._later_drop, job_id, type_code, payload_path))
+
+    def _later_drop(self, job_id: int, type_code: str, payload_path: str) -> None:
+        """A hook after the COMMIT that ended job_id, still under E2's lock: note its files for _drain_drops(), so an
+        archive of up to 1 GiB is never unlinked while every submit and the admission loop wait (security review
+        of E2-7). A crash before the drain leaves them, as a failed hook would."""
+        with self._drops_lock:
+            self._drops.append((job_id, type_code, payload_path))
+
+    def _drain_drops(self) -> None:
+        """Remove the files every _later_drop() noted, outside E2's lock: called by submit(), cancel_queued(),
+        requeue() and run_cycle() once they let go of it. Each note is taken once, by whichever thread drains
+        first; never raises (_drop_files() logs)."""
+        with self._drops_lock:
+            drops, self._drops = self._drops, []
+        for job_id, type_code, payload_path in drops:
+            self._drop_files(job_id, type_code, payload_path)
+
+    def _drop_files(self, job_id: int, type_code: str, payload_path: str) -> None:
+        """After the COMMIT that ended job_id (D-199): a Run's inputs/ and inputs.json, or a python_ml job's
+        archive (payload.zip or prog.py); a code source stays (code_eval for rejudge, code_run as planned). The
+        payload path must be one _write_payload() makes, its folder no link and directly in DATA_DIR/payloads,
+        and no file removed may be a link. A failure is logged (payload_cleanup_failed) and never raised: the
+        job's end stands."""
+        names = {CODE_RUN: (INPUTS_FOLDER, INPUTS_LIST), ML: ("payload.zip", "prog.py")}.get(type_code)
+        if names is None:
+            return
+        try:
+            if not _PAYLOAD_PATH.fullmatch(payload_path):
+                raise ValueError(f"payload path {payload_path!r} is not payloads/<32 hex digits>")
+            try:
+                found = (self._config.data_dir / payload_path).lstat()
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0):
+                raise ValueError(f"payload folder {payload_path!r} is a link")
+            root = (self._config.data_dir / "payloads").resolve()
+            folder = (self._config.data_dir / payload_path).resolve()
+            if folder.parent != root:
+                raise ValueError(f"payload folder {payload_path!r} does not resolve directly in DATA_DIR/payloads")
+            for name in names:
+                target = folder / name
+                try:
+                    found = target.lstat()
+                except FileNotFoundError:
+                    continue
+                # Python 3.11 has no Path.is_junction(): a junction of Windows shows as a reparse tag (as E1's _kind)
+                if stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0):
+                    raise ValueError(f"{name} of payload folder {payload_path!r} is a link")
+                if stat.S_ISDIR(found.st_mode):
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+        except (OSError, ValueError) as exc:
+            log.warning("payload_cleanup_failed", engine="E2", job_id=job_id, path=payload_path, error=str(exc))
 
     def _forget(self, job_id: int) -> None:
         """After a cancel's COMMIT: out of the queue, if a push ever brought it there, and out of the slot of
@@ -543,6 +734,27 @@ class E2Service:
              queued=len(self.queue), policy=self._policy, waited_ms=round(waited_s * 1000, 1), held_ms=held_ms)
         self._show_admission()  # never raises: a failed push is logged (D-123)
 
+    def _spooled_inputs(self, inputs: object, source: object) -> object:
+        """A Run's inputs, each resolved as _spooled() resolves the source (ValueError on the same grounds) and none
+        the same file as another or as the source. More than RUN_MAX_INPUTS, or anything that is not a tuple of
+        RunInput with a Path each, goes on untouched, so validate() refuses it (400) and a 6th input is never
+        looked at."""
+        if not isinstance(inputs, tuple):
+            return inputs
+        items = cast(tuple[object, ...], inputs)
+        if len(items) > self._config.run_max_inputs or not all(
+                isinstance(item, RunInput) and isinstance(item.path, Path) for item in items):
+            return inputs
+        seen: set[object] = {source}
+        resolved: list[RunInput] = []
+        for item in cast(tuple[RunInput, ...], items):
+            path = self._spooled(item.path)
+            if path in seen:
+                raise ValueError("each input and the source must be a spool file of its own (D-90)")
+            seen.add(path)
+            resolved.append(RunInput(cast(Path, path), item.sample))
+        return tuple(resolved)
+
     def _spooled(self, source: object) -> object:
         """The upload at source with every link resolved: validate() reads that path and _write_payload()
         moves it, never the path as given, so a link can never be validated as its target and then moved
@@ -559,32 +771,54 @@ class E2Service:
                              "through no link (D-90)")
         return resolved
 
-    def _write_payload(self, source: Path, file_name: FileName, stdin: bytes | None) -> tuple[Path, str]:
+    def _write_payload(self, source: Path, file_name: FileName,
+                       inputs: tuple[RunInput, ...] | None) -> tuple[Path, str]:
         """Moves the validated upload at source to DATA_DIR/payloads/<uuid4 hex>/<file_name> with os.replace:
-        a rename, never a copy, so a spool on another drive fails loudly (D-90). When stdin is not None,
-        input.txt holds it beside the source (D-96), written first, so the upload moves only into a complete
-        folder. The folder, created new, is what E1 mounts read-only for the sandbox user: it gets
-        PAYLOAD_FOLDER_MODE and its files PAYLOAD_FILE_MODE, whatever the umask or the mode the spool file
-        had. Any failure removes the folder and re-raises. Returns the folder and payload_path, the folder
-        relative to DATA_DIR."""
+        a rename, never a copy, so a spool on another drive fails loudly (D-90). For a Run (inputs not None) the
+        inputs move first to inputs/<k>.in, k from 1 in the order given, beside inputs.json, a list of
+        {"k": k, "sample": n or null}; a Run without inputs gets one empty input (D-194). The upload moves last,
+        so only into a complete folder. The folder, created new, is what E1 mounts read-only for the sandbox
+        user: it and inputs/ get PAYLOAD_FOLDER_MODE and its files PAYLOAD_FILE_MODE, whatever the umask or the
+        mode the spool files had. Any failure removes the folder, and the inputs moved into it, and re-raises.
+        Returns the folder and payload_path, the folder relative to DATA_DIR."""
         name = uuid.uuid4().hex
         root = self._config.data_dir.resolve()
-        folder = (root / "payloads" / name).resolve()
-        if not folder.is_relative_to(root):
-            raise RuntimeError(f"payload folder {folder} resolves outside DATA_DIR {root}")
-        folder.mkdir(parents=True)
+        # Resolve payloads/ once it exists, never a folder that is not made yet: on Windows a path that another
+        # submit's mkdir creates meanwhile can resolve with its \\?\ prefix kept, which fails the check (D-200).
+        (root / "payloads").mkdir(exist_ok=True)
+        payloads = (root / "payloads").resolve()
+        if not payloads.is_relative_to(root):
+            raise RuntimeError(f"payload folder {payloads / name} resolves outside DATA_DIR {root}")
+        folder = payloads / name
+        folder.mkdir()
         try:
             folder.chmod(PAYLOAD_FOLDER_MODE)
-            if stdin is not None:
-                with open(folder / INPUT_FILE, "xb") as out:
-                    out.write(stdin)
-                (folder / INPUT_FILE).chmod(PAYLOAD_FILE_MODE)
+            if inputs is not None:
+                _write_inputs(folder, inputs)
             os.replace(source, folder / file_name)
             (folder / file_name).chmod(PAYLOAD_FILE_MODE)  # os.replace keeps the spool file's own mode
         except BaseException:
             _remove(folder)
             raise
         return folder, f"payloads/{name}"
+
+
+def _write_inputs(folder: Path, inputs: tuple[RunInput, ...]) -> None:
+    """inputs/<k>.in and inputs.json of a Run (section 7, D-194), each input moved, never copied."""
+    inside = folder / INPUTS_FOLDER
+    inside.mkdir()
+    inside.chmod(PAYLOAD_FOLDER_MODE)
+    listing: list[dict[str, int | None]] = []
+    if not inputs:  # a Run without inputs runs once, on an empty input
+        (inside / "1.in").touch(exist_ok=False)
+        (inside / "1.in").chmod(PAYLOAD_FILE_MODE)
+        listing.append({"k": 1, "sample": None})
+    for k, item in enumerate(inputs, start=1):
+        os.replace(item.path, inside / f"{k}.in")
+        (inside / f"{k}.in").chmod(PAYLOAD_FILE_MODE)
+        listing.append({"k": k, "sample": item.sample})
+    (folder / INPUTS_LIST).write_bytes(json.dumps(listing).encode())
+    (folder / INPUTS_LIST).chmod(PAYLOAD_FILE_MODE)
 
 
 def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload_path: str) -> tuple[int, datetime]:
@@ -601,20 +835,43 @@ def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload
     return row[0], row[1]
 
 
-def _read_refs(req: SubmitRequest) -> Refs:
-    """Every workload type, the problem and the session the request names (only when the id is an
-    integer), and the allocatable maxima, read on every submit so a capacity.py run counts at once (D-78).
-    One read-only transaction, no lock, no retry."""
+def _read_refs(req: SubmitRequest, student: str | None) -> tuple[Refs, list[tuple[int, str, str, str]]]:
+    """Every workload type, the problem (its limits and case count) and the session the request names (only
+    when the id is an integer), the allocatable maxima, read on every submit so a capacity.py run counts at once
+    (D-78), and the student's active jobs of the types that limit this one (none for staff, student None). One
+    read-only transaction, no lock, no retry."""
     with tx("E2") as t:
         types = {code: WorkloadType(need_class, limit) for code, need_class, limit in t.execute(_TYPES).fetchall()}
-        problem_found = (req.workload_type == "code_eval" and type(req.problem_id) is int
-                         and t.execute(_PROBLEM, (req.problem_id,)).fetchone() is not None)
+        problem = None
+        if req.workload_type in (CODE_EVAL, CODE_RUN) and type(req.problem_id) is int:
+            row = t.execute(_PROBLEM, (req.problem_id,)).fetchone()
+            problem = None if row is None else Problem(row[0], row[1], row[2])
         session = None
         if type(req.lab_session_id) is int:
             row = t.execute(_SESSION, (req.lab_session_id,)).fetchone()
             session = None if row is None else Session(row[0], row[1])
         most = read_allocatable(t)
-    return Refs(types, problem_found, session, most.cpu_millicores, most.ram_mib, most.vram_mib)
+        active = [] if student is None else sorted(t.execute(ACTIVE_JOBS, (student, _SEEN[req.workload_type])))
+    return Refs(types, problem, session, most.cpu_millicores, most.ram_mib, most.vram_mib), active
+
+
+def _refusing(type_code: str, rows: list[tuple[int, str, str, str]]) -> int | None:
+    """The lowest job_id among the student's active jobs that refuse a submit of type_code (section 15)."""
+    refused_by = REFUSED_BY.get(type_code, ())
+    ids = [job_id for job_id, code, _state, _path in rows if code in refused_by]
+    return min(ids) if ids else None
+
+
+def _still_running(job_id: int) -> ApiError:
+    return ApiError(409, f"job {job_id} is still running", job_id=job_id)
+
+
+def _log_refusal(user_id: str, refusal: ApiError, **fields: object) -> None:
+    """submit_refused: INFO for the user's own (400, 409), WARNING for a 503, which means E2's lock was held
+    over SUBMIT_LOCK_WAIT_S."""
+    emit = log.warning if refusal.status == 503 else log.info
+    emit("submit_refused", engine="E2", user_id=user_id, status=refusal.status, field=refusal.field,
+         error=refusal.error, job_id=refusal.job_id, **fields)
 
 
 def read_allocatable(t: Tx) -> Vector:
@@ -634,18 +891,22 @@ def _move(job_id: int, to_state: JobState, reason: str) -> None:
         transition(t, job_id, to_state, "E2", reason, expected="queued")
 
 
-def _cancel_oversized(entry: QueueEntry) -> bool:
+def _cancel_oversized(entry: QueueEntry, drop_files: Callable[[int, str, str], None]) -> bool:
     """In one tx("E2"): read the maxima and, only when entry can never fit, move it queued to cancelled
-    (D-116). The log line is the first hook after COMMIT, so it never claims a cancel that failed."""
+    (D-116). The log line is the first hook after COMMIT, so it never claims a cancel that failed; the
+    job's Run inputs or archive go after its event (D-199)."""
     with tx("E2") as t:
         most = read_allocatable(t)
         if not oversized(entry.vector, most):
             return False
+        row = t.execute(_PAYLOAD, (entry.job_id,)).fetchone()
         t.after_commit(partial(log.warning, "admission_oversized", engine="E2", job_id=entry.job_id,
                                cpu_millicores=entry.vector.cpu_millicores, ram_mib=entry.vector.ram_mib,
                                vram_mib=entry.vector.vram_mib, allocatable=[most.cpu_millicores, most.ram_mib,
                                                                             most.vram_mib]))
         transition(t, entry.job_id, "cancelled", "E2", OVERSIZED, expected="queued")
+        if row is not None:
+            t.after_commit(partial(drop_files, entry.job_id, row[0], row[1]))
     return True
 
 
@@ -657,13 +918,15 @@ def _job_state(job_id: int) -> str | None:
 
 
 def _log_submit(job_id: int, user_id: str, type_code: str, accepted: Accepted, start: float, asked: float,
-                locked: float) -> None:
-    """The first hook after COMMIT (D-80): ms since submit() began, waited_ms for E2's lock and held_ms from
-    taking it to COMMIT, retries included; the push, the event and the wake that follow are not counted."""
+                locked: float, replaced: list[int]) -> None:
+    """The submit's first hook after COMMIT (D-80; the hooks of the Runs it replaced run before it): ms since
+    submit() began, waited_ms for E2's lock and held_ms from taking it to COMMIT, retries included; the push,
+    the event and the wake that follow are not counted. replaced names the Runs this Submit cancelled."""
     now = _CLOCK.monotonic()
     log.info("submit", engine="E2", job_id=job_id, user_id=user_id, type_code=type_code,
-             need_class=accepted.need_class, file=accepted.file_name, ms=_ms(now - start),
-             waited_ms=_ms(locked - asked), held_ms=_ms(now - locked))
+             need_class=accepted.need_class, file=accepted.file_name, cpu_millicores=accepted.vector.cpu_millicores,
+             ram_mib=accepted.vector.ram_mib, vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s,
+             replaced=replaced, ms=_ms(now - start), waited_ms=_ms(locked - asked), held_ms=_ms(now - locked))
 
 
 def _ms(seconds: float) -> float:

@@ -5,7 +5,7 @@ ROLES = ["e1_role", "e2_role", "e3_role", "e4_role", "orch_app"]
 
 # Table ownership from CLAUDE.md. allocation_audit is append-only, so E3 may only INSERT there.
 OWNED = {
-    "e1_role": {"attempts", "problems", "test_cases", "test_results"},
+    "e1_role": {"attempts", "problems", "problem_tags", "test_cases", "test_results"},
     "e2_role": {"jobs", "workload_types", "lab_sessions"},
     "e3_role": {"resources", "allocations", "allocation_items"},
     "e4_role": {"users", "login_sessions", "worker_liveness"},

@@ -6,8 +6,8 @@ and D-153 with the texts of E1-1; every archive is written here, header by heade
 
 E2 may refuse more than E1, never less. E2's own rules are the table OWN. What E2 leaves to extract_zip() is out of
 scope here (D-154): the table ONLY_E1 (CRC, data cut short, what a local header says, and whether one is where the
-directory says: every header offset is E1's, even one past the end of the archive, which the directory does show),
-and what the archive alone does not decide: the bytes really written, the room on the disk, the length of the whole
+directory says, except a file's offset where no local header fits, below 0 or past the archive size minus 30, which
+both refuse since E2-7, D-198), and what the archive alone does not decide: the bytes really written, the room on the disk, the length of the whole
 path on the disk (the name under the server's folders), and two names that one file system holds for one (Windows).
 
 The module needs no database and no test helper, so its tables also run under a plain Python (Linux, D-154).
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import io
 import random
 import stat
@@ -35,7 +36,7 @@ from typing import Any, NamedTuple
 import pytest
 
 from app.common.errors import ApiError
-from app.common.types import SubmitRequest
+from app.common.types import SubmitRequest, Vector
 from app.config import Config
 from app.e1_execution import files
 from app.e2_scheduling import validation
@@ -43,8 +44,9 @@ from app.e2_scheduling.validation import Accepted, Refs, WorkloadType, validate
 
 WINDOWS = sys.platform == "win32"
 UNICODE_PATHS = sys.version_info >= (3, 12)  # zipfile reads the Info-ZIP Unicode Path field (0x7075)
-ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip")
-REFS = Refs(types={"python_ml": WorkloadType(3, 3600)}, problem_found=False, session=None, cpu_max=28800,
+# The GPU profile, since the request asks for VRAM (PRODUCT_SPEC section 12, D-165)
+ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip", ml_profile="gpu")
+REFS = Refs(types={"python_ml": WorkloadType(3, 3600)}, problem=None, session=None, cpu_max=28800,
             ram_max=117964, vram_max=14745)
 CAP = 1000           # entries, and folders
 UNPACKED = 1 << 20   # bytes
@@ -148,10 +150,15 @@ def e2_says(folder: Path, data: bytes, cap: int = CAP) -> str | None:
     return refusal(spooled(folder, data), cap)
 
 
+@functools.cache
+def config(cap: int) -> Config:
+    """One Config per cap, built once, outside the blocks that count validate()'s operations."""
+    return Config(python_ml_max_entries=cap, python_ml_unzipped_max_bytes=UNPACKED)
+
+
 def refusal(source: Path, cap: int = CAP) -> str | None:
     try:
-        assert validate(ML, source, REFS, Config(python_ml_max_entries=cap, python_ml_unzipped_max_bytes=UNPACKED)
-                        ) == Accepted(3, "payload.zip")
+        assert validate(ML, source, REFS, config(cap)) == Accepted(3, "payload.zip", Vector(2000, 4096, 1024), 600)
     except ApiError as refused:
         assert (refused.status, refused.field) == (400, "source")
         return refused.error
@@ -246,6 +253,7 @@ RULES: dict[str, Row] = {
     "two records of one member": Row((Member("a", b""), Member("b", b"", header_of=1)), TWICE),
     "two records of main.py": Row((Member("b", b"", header_of=0),), TWICE),
     "two records of one member, a folder's own entry": Row((Member("pkg/", b"", header_of=0),), TWICE),
+    "an offset past the end": Row((Member("a", moved=10_000),), UNREADABLE),  # left ONLY_E1 in E2-7 (D-198)
     **{f"no name: {name!r}": Row(named(name), NO_NAME) for name in ("", ".", "./.", "\0x")},
     **{f"absolute: {name!r}": Row(named(name), ABSOLUTE) for name in (
         "/evil.py", "//server/evil.py", "\\evil.py", "C:\\evil.py", "C:/evil.py", "c:evil.py", "/", "/pkg/")},
@@ -407,10 +415,36 @@ ONLY_E1: dict[str, bytes] = {
     "data that is not deflated": archive(MAIN, Member("a", method=zipfile.ZIP_DEFLATED, raw=b"\xff\xff\xff\xff")),
     "another name in the local header": archive(MAIN, Member("a", local_name="b")),
     "an offset where no header is": archive(MAIN, Member("a", moved=1)),
-    "an offset past the end": archive(MAIN, Member("a", moved=10_000)),
     "a member inside another's data": archive(
         MAIN, Member("a", local(INNER)), replace(INNER, header_of=1, moved=len(local(Member("a", b""))))),
 }
+
+
+def at_offset(slack: int, member: Member) -> bytes:
+    """main.py, then member, whose record names the offset (archive size - 30 + slack): a local header (30 bytes)
+    still fits there at slack 0, none at 1."""
+    size = len(archive(MAIN, member))
+    return archive(MAIN, replace(member, moved=size - 30 + slack - len(local(MAIN))))
+
+
+def below_zero(data: bytes, shift: int) -> bytes:
+    """data with the end record's directory offset raised by shift: zipfile still finds the directory where it ends,
+    and takes every header offset shift lower, so main.py's, at 0, falls below 0."""
+    patched = bytearray(data)
+    struct.pack_into("<L", patched, len(patched) - 6, struct.unpack_from("<L", patched, len(patched) - 6)[0] + shift)
+    return bytes(patched)
+
+
+@pytest.mark.parametrize(("data", "texts"), [
+    (at_offset(0, Member("a")), (None, UNREADABLE)),            # room for a header: E1 finds none (ONLY_E1)
+    (at_offset(1, Member("a")), (UNREADABLE, UNREADABLE)),      # no room: both refuse (D-198)
+    (at_offset(10_000, Member("pkg/", b"")), (None, None)),     # a folder's own entry is never opened
+    (below_zero(archive(MAIN, Member("a")), 1), (UNREADABLE, UNREADABLE)),
+], ids=["size minus 30", "size minus 29", "a folder past the end", "below 0"])
+def test_a_file_offset_must_leave_room_for_a_local_header(tmp_path: Path, data: bytes, texts: tuple[str | None, ...]):
+    """The owner's rule of 2026-11-27 (D-198), at both edges. Catches the bound off by one (>= for >), an offset
+    below 0 let through, and a folder's own entry refused, which E1 accepts."""
+    assert both(tmp_path, data) == texts
 
 
 @pytest.mark.parametrize("row", rows(OWN))
@@ -607,6 +641,7 @@ def test_a_name_is_taken_apart_once(tmp_path: Path):
     """Catches a list of parts made for every rule and for each of two equal names: 10 MB of slashes took 2.65 s of the
     server for the '..' rule alone. The name is searched for that rule, and split once to walk its folders."""
     source = spooled(tmp_path, archive(MAIN, *named(*(f"a{'/' * 200}{n}" for n in range(50)))))
+    config(CAP)
     with operations() as calls:
         assert refusal(source) is None
     assert calls["split"] + calls["findall"] <= 51

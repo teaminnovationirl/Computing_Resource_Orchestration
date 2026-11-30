@@ -8,13 +8,13 @@ BEGIN;
 
 -- Workload types (proposal: names from the five S0 workload kinds; need classes and limits are proposals)
 INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) VALUES
-    ('code_eval', 2,   60),
+    ('code_eval', 2,  300),  -- PRODUCT_SPEC section 12: derived limits up to 300 s (D-166)
     ('cpu_bound', 3,  600),
     ('mem_bound', 3,  600),
     ('gpu_bound', 3, 1800),
     ('mixed',     3,  600),
     ('python_ml', 3, 3600),  -- D-85: 14,400 s is a proposal the CHECK does not allow yet
-    ('code_run',  3,   10);  -- D-96: practice runs, one run with the user's stdin (the 10 s limit is a proposal)
+    ('code_run',  3,  300);  -- Run (D-163): up to 5 inputs; a Python playground Run of 5 derives 90 s (D-166)
 
 -- Demo users (bcrypt, cost 12)
 INSERT INTO users (user_id, role, password_hash) VALUES
@@ -29,8 +29,10 @@ INSERT INTO lab_sessions (lab_session_id, faculty_id, kind, opens_at, closes_at)
     (8, 'FAC001', 'lab',  now() - interval '1 hour', now() + interval '12 hours');
 
 -- Problem 12 with 10 test cases; files live under DATA_DIR/problems/12/
-INSERT INTO problems (problem_id, created_by, title, time_limit_ms) VALUES
-    (12, 'FAC001', 'Sum of N integers', 1000);
+-- Problem 12 stays private for lab evaluation 7 (PRODUCT_SPEC section 16); memory_limit_mib keeps its 256
+INSERT INTO problems (problem_id, created_by, title, time_limit_ms, difficulty) VALUES
+    (12, 'FAC001', 'Sum of N integers', 1000, 'easy');
+INSERT INTO problem_tags (problem_id, tag) VALUES (12, 'arrays'), (12, 'math');
 INSERT INTO test_cases (problem_id, case_no, input_path, expected_path)
 SELECT 12, n, format('problems/12/%s.in', lpad(n::text, 2, '0')),
               format('problems/12/%s.out', lpad(n::text, 2, '0'))
