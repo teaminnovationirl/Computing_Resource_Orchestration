@@ -1,7 +1,7 @@
 # Product spec: scope beyond the baseline
 
 Decided on 2026-11-20 (D-82), extended on 2026-11-21 (D-88 to D-102), 2026-11-24 (D-158) and 2026-11-27
-(D-159 to D-185). Binding for every later slice. Where this file differs from docs/IMPLEMENTATION_PLAN.md or
+(D-159 to D-191). Binding for every later slice. Where this file differs from docs/IMPLEMENTATION_PLAN.md or
 docs/PROJECT_CONTEXT.md, this file wins, and each difference is logged in docs/decisions.md; section 23 lists the
 baseline deviations. In sections 2 and 6 to 24 every rule is tagged (owner decision) or (proposal); a value marked
 proposal changes only through a decision line. A slice reads sections 9 and 10 and the sections its row in
@@ -212,10 +212,11 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | 4 | E4-4 | the hub (plan 10.4) with the topics of section 15, auth, subscriptions with ownership checks, bounded queues and coalescing; sitting_id in job_state; a sequence number per topic and socket pings; the hub's access query, socket caps and checks, allow-listed events (section 19) | E4-2+3 | M | full | 13, 15, 17, 19, 20 |
 | 5 | E4-5+6+7 | liveness and sweep, recover() and the startup reconciliation (plan 10.5 to 10.7); the stall grace, a pool of 2 connections of their own, reconcile_done and the lost-workers alert (section 20) | E1-2 | L | full | 20 |
 | 6 | C-1 | app/main.py, stub swaps 1 to 7 (plan 12.2), the system tests on FakeRunner; the advisory lock against a second instance, the watchdog (E2's lock and cycle ages, clock steps), log rotation and the staff alerts of section 20; uvicorn with --no-proxy-headers and --ws-max-size 8192 (section 19) | 1 to 5 | M | full | 7, 12, 15, 19, 20 |
+| | **Progress demo** (after C-1, 6 slices) | | | | | |
 | 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | full | 15, 16, 17, 20 |
 | 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
-| 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button | E4-8 | L | light | 6, 7, 11, 13, 18, 19, 20 |
+| 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | light | 6, 7, 11, 13, 18, 19, 20 |
 | 11 | C-5b | the faculty live monitor with extend, end, lock and every other control; confirmations, the board's age and active job ages | C-5a | M | light | 13, 18, 19, 20 |
 | | **Checkpoint: ready for the lab PC** (11 slices) | | | | | |
 | 12 | E1-3 | DockerRunner, both images, the stack ulimit, peak memory per exec, EXEC_ALLOWANCE_S measured; /out capped; the linked-output regression test; GPU parts if the PC is ready (plan 9.3) | E1-2 | L | full | 1, 2, 3, 5, 12, 19, 20 |
@@ -260,7 +261,8 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   (SANDBOX_BACKEND=fake); the first real run is on the lab PC. (owner decision)
 - 11 slices lead to the checkpoint, 14 to real code in a browser and 20 to the final demo. (proposal)
 - Dates: the final demo is about 2 to 3 weeks after 2026-11-27, with a short progress demo before it (owner
-  decision); the checkpoint by 2026-12-06, with the progress demo there (proposal).
+  decision); the progress demo comes after C-1 (owner decision, 2026-11-30); the checkpoint is about 2026-12-11,
+  at one slice a day (proposal).
 - Pace: 9 slices were built from 2026-11-21 to 2026-11-27, but E2-6 alone took 3 days at full rigor; 20 slices need
   about one a day, so the map fits only if full-rigor slices hold to about a day. If the checkpoint slips, the owner
   picks what to defer. (owner decision)
@@ -349,7 +351,7 @@ scripts/add_evaluation.py of E2-8).
 
 | Item | Rule | Tag |
 | --- | --- | --- |
-| Problems | its owner's own private problems that no practice evaluation holds (EV003), each with points (1 to 1,000) and an order (1 to 20) | owner decision; the ownership and privacy rules and the ranges proposal |
+| Problems | its owner's own private problems that no practice evaluation holds (EV003), each with points (1 to 1,000) and an order (1 to 20) | owner decision, private problems only included (2026-11-30); the ownership rule and the ranges proposal |
 | Window | opens_at and closes_at, at most 6 h while it is a draft (EV005); extensions after publishing are not capped, and a bound login session outlives its sitting (section 19) | owner decision; 6 h proposal |
 | Languages | a subset of C, C++, Java and Python | owner decision |
 | Roster | optional: with roster_only only listed students may join, and the monitor lists who has not started | owner decision |
@@ -489,8 +491,13 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 
 **Per-student limits**
 
-- At most one active code job (code_eval or code_run) and one active python_ml job per student, active meaning
-  queued, admitted, allocated or running; the page disables Run and Submit until the result arrives. (owner decision)
+- Per student, active meaning queued, admitted, allocated or running: a Run (code_run) is accepted only while no
+  code job of the student is active, a Submit (code_eval) only while no Submit of the student is active, and at most
+  one python_ml job is active. A Submit replaces its student's own queued Run: E2 cancels the Run under its lock,
+  then inserts the Submit. A Run already past queued is not cancelled, since that needs the cancel of FR-10; the
+  Submit is accepted beside it, as a requeue already may leave two jobs active, so a Submit is never refused
+  because of its student's own Run. The page disables Run while any code job of the student is active, and Submit
+  only while a Submit is active. (owner decision)
 - Checked inside the insert transaction under E2's lock, which already serializes every submit (D-125), with one
   query on a partial index of active jobs: no new lock. 409 {"error": "job <id> is still running", "job_id"}.
   Faculty and administrators are not limited; rejudge jobs are not counted; a requeue may leave two active for a
@@ -498,11 +505,15 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 - A submit waits for E2's lock at most 3 s, then answers 503 with Retry-After, so a stalled admission cycle never
   ties up the server's 40 request threads (section 20). (proposal)
 - E2 reads the active-job check before it takes its lock and answers 409 at once, the check under the lock
-  deciding; in a lab sitting a student makes at most 30 Submits per problem (section 19). (proposal)
+  deciding. (proposal)
+- In a lab sitting a student makes at most 30 Submits per problem, and the exam page shows the Submits left for each
+  problem (section 19). (owner decision)
 
 **Push, never poll**
 
 - Results, timer changes and announcements go over the hub; nothing polls. (owner decision)
+- Two one-time reads are allowed, never periodic: a page reads the sitting once when its countdown reaches zero, and
+  reads a job once when it has no result by its derived limit plus 10 s. (owner decision)
 - Topics: user:<user_id> (own jobs and sitting), evaluation:<id> (its students: timer, announcements, end),
   monitor:<id> (its faculty and administrators, after an ownership check), staff (alerts), system (capacity and
   admission, for the pages that subscribe: the system monitor and the notebook panel). (proposal)
@@ -573,6 +584,9 @@ indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
   SET NULL could only collide with jobs_sitting_session_ck (section 23, row 9). (proposal)
 - The DDL below runs after db/schema.sql as the database owner; E2-7 and E2-8 fold it into its CREATE TABLEs,
   triggers and grants. (proposal)
+- docs/drafts/p1_ddl_cases.sql keeps P-1's 119 cases for this DDL (good rows, and one bad row per CHECK, unique
+  index, foreign key, trigger and grant, with the SQLSTATE each expects); E2-7 and E2-8 turn them into tests.
+  (proposal)
 
 ```sql
 BEGIN;
@@ -959,7 +973,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | POST /api/jobs/{id}/cancel | owner, administrators; blocked | plan 10.2 | 202; 403; 404; 409 | X-1 | proposal |
 | GET /api/evaluations | everyone; evaluation (only the open one while a lab sitting is open) | students: published evaluations they may join or start; faculty: their own; administrators: all | 200 [{lab_session_id, title, kind, opens_at, closes_at, duration_s, status, my_sitting}] | E4-8 | proposal |
 | POST /api/evaluations/{id}/sittings | students; always | e2.join (lab) or e2.start (practice), with the token's hash and the client's address | 201 {sitting_id, deadline, server_now}; 403 roster or IP range; 409 already joined, outside the window, a lab sitting open, a draft | E4-8 | proposal |
-| GET /api/sittings/{id} | its student (bound), the evaluation's faculty, administrators; evaluation | the sitting; problems (order, points, title); languages; deadline and server_now; locked; announcements; own verdicts | 200; 403 | E4-8 | proposal |
+| GET /api/sittings/{id} | its student (bound), the evaluation's faculty, administrators; evaluation | the sitting; problems (order, points, title); languages; deadline and server_now; locked; announcements; own verdicts; the Submits left for each problem | 200; 403 | E4-8 | proposal |
 | POST /api/sittings/{id}/end | its student; evaluation | e2.end_sitting | 200 with the summary | E4-8 | proposal |
 | GET, PUT /api/sittings/{id}/drafts/{problem_id}/{language} | its student (bound, not locked), readable by the evaluation's faculty and administrators; evaluation | the draft file | 200; 204; 409 locked or ended; 413 over 64 KiB; 429 within 5 s; 507 when the disk is full | E4-8 | proposal |
 | POST /api/sittings/{id}/flags | its student; evaluation | e2.record_flags with counts {tab, blur, paste} | 204; 429 | E4-8 | proposal |
@@ -1002,7 +1016,7 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 | --- | --- | --- | --- | --- |
 | index.html, login | everyone | user_id and password; the token in sessionStorage, in localStorage while a lab sitting is open (section 19); students go to their open sitting or the evaluation list, faculty and administrators to their evaluations | C-5a | owner decision; the storage proposal |
 | evaluations.html | everyone | students: the published evaluations they may join or start; faculty and administrators: their evaluations with monitor links | C-5a | owner decision |
-| exam.html?sitting= | the sitting's student | problem tabs; statement; editor with server drafts; Run with samples and custom inputs; Submit; results per input and per case; the server's countdown; announcements; end early after a confirmation; the summary; offline and "not saved" banners; a warning 2 minutes before the deadline | C-5a | owner decision; the banners and the warning proposal |
+| exam.html?sitting= | the sitting's student | problem tabs; statement; editor with server drafts; Run with samples and custom inputs; Submit; results per input and per case; the server's countdown; announcements; end early after a confirmation; the summary; offline and "not saved" banners; a warning 2 minutes before the deadline; the Submits left for each problem | C-5a | owner decision; the banners and the warning proposal |
 | monitor.html?evaluation= | its faculty, administrators | rows with each student's active job and its age, solve counts, queue wait, jobs still judging, the board's age, and every control of section 13, each with a confirmation naming the new deadline and the sittings it touches | C-5b | owner decision; the ages and the confirmation's content proposal |
 | exam.html in practice mode, sittings.html?evaluation= | students; faculty and administrators | the practice sitting with its timer; every sitting, the first and the best marked | C-2 | owner decision |
 | problems.html, problem.html?id=, playground.html | everyone outside a lab sitting | section 6 | C-2 | owner decision |
@@ -1015,6 +1029,9 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 - Shared: js/api.js, js/live.js (reconnect with backoff and jitter, a refetch on a sequence gap, onResync) and
   css/app.css as plan 11 describes, written by C-5a; every page is responsive and usable at 360 px (section 1).
   (owner decision; the jitter and the gap refetch proposal)
+- Run is disabled while any code job of the student is active, and Submit only while a Submit is active (section
+  15); a page reads the sitting once when its countdown reaches zero, and a job once when it has no result by its
+  derived limit plus 10 s, never periodically. (owner decision)
 - Every input has a label; state changes go through an aria-live region. (proposal)
 
 ## 19. Access rules
@@ -1045,7 +1062,8 @@ C-5a, C-5b, C-2, C-3.
 - Per user, before any lock: Run and Submit 1 per 2 s, a burst of 3 and 2 in flight, else 429. E2 reads the
   active-job check before it takes its lock, so a 409 never waits for it (section 15). (proposal)
 - In a lab sitting a student makes at most 30 Submits per problem, which bounds what timing and verdicts per case can
-  leak; verdicts and times per case stay visible (section 7). (owner decision for the verdicts; the cap proposal)
+  leak; verdicts and times per case stay visible (section 7), and the exam page shows the Submits left for each
+  problem. (owner decision)
 
 **Lockdown and scope**
 
@@ -1110,7 +1128,7 @@ C-5a, C-5b, C-2, C-3.
   answer tells whether a private problem or a case exists. (proposal)
 - A lab evaluation takes only private problems that no practice evaluation holds, and a problem of a lab evaluation
   whose cases are hidden joins no practice evaluation and not the bank (EV003, section 16); E1's publish_problems
-  refuses it too. (proposal)
+  refuses it too. (owner decision for private problems only; the mechanism proposal)
 - Case files and run outputs are read under DATA_DIR with a byte cap, never through a link (SUMMARY's note on
   reading out/): a program that links its output file to a file under DATA_DIR/problems gets WA and shows nothing, on
   the judge's compare path and on every display, a regression test of E1-2 and E1-3. (proposal)
@@ -1143,7 +1161,7 @@ failure.
 | Scenario | What happens and how it recovers | Tag |
 | --- | --- | --- |
 | The last-minute burst | Submits sent before the deadline count even when judged later. Exam admission stays live until the evaluation has no class-1 job left that has not ended (section 15), so no lower-class head blocks them after closes_at; the summary and the CSV mark submissions still judging, and the monitor shows the drain. X-4+6 measures a burst of 300 students in the last minute. | proposal |
-| A Run blocks a Submit near the deadline | the page disables Run and Submit until the result arrives (section 15), so a Run queued in the burst can keep its student from submitting before the deadline. Pending the owner's OK: a Submit replaces its student's own queued Run (E2 cancels the Run under its lock, then inserts the Submit). | proposal; the owner's OK pending |
+| A Run near the deadline | a Submit replaces its student's own queued Run, and a Run already past queued runs beside the Submit (section 15), so no Run of the student keeps them from submitting before the deadline. | owner decision |
 | An extension after the deadline | SittingSweep (section 13) closes expired sittings every 30 s with an end event and a push; extending everyone also reopens the sittings that ended by the deadline in the last 15 min, and the answer counts the sittings extended and reopened. | proposal |
 | Nobody can join at opens_at | before publishing, faculty runs the preflight (section 13): the address the server sees for the request, the window against server_now and its time zone, the roster count, free disk, capacity and R in slots; a refused join logs join_refused with its reason and address. On WSL2 the server needs mirrored networking or a bridged VM, so that the TCP peer is the student's PC; otherwise the IP range sees every client as the gateway (C-4). | proposal |
 | The sandbox cannot start (Docker down, an image missing) | a start failure ends its job as D-06 says (cancelled, "sandbox failed to start", no requeue); after 3 start failures within 60 s E1 pauses admission (reason "sandbox failing") and alerts staff, so queued jobs wait instead of failing one by one; an administrator resumes once a test job starts; faculty may rejudge the jobs that failed. | proposal |
@@ -1154,7 +1172,7 @@ failure.
 | A database or host stall stops heartbeats | the sweep marks nobody lost for LOST_AFTER_S after its own tick ran late by more than half of it or failed, since that is a stall, not a lost worker; heartbeats and the sweep use their own pool of 2 connections; more than 3 workers lost within 10 s alerts staff (E4-5+6+7). | proposal |
 | A faculty mistake | end now can be undone for 10 min; an extension takes a negative n, never below now plus 60 s; every control carries a request_id, so a repeat applies once; the confirmation names the new deadline and the sittings it touches; end now and an extension over 30 min alert the evaluation's staff (section 13). | proposal |
 | A rejudge storm or a rejudge during the window | its jobs are class 3, outside the reserve, so live class-1 work is not slowed; they are inserted 100 a transaction, releasing E2's lock between batches, at most 2,000 a rejudge, the count shown before it starts; cancel rejudge cancels its queued jobs; their events carry rejudge_of, and a page waits only for the job it sent, so a rejudge never disables a Run or a Submit; results take the newest rejudge. | proposal |
-| A lost result or timer change | every event of a topic carries a sequence number and a page that sees a gap refetches; the hub pings each socket, so a half-open connection closes and the page reconnects and refetches; the monitor shows each student's active job and its age, and faculty may cancel a stuck job once X-1 exists. Pending the owner's OK, as "push, never poll" stands: a page reads once when its countdown reaches zero, and once when its job has no result by its derived limit plus 10 s. | proposal; the two reads pending the owner's OK |
+| A lost result or timer change | every event of a topic carries a sequence number and a page that sees a gap refetches; the hub pings each socket, so a half-open connection closes and the page reconnects and refetches; the monitor shows each student's active job and its age, and faculty may cancel a stuck job once X-1 exists. Two one-time reads, never periodic: a page reads the sitting once when its countdown reaches zero, and a job once when it has no result by its derived limit plus 10 s (section 15). | proposal; the two reads owner decision |
 | A student's PC dies, or a second device | the sitting stays open and bound; a login elsewhere gets 403; faculty moves the sitting, which ends every login session of the student (E4) and clears the binding (E2), so only a new login binds it and the old PC cannot rebind first; drafts reload; the deadline stands unless faculty extends; a refused request logs binding_refused and flags the monitor row "second device blocked"; another browser on the same PC is another device. | owner decision (move, binding); the rest proposal |
 | The network drops | the page keeps the editor and the last deadline; draft saves retry with backoff; Run and Submit show offline; on reconnect the page refetches; a Submit that reaches the server after the deadline is refused, so the page warns 2 minutes before it. | proposal |
 | An extension during a pending submit | the submit holds the sitting row FOR SHARE; the extension waits for it, or the submit waits for the extension; a submit refused at the old deadline passes when sent again after the extension. | proposal |
@@ -1191,7 +1209,7 @@ failure.
 | python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by E2-7 | the cap before the parse; E4's bound on concurrent python_ml validations (SUMMARY, D-155); a child process with OS limits if E2-7's measure exceeds the budget | E2-7, E4-2+3 | proposal |
 | Draft save | 64 KiB a file, 5 MiB a sitting, the evaluation's problems and languages only, one save per 5 s a student | 5 MiB a sitting; at most 13 KiB/s a student | caps and rate before the write; write and rename | E4-8 | proposal |
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once | the limiter and the semaphore before bcrypt | E4-2+3 | proposal |
-| Run and Submit requests | 1 per 2 s a user, a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | proposal |
+| Run and Submit requests | 1 per 2 s a user, a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits; the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
 | Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
 | Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |
@@ -1235,7 +1253,7 @@ failure.
 | 13 | jobs gains the sitting | sitting_id determines lab_session_id inside jobs | keep the baseline column, tied by the composite foreign key (sitting_id, lab_session_id, user_id) to sittings, as M2 ties the audit, plus (lab_session_id, problem_id) to evaluation_problems | E2-8 | proposal |
 | 14 | administrators run evaluation controls | plan 10.3: administrator 403 on lab sessions | administrators run every control; owning an evaluation stays faculty only (FA001) | E4-8 | owner decision |
 | 15 | exam admission | seed session 7 is an exam open from now minus 1 h to now plus 12 h, so exam admission would be live in every seeded test database and on every development server | exam admission needs a published evaluation; seed 7 is a draft that tests and the demo script publish | E2-8, E2-9 | proposal |
-| 16 | hidden cases shown after a bank Submit or a practice sitting | a problem reused from an unreleased lab evaluation would leak its cases | section 19's rule against adding or publishing it | E2-8, E1-4 | proposal |
+| 16 | hidden cases shown after a bank Submit or a practice sitting | a problem reused from an unreleased lab evaluation would leak its cases | section 19's rules: a lab evaluation takes only private problems that no practice evaluation holds, and its problems stay out of practice evaluations and the bank while their cases are hidden | E2-8, E1-4 | owner decision |
 | 17 | joins inside the window, early ends, invariant 3 | none: every event and push goes through after_commit, and the monitor feed runs outside transactions and never calls E2 (SUMMARY, D-104, D-123) | stated as rules in sections 13 and 15 | E2-8, E4-8 | owner decision |
 | 18 | a failed sandbox start ends its job | D-06 (plan 17.1) ends it cancelled with no requeue; D-72 tells E1-2 to "stop, confirm, release, requeue" | keep D-06, since the baseline requeues only lost workers; E1-2 corrects D-72's wording; the breaker of section 20 stops a cascade | E1-2 | proposal |
 
