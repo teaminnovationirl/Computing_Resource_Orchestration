@@ -108,12 +108,13 @@ pyright shows 0 errors on the changed files and ruff check . shows 0 findings.
 
 - Package names follow docs/IMPLEMENTATION_PLAN.md section 3.4: app/e1_execution, app/e2_scheduling, app/e3_allocation, app/e4_monitoring. Ignore the folder names in docs/LAN_BUILD_GUIDE.md.
 - Never read a whole document except docs/PRODUCT_SPEC.md. Read only the sections the slice prompt names. docs/PROJECT_CONTEXT.md is the baseline and wins every conflict, except where docs/PRODUCT_SPEC.md records a scope decision of mine.
-- Read docs/PRODUCT_SPEC.md before any slice it names. It records scope I decided beyond the baseline; where it differs from the plan or the baseline it wins, and each difference is logged in decisions.md.
+- Before any slice that docs/PRODUCT_SPEC.md names, read sections 9 and 10 and the sections its row in section 9 lists. It records scope I decided beyond the baseline; where it differs from the plan or the baseline it wins, and each difference is logged in decisions.md.
 - docs/LAN_BUILD_GUIDE.md is only for LAN, agent, discovery, isolate and deployment slices, and only the section the prompt names. Where it differs from the plan, docs/decisions.md decides.
 - Liveness and heartbeat SQL uses clock_timestamp(), never now().
 - Live updates are published by transition() after commit. Do not add pg_notify triggers unless docs/decisions.md says so.
 - At the start of every session read docs/SUMMARY.md first. Do not explore the codebase to rebuild context. Read only the files it points to.
 - Before every commit, update docs/SUMMARY.md and commit it with the code. A slice is not done until it is updated.
+- After each numbered step of a plan, write that step's results (counts, measurements, planted-bug outcomes) into the last-session section of docs/SUMMARY.md, uncommitted, so a session cut off by a usage limit can resume without redoing them.
 - If a Superpowers skill conflicts with this file, this file wins. Use the 3 line plan and wait for my OK. Do not write design or plan documents unless asked.
 
 ## Machine limits (permanent; the development laptop hung under load on 2026-11-19)
