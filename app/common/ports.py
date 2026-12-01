@@ -36,6 +36,11 @@ class E2Port(Protocol):
     def set_policy(self, policy: Literal["fcfs", "need"]) -> None: ...     # proposal name
     def queue_view(self) -> list[QueueEntry]: ...                          # proposal name
     def admission_state(self) -> AdmissionState: ...                       # PRODUCT_SPEC section 17
+    def active_job(self, user: User, workload_type: str) -> int | None:
+        """Read-only (D-208): the job a new job of workload_type would collide with (section 15), None if none, for
+        E4 to answer 409 before it reads an upload byte; E4 must therefore read workload_type before the file part.
+        submit()'s check under E2's lock still decides."""
+        ...
 
 
 class E1Port(Protocol):

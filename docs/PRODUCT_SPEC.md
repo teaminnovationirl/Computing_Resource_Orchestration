@@ -506,9 +506,19 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
   Faculty and administrators are not limited; rejudge jobs are not counted; a requeue may leave two active for a
   while. (proposal)
 - A submit waits for E2's lock at most 3 s, then answers 503 with Retry-After, so a stalled admission cycle never
-  ties up the server's 40 request threads (section 20). (proposal)
+  ties up the server's 40 request threads (section 20); past 8 submits already waiting it answers 503 at once
+  (D-206). (proposal)
 - E2 reads the active-job check before it takes its lock and answers 409 at once, the check under the lock
   deciding. (proposal)
+- E2Port.active_job(user, workload_type) gives that read to E4, which answers 409 before it reads an upload byte, so
+  it needs workload_type before the file part; the check under E2's lock still decides (D-208). (owner decision,
+  2026-12-01)
+- Students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and
+  administrators keep them for the KPI runs. E2's submit refuses them, and E4-2+3's role matrix too (section 23,
+  row 11, D-207). (owner decision, 2026-12-01)
+- A sitting Submit that reaches the server before its deadline counts even when E2's lock wait or the cap of 8
+  waiters turns it away with a 503: E2-8's plan picks the mechanism, the page retries a 503 by itself (C-5a), and
+  X-4+6's last-minute burst counts every 503 of a sitting Submit, target 0 (D-209). (owner decision, 2026-12-01)
 - In a lab sitting a student makes at most 30 Submits per problem, and the exam page shows the Submits left for each
   problem (section 19). (owner decision)
 
@@ -962,7 +972,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | POST /api/auth/login | public; always | plan 10.1, throttled (section 19) | 200 {token, role, user_id}; 400 a password over 72 bytes; 401; 429 | E4-2+3 | proposal |
 | POST /api/auth/logout | any; always | ends the login session | 204; 409 while a lab sitting is open | E4-2+3 | proposal |
 | GET /api/me | any; always | the user and the open sitting | 200 {user_id, role, sitting (sitting_id, lab_session_id, kind, deadline) or null, server_now} | E4-2+3, E4-8 | proposal |
-| POST /api/jobs | any; blocked, evaluation with sitting_id | e2.submit; multipart: workload_type, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
+| POST /api/jobs | any; blocked, evaluation with sitting_id | e2.active_job before any file part is read (409 at once), then e2.submit; multipart: workload_type before the file parts, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
 | GET /api/jobs?owner=me or all&before= | own; faculty and administrators all; blocked | 50 a page, newest first | 200 | E4-2+3 | proposal |
 | GET /api/jobs/{id} | owner, faculty, administrators; evaluation for the open sitting's jobs | the job with history, attempts, case verdicts and compile log | 200; 404 | E4-2+3 | proposal |
 | GET /api/jobs/{id}/first_failing | the job's owner; blocked | for the owner's own bank job outside a sitting that was not accepted: the first failing case and the program's output, from the job's own test results, each cut at 4 KiB | 200; 404 | E4-9 | proposal |
@@ -1003,6 +1013,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | Method | Does | Slice | Tag |
 | --- | --- | --- | --- |
 | E2Port.admission_state() | paused, reason, policy, in_doubt, and the ages of E2's lock and of the last cycle; from E2-9 also exam_mode, the live evaluations and R | E2-7, E2-9 | proposal |
+| E2Port.active_job(user, workload_type) | read-only: the job a new job of the user would collide with (section 15), or none; E4 calls it before it reads an upload byte (D-208) | E2-7 | owner decision |
 | E2Port.join(user, lab_session_id, token_hash, client_ip), E2Port.start(user, lab_session_id) | create a sitting (section 11) | E2-8 | proposal |
 | E2Port.end_sitting(sitting_id, by), extend(lab_session_id, seconds, by, user_id=None), end_now(lab_session_id, by) | section 13 | E2-8 | proposal |
 | E2Port.lock(sitting_id, by), unlock(...), move(...), reopen(sitting_id, by, seconds=0), bind(sitting_id, token_hash) | sections 13 and 19 | E2-8 | proposal |
@@ -1275,6 +1286,7 @@ failure.
 | 8 | not baseline: plan 8.1, 10.2, 10.3, 10.4 and 11; D-86, D-96, D-97, D-102, D-150 | replaced as sections 7, 8, 9, 12, 15, 17, 18 and 19 say | the owner's decisions of 2026-11-27 | D-163, D-167, D-174, D-177, D-179, D-182 | owner decision |
 | 9 | context section 11's delete rules: SET NULL for jobs.lab_session_id | RESTRICT | a job names a session only through its sitting, so SET NULL could only collide with jobs_sitting_session_ck | D-178 | proposal |
 | 10 | FR-12 and NFR-08: a worker is lost after 6 s without heartbeats | after a stall of the sweep or of the database, the sweep marks nobody lost for LOST_AFTER_S more | a stall would otherwise mark every running worker lost at once and spend their retries | D-184 | proposal |
+| 11 | FR-02: any user submits any workload type | students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and administrators keep them for the KPI runs | a student's benchmark job takes up to the whole server for 10 to 30 minutes, outside the per-student limits (E2-7's security review) | D-207 | owner decision |
 
 ## 24. Bonus, after the demo
 

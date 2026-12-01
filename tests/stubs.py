@@ -64,6 +64,7 @@ class StubE2(_Recorder):
         self.cancel_result = True
         self.queue: list[QueueEntry] = []
         self.admission = AdmissionState(False, None, "fcfs", None, None, None)
+        self.active: int | None = None  # what active_job() answers
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
         self._record("submit", user, req, source)
@@ -100,6 +101,10 @@ class StubE2(_Recorder):
     def admission_state(self) -> AdmissionState:
         self._record("admission_state")
         return self.admission
+
+    def active_job(self, user: User, workload_type: str) -> int | None:
+        self._record("active_job", user, workload_type)
+        return self.active
 
 
 class StubE3(_Recorder):

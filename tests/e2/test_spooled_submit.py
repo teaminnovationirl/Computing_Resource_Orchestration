@@ -33,6 +33,8 @@ from tests.helpers import TempDb, assert_invariants, link_folder, logged, make_u
 Spool = Callable[[bytes], Path]
 
 STUDENT = User("01FE24BCS901", "student")
+# cpu_bound is for faculty and administrators since D-207 (students get 403)
+FACULTY = User("FAC001", "faculty")
 C_SOURCE = b'#include <stdio.h>\nint main(void) { int n; return scanf("%d", &n) != 1; }\n'
 CPP_SOURCE = b"#include <iostream>\nint main() { int n; std::cin >> n; std::cout << n << '\\n'; }\n"
 JAVA_SOURCE = b"public class Main { public static void main(String[] a) { System.out.println(42); } }\n"
@@ -76,9 +78,9 @@ def files_under(root: Path) -> dict[str, bytes]:
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
-def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Any) -> tuple[str | None, str]:
+def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Any, user: User = STUDENT) -> tuple[str | None, str]:
     with pytest.raises(ApiError) as caught:
-        e2.submit(STUDENT, req, source)
+        e2.submit(user, req, source)
     assert caught.value.status == 400
     return caught.value.field, caught.value.error
 
@@ -172,7 +174,7 @@ def test_a_source_that_is_not_a_path_gets_the_400_of_validation(e2: E2Service, s
                                                                 source: Any, expected: tuple[str, str]):
     """Catches the spool check turning a missing source into a server error (V1 sends None and expects a 400
     on source), and bytes, the old form of the port, still accepted after the change of D-90."""
-    assert refused_by_submit(e2, CPU, source) == expected
+    assert refused_by_submit(e2, CPU, source, FACULTY) == expected
     assert list(tmp_path.iterdir()) == []
     nothing_queued(e2, seeded)
 
@@ -186,7 +188,7 @@ def test_an_accepted_upload_is_moved_into_its_payload_folder_not_copied(e2: E2Se
     DATA_DIR."""
     path = spool(C_SOURCE)
     before = os.stat(path)
-    payload_path = job_row(e2.submit(STUDENT, CPU, path).job_id)[4]
+    payload_path = job_row(e2.submit(FACULTY, CPU, path).job_id)[4]
     assert not os.path.lexists(path)
     assert os.path.samestat(before, os.stat(tmp_path / payload_path / "prog.c"))
     assert files_under(tmp_path) == {f"{payload_path}/prog.c": C_SOURCE}
@@ -208,7 +210,8 @@ def test_a_refused_upload_stays_in_the_spool_untouched(e2: E2Service, seeded: Te
         req = change(req, inputs=(RunInput(spool(b"7\n")),))
     path = spool(source)
     before = os.stat(path)
-    assert refused_by_submit(e2, req, path) == expected
+    user = FACULTY if req.workload_type in service.BENCHMARK_TYPES else STUDENT  # staff's since D-207
+    assert refused_by_submit(e2, req, path, user) == expected
     assert path.read_bytes() == source and os.path.samestat(before, os.stat(path))
     assert not (tmp_path / "payloads").exists()
     nothing_queued(e2, seeded)
@@ -381,7 +384,7 @@ def test_an_input_never_shows_in_a_repr_or_a_log_line(e2: E2Service, seeded: Tem
     req = change(RUN, inputs=(RunInput(spool(secret)),))
     assert "TOP-SECRET" not in repr(req) and "inputs" not in repr(req)
     e2.submit(STUDENT, req, spool(PY_SOURCE))
-    refused_by_submit(e2, change(CPU, inputs=(RunInput(spool(secret)),)), spool(C_SOURCE))
+    refused_by_submit(e2, change(CPU, inputs=(RunInput(spool(secret)),)), spool(C_SOURCE), FACULTY)
     assert [line["type_code"] for line in logged(json_log, "submit")] == ["code_run"]
     assert [line["field"] for line in logged(json_log, "submit_refused")] == ["input_1"]
     assert "TOP-SECRET" not in json_log.read_text(encoding="utf-8")
@@ -404,6 +407,6 @@ def test_the_payload_folder_is_made_inside_a_resolved_payloads_folder(e2: E2Serv
 
     assert not (tmp_path / "payloads").exists()
     monkeypatch.setattr(Path, "resolve", spy)
-    e2.submit(STUDENT, CPU, spool(C_SOURCE))
+    e2.submit(FACULTY, CPU, spool(C_SOURCE))
     assert resolved and all(exists for _, exists in resolved), resolved
     assert_invariants(settled=True)

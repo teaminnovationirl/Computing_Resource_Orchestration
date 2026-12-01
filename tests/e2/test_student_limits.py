@@ -351,7 +351,10 @@ def test_admission_state_answers_while_another_thread_holds_e2s_lock(e2_stubbed:
         assert holding.wait(10)
         db_clock.advance(7)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            state = pool.submit(e2.admission_state).result(timeout=1)
+            try:
+                state = pool.submit(e2.admission_state).result(timeout=1)
+            finally:
+                release.set()  # before the pool waits for its worker, so a failure costs 1 s, not 30
     finally:
         release.set()
         holder.join(10)
@@ -391,4 +394,89 @@ def test_past_the_waiter_cap_a_submit_answers_503_at_once(e2: E2Service, seeded:
         results = [future.result(timeout=30) for future in futures]
     assert (caught.value.status, caught.value.retry_after_s) == (503, 2) and elapsed < 1.0
     assert [result.state for result in results] == ["queued", "queued"]
+    assert_invariants(settled=True)
+
+
+# ---- the owner's decisions of 2026-12-01: benchmark types for staff (D-207), active_job() (D-208) ----------------
+
+BENCHMARK = SubmitRequest("cpu_bound", 1000, 512, 0, 5, source_name="prog.c")
+
+
+@pytest.mark.parametrize("type_code", ["cpu_bound", "mem_bound", "gpu_bound", "mixed"])
+def test_students_are_refused_the_benchmark_types_with_403(e2: E2Service, seeded: TempDb, spool: Spool,
+                                                           tmp_path: Path, type_code: str):
+    """D-207, a deviation from FR-02: a student's benchmark job could take the whole server for up to 30 minutes outside
+    the per-student limits, so students get 403 before anything is read, validated or moved; any role but faculty and
+    administrator gets it, so a new role fails closed; faculty and administrators keep the types for the KPI runs.
+    Catches the rule left out, a check written as role == "student", the check made after validation (a broken
+    request would get its 400 instead), and a refusal that consumes or moves the upload (code review of the follow-up)."""
+    req = replace(BENCHMARK, workload_type=type_code)
+    for user, request in ((student(), req), (User(make_user("student"), cast(Any, "guest")), req),
+                          (student(), replace(req, time_limit_s=601, source_name="prog.h"))):
+        path = spool(C)
+        with pytest.raises(ApiError) as caught:
+            e2.submit(user, request, path)
+        assert (caught.value.status, caught.value.field, caught.value.error) == (
+            403, "workload_type", "is for faculty and administrators only")
+        assert path.read_bytes() == C
+    assert not (tmp_path / "payloads").exists() and job_count() == 0
+    for staff in (User("FAC001", "faculty"), User("ADM001", "administrator")):
+        assert e2.submit(staff, req, spool(C)).state == "queued"
+    assert_invariants(settled=True)
+
+
+def test_active_job_names_the_job_a_new_one_would_collide_with(e2: E2Service, seeded: TempDb, spool: Spool):
+    """D-208: the read E4 makes before it reads an upload byte, the same as submit()'s before E2's lock: a Run collides
+    with any active code job, a Submit with an active Submit only (it replaces or goes beside a Run, D-186), python_ml
+    with python_ml; staff, the benchmark types and unknown types collide with nothing. Each answer is the job_id that
+    submit()'s 409 names."""
+    user = student()
+    assert [e2.active_job(user, kind) for kind in ("code_run", "code_eval", "python_ml")] == [None, None, None]
+    run = e2.submit(user, RUN, spool(PY))
+    assert [e2.active_job(user, kind) for kind in ("code_run", "code_eval", "python_ml")] == [run.job_id, None, None]
+    submit = e2.submit(user, SUBMIT, spool(C))  # replaces the queued Run
+    ml = e2.submit(user, ML, spool(PY))
+    assert [e2.active_job(user, kind) for kind in ("code_run", "code_eval", "python_ml")] == [
+        submit.job_id, submit.job_id, ml.job_id]
+    for kind in ("code_run", "python_ml"):
+        with pytest.raises(ApiError) as caught:
+            e2.submit(user, RUN if kind == "code_run" else ML, spool(PY))
+        assert caught.value.job_id == e2.active_job(user, kind)
+    assert [e2.active_job(user, kind) for kind in ("cpu_bound", "no_such_type")] == [None, None]
+    # the same user_id, which holds active jobs, under other roles: staff collide with nothing, a new role fails closed
+    for role in ("faculty", "administrator"):
+        assert e2.active_job(User(user.user_id, cast(Any, role)), "code_run") is None
+    assert e2.active_job(User(user.user_id, cast(Any, "guest")), "code_run") == submit.job_id
+    assert_invariants(settled=True)
+
+
+def test_active_job_answers_while_e2s_lock_is_held_and_writes_nothing(e2: E2Service, seeded: TempDb, spool: Spool):
+    """D-208: read-only, never E2's lock, so E4's check before the upload never waits behind a stalled cycle. Catches
+    the read taken under the lock (no answer within 1 s) and a read that writes."""
+    user = student()
+    run = e2.submit(user, RUN, spool(PY))
+    with tx("E2") as cur:
+        before = cur.execute("SELECT (SELECT count(*) FROM jobs), (SELECT max(event_id) FROM job_state_history)").fetchone()
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with e2.lock:
+            holding.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert holding.wait(10)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                answer = pool.submit(e2.active_job, user, "code_run").result(timeout=1)
+            finally:
+                release.set()  # before the pool waits for its worker, so a failure costs 1 s, not 30
+    finally:
+        release.set()
+        holder.join(10)
+    assert answer == run.job_id
+    with tx("E2") as cur:
+        assert cur.execute("SELECT (SELECT count(*) FROM jobs), (SELECT max(event_id) FROM job_state_history)").fetchone() == before
     assert_invariants(settled=True)
