@@ -18,11 +18,19 @@ from app.common.db import tx
 from app.common.errors import ApiError
 from app.common.types import SubmitRequest, User
 from app.e2_scheduling import E2Service
-from tests.helpers import TempDb, assert_invariants, zip_of
+from tests.helpers import TempDb, assert_invariants, make_user, zip_of
 
 # db/seed.sql: type -> (default need class, max_time_limit_s); S0 allocatable maxima (context §3).
-TYPES = {"code_eval": (2, 60), "cpu_bound": (3, 600), "mem_bound": (3, 600), "gpu_bound": (3, 1800),
+TYPES = {"code_eval": (2, 300), "cpu_bound": (3, 600), "mem_bound": (3, 600), "gpu_bound": (3, 1800),
          "mixed": (3, 600), "python_ml": (3, 3600)}
+# PRODUCT_SPEC section 12 (D-165, D-166), by type and extension: (cpu, ram, vram, time) of the profile. A field not
+# sent takes the profile's value; one sent must not pass it. Problem 12 (10 cases of 1,000 ms, 256 MiB) derives
+# 28 s in C and C++ and 48 s in Java and Python; python_ml sends no ml_profile here, so it has the CPU profile.
+PROFILES = {"code_eval": {"c": (1000, 256, 0, 28), "cpp": (1000, 256, 0, 28), "java": (1000, 256, 0, 48),
+                          "py": (1000, 256, 0, 48)},
+            "python_ml": {"py": (2000, 4096, 0, 1800), "zip": (2000, 4096, 0, 1800)}}
+LOWS = (100, 64, 0, 1)  # cpu, ram, vram, time: today's minima
+BENCHMARKS = ("cpu_bound", "mem_bound", "gpu_bound", "mixed")  # faculty's and administrators' (D-207)
 CPU_MAX, RAM_MAX, VRAM_MAX = 28800, 117964, 14745
 SOURCE_MAX = 65536
 FIELDS = ["workload_type", "problem_id", "lab_session_id", "time_limit_s", "ram_mib", "vram_mib",
@@ -54,9 +62,13 @@ def well_formed(rng: random.Random) -> tuple[SubmitRequest, bytes]:
         source = zip_of({"main.py": text(rng), "data/train.csv": b"x,y\n1,2\n"})
     else:
         source = text(rng)
-    req = SubmitRequest(type_code, rng.randint(100, CPU_MAX), rng.randint(64, RAM_MAX),
-                        rng.choice([0, rng.randint(0, VRAM_MAX)]), rng.randint(1, TYPES[type_code][1]),
-                        problem_id=12 if type_code == "code_eval" else None,
+    profile = PROFILES.get(type_code, {}).get(extension)
+    if profile is None:
+        vector: tuple[int | None, ...] = (rng.randint(100, CPU_MAX), rng.randint(64, RAM_MAX),
+                                          rng.choice([0, rng.randint(0, VRAM_MAX)]), rng.randint(1, TYPES[type_code][1]))
+    else:  # each field sent within the profile, or left out
+        vector = tuple(rng.choice([None, rng.randint(low, high)]) for low, high in zip(LOWS, profile, strict=True))
+    req = SubmitRequest(type_code, *vector, problem_id=12 if type_code == "code_eval" else None,
                         lab_session_id=rng.choice([None, 7, 8]), source_name=f"{stem}.{extension}")
     return req, source
 
@@ -78,14 +90,18 @@ def broken(rng: random.Random, req: SubmitRequest, source: bytes, field: str,
         else:
             choices = [None, b"", b"x" * (SOURCE_MAX + 1), NOT_UTF8]
         return req, rng.choice(choices)
+    profile = PROFILES.get(req.workload_type, {}).get(req.source_name.rpartition(".")[2])
+    # one past the profile for a profile type, where a missing field is no fault; else one past the server's bound
+    cpu, ram, vram, time = profile or (CPU_MAX, RAM_MAX, VRAM_MAX, TYPES[req.workload_type][1])
+    missing: list[Any] = [] if profile else [None]
     values: dict[str, list[Any]] = {
         "workload_type": [None, "", "no_such_type", "CODE_EVAL", 7],
         "problem_id": [None, 999999, "12", True, 12.0] if req.workload_type == "code_eval" else [12, 999999],
         "lab_session_id": [999999, closed, future, "7", True, 7.0],
-        "time_limit_s": [0, -1, TYPES[req.workload_type][1] + 1, None, 5.0, True],
-        "ram_mib": [63, RAM_MAX + 1, None, 512.0, "512"],
-        "vram_mib": [-1, VRAM_MAX + 1, None, 0.0, True],
-        "cpu_millicores": [99, CPU_MAX + 1, None, 1000.0, False],
+        "time_limit_s": [0, -1, time + 1, 5.0, True, *missing],
+        "ram_mib": [63, ram + 1, 512.0, "512", *missing],
+        "vram_mib": [-1, vram + 1, 0.0, True, *missing],
+        "cpu_millicores": [99, cpu + 1, 1000.0, False, *missing],
         "source_name": (["", None, "x.c", "x.java", "x.ZIP", "x.tar.gz"] if ml
                         else ["", None, "x.C", "x.h", "x.zip", "x.c.exe", "x", "x.Py", 5]),
     }
@@ -128,8 +144,13 @@ def test_v1_every_decision_of_1000_requests_is_right(e2: E2Service, seeded: Temp
     left: dict[Path, bytes] = {}  # the refused uploads, which submit() must leave in the spool
     for i, case in enumerate(cases):
         source = spool(case.source) if isinstance(case.source, bytes) else case.source
+        # a new student each time: a student has one active Submit and one python_ml job (section 15); the
+        # benchmark types are staff's since D-207, so a student's turn with one goes to faculty
+        user = USERS[i % len(USERS)]
+        if user.role == "student":
+            user = USERS[1] if case.req.workload_type in BENCHMARKS else User(make_user("student"), "student")
         try:
-            result = e2.submit(USERS[i % len(USERS)], case.req, source)
+            result = e2.submit(user, case.req, source)
         except ApiError as refusal:
             if isinstance(source, Path):
                 left[source] = case.source

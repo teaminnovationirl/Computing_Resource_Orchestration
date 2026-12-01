@@ -280,7 +280,7 @@ def test_the_cycle_line_is_info_only_when_the_cycle_changed_something_or_held_th
 
 def test_a_submit_wakes_the_loop(e2_stubbed: E2Service, spool: Callable[[bytes], Path]):
     assert not e2_stubbed.wake.is_set()
-    e2_stubbed.submit(User("01FE24BCS901", "student"),
+    e2_stubbed.submit(User("FAC001", "faculty"),  # cpu_bound is staff's since D-207
                       SubmitRequest("cpu_bound", 100, 64, 0, 5, source_name="prog.py"), spool(b"print(42)\n"))
     assert e2_stubbed.wake.is_set()
 

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import psycopg
 
 TABLES = {
-    "users", "login_sessions", "lab_sessions", "problems", "test_cases", "workload_types",
+    "users", "login_sessions", "lab_sessions", "problems", "problem_tags", "test_cases", "workload_types",
     "jobs", "job_state_history", "attempts", "worker_liveness", "test_results",
     "resources", "allocations", "allocation_items", "allocation_audit",
 }
@@ -15,6 +15,7 @@ FOREIGN_KEYS = {
     ("login_sessions", ("user_id",), "users", "c"),
     ("lab_sessions", ("faculty_id",), "users", "r"),
     ("problems", ("created_by",), "users", "r"),
+    ("problem_tags", ("problem_id",), "problems", "c"),  # E2-7 (PRODUCT_SPEC section 16): E1 owns both
     ("test_cases", ("problem_id",), "problems", "c"),
     ("jobs", ("user_id",), "users", "r"),
     ("jobs", ("type_code",), "workload_types", "r"),
@@ -40,13 +41,13 @@ NEW_ALLOCATION = "INSERT INTO allocations (job_id) VALUES (%s) RETURNING allocat
 RACES = 100
 
 
-def test_fifteen_tables(owner_tx):
+def test_sixteen_tables(owner_tx):
     rows = owner_tx.all("SELECT table_name FROM information_schema.tables "
                         "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
     assert {name for (name,) in rows} == TABLES
 
 
-def test_seventeen_foreign_keys_with_baseline_delete_rules(owner_tx):
+def test_eighteen_foreign_keys_with_baseline_delete_rules(owner_tx):
     rows = owner_tx.all("""
         SELECT c.conrelid::regclass::text, array_agg(a.attname::text ORDER BY k.ord),
                c.confrelid::regclass::text, c.confdeltype::text
@@ -56,7 +57,7 @@ def test_seventeen_foreign_keys_with_baseline_delete_rules(owner_tx):
         WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace
         GROUP BY c.oid, c.conrelid, c.confrelid, c.confdeltype""")
     keys = [(child, tuple(cols), parent, rule) for child, cols, parent, rule in rows]
-    assert len(keys) == 17
+    assert len(keys) == 18
     assert set(keys) == FOREIGN_KEYS
 
 

@@ -14,7 +14,6 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from operator import attrgetter, le
 from types import TracebackType
 from zoneinfo import ZoneInfo
 
@@ -22,10 +21,9 @@ import pytest
 
 from app.common.types import QueueEntry, Vector
 from app.e2_scheduling.queue import JobQueue
+from tests.helpers import ARRIVAL, NEED, assert_same
 
 T0 = datetime(2026, 11, 21, 9, 0, tzinfo=UTC)
-ARRIVAL = attrgetter("submitted_at", "job_id")               # the two orders of plan 8.2, written out
-NEED = attrgetter("need_class", "submitted_at", "job_id")
 
 
 def job(job_id: int, need_class: int = 3, at: int = 0, cpu: int = 100) -> QueueEntry:
@@ -39,22 +37,6 @@ def ids(entries: list[QueueEntry]) -> list[int]:
 
 def jid(entry: QueueEntry | None) -> int | None:
     return None if entry is None else entry.job_id
-
-
-def assert_same(q: JobQueue, model: list[QueueEntry]) -> None:
-    """The map, the live heap items and the live FIFO items hold exactly the model's jobs, each once and in
-    the model's orders; the heap keeps the heap property and the FIFO list is sorted from its head. Calls
-    nothing that changes the queue, so stale items stay where the operations left them."""
-    by_arrival, by_need = sorted(model, key=ARRIVAL), sorted(model, key=NEED)
-    assert {job_id: entry for job_id, (entry, _) in q._map.items()} == {e.job_id: e for e in model}
-    version = {job_id: v for job_id, (_, v) in q._map.items()}
-    heap, fifo = q._heap, q._fifo[q._head:]
-    assert all(map(le, heap, heap[1::2])) and all(map(le, heap, heap[2::2]))  # each parent <= its children
-    assert [e.job_id for _, _, e in sorted(i for i in heap if version.get(i[2].job_id) == i[1])] == ids(by_need)
-    assert all(map(le, fifo, fifo[1:]))
-    assert [e.job_id for _, v, e in fifo if version.get(e.job_id) == v] == ids(by_arrival)
-    assert len(q) == len(model)
-    assert q.in_fifo_order() == by_arrival and q.in_need_order() == by_need
 
 
 @pytest.mark.parametrize("seed", range(20))

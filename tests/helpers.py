@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from operator import attrgetter, le
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Final, LiteralString, TypeVar
@@ -180,15 +181,22 @@ def make_job(state: JobState = "queued", vector: Vector = DEFAULT_JOB_VECTOR, ne
     publishes a capacity event; the S0 capacity is loaded first when resources is empty. Every
     other step runs through transition() in its own tx(), so completed, failed and released jobs
     hold nothing, as after a release (D-73)."""
-    steps = PATH[state]  # an unknown state fails here, before anything is written
+    PATH[state]  # an unknown state fails here, before anything is written
     user_id = make_user("student")
     with tx("E2") as cur:
         cur.execute("INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) "
                     "VALUES ('cpu_bound', 3, 600) ON CONFLICT DO NOTHING")
         request = SubmitRequest("cpu_bound", vector.cpu_millicores, vector.ram_mib, vector.vram_mib, 5)
         job_id, _ = insert_job(cur, user_id, request, need_class, "payloads/test")
+    advance(job_id, state, vector)
+    return job_id
+
+
+def advance(job_id: int, state: JobState, vector: Vector = DEFAULT_JOB_VECTOR) -> None:
+    """Move a queued job along PATH[state], as make_job() does: each step in the engine that makes it (plan 7.2),
+    allocated and running jobs through e3 allocate() of vector, every other step through transition()."""
     current: JobState = "queued"
-    for step in steps:
+    for step in PATH[state]:
         engine = ACTOR[(current, step)]
         if step == "allocated" and state in ("allocated", "running"):
             _allocate(job_id, vector)
@@ -196,7 +204,6 @@ def make_job(state: JobState = "queued", vector: Vector = DEFAULT_JOB_VECTOR, ne
             with tx(engine) as cur:
                 transition(cur, job_id, step, engine, f"test: {step}")
         current = step
-    return job_id
 
 
 def _allocate(job_id: int, vector: Vector) -> None:
@@ -318,6 +325,35 @@ def queue_entry(job_id: int) -> QueueEntry:
                           "FROM jobs WHERE job_id = %s", (job_id,)).fetchone()
     assert row is not None, f"no job {job_id}"
     return QueueEntry(job_id, row[0], row[1], row[2], Vector(row[3], row[4], row[5]))
+
+
+# JobQueue's contract (plan 8.2, D-103), checked from outside: moved here from test_queue.py for E2-7's races.
+ARRIVAL: Final = attrgetter("submitted_at", "job_id")  # the two orders of plan 8.2, written out
+NEED: Final = attrgetter("need_class", "submitted_at", "job_id")
+
+
+def assert_same(q: JobQueue, model: list[QueueEntry]) -> None:
+    """The map, the live heap items and the live FIFO items hold exactly the model's jobs, each once and in
+    the model's orders; the heap keeps the heap property and the FIFO list is sorted from its head. Calls
+    nothing that changes the queue, so stale items stay where the operations left them."""
+    by_arrival, by_need = sorted(model, key=ARRIVAL), sorted(model, key=NEED)
+    assert {job_id: entry for job_id, (entry, _) in q._map.items()} == {e.job_id: e for e in model}
+    version = {job_id: v for job_id, (_, v) in q._map.items()}
+    heap, fifo = q._heap, q._fifo[q._head:]
+    assert all(map(le, heap, heap[1::2])) and all(map(le, heap, heap[2::2]))  # each parent <= its children
+    assert [e.job_id for _, _, e in sorted(i for i in heap if version.get(i[2].job_id) == i[1])] == [
+        e.job_id for e in by_need]
+    assert all(map(le, fifo, fifo[1:]))
+    assert [e.job_id for _, v, e in fifo if version.get(e.job_id) == v] == [e.job_id for e in by_arrival]
+    assert len(q) == len(model)
+    assert q.in_fifo_order() == by_arrival and q.in_need_order() == by_need
+
+
+def assert_queue_is_the_queued_rows(q: JobQueue) -> None:
+    """E2's queue holds exactly the jobs the database has queued, with the entries submit() pushes (assert_same)."""
+    with tx("E2") as cur:
+        ids = [row[0] for row in cur.execute("SELECT job_id FROM jobs WHERE state = 'queued'").fetchall()]
+    assert_same(q, [queue_entry(job_id) for job_id in ids])
 
 
 # Admission (E2-3): jobs in an E2Service queue, what the database says about them, and a clock.

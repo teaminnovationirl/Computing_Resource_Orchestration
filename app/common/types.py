@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 
@@ -67,21 +68,32 @@ class User:
 
 
 @dataclass(frozen=True)
+class RunInput:
+    """One input of a Run (PRODUCT_SPEC section 7, D-163): the spooled file part (D-90) and the sample number it
+    claims, None for a custom input. E1 gives AC or WA only when it equals samples/<sample>.in byte for byte."""
+    path: Path
+    sample: int | None = None
+
+
+@dataclass(frozen=True)
 class SubmitRequest:
     """An authenticated job request (message 2) without its source, which travels as the path of the
-    spooled upload (D-90). source_name is the uploaded file's name; E2 uses only its extension and never
-    stores it or puts it in a path, and "" means the name was not given (D-76). stdin is a practice run's
-    input (code_run only, at most 1 MiB, D-96), None when absent; E2 stores it as input.txt beside the
-    source. Neither appears in the repr, so neither reaches a log line."""
+    spooled upload (D-90). The four vector fields are None when not sent: code_eval, code_run and python_ml
+    then get their profile, the benchmark types refuse (PRODUCT_SPEC section 12, D-165). source_name is the
+    uploaded file's name; E2 uses only its extension and never stores it or puts it in a path, and "" means
+    the name was not given (D-76). inputs are a Run's (code_run only, section 7), spooled like the source;
+    ml_profile is python_ml's "cpu" or "gpu", None for the default. Neither the name nor the inputs appear
+    in the repr, so neither reaches a log line."""
     workload_type: str
-    cpu_millicores: int
-    ram_mib: int
-    vram_mib: int
-    time_limit_s: int
+    cpu_millicores: int | None = None
+    ram_mib: int | None = None
+    vram_mib: int | None = None
+    time_limit_s: int | None = None
     problem_id: int | None = None
     lab_session_id: int | None = None
     source_name: str = field(default="", kw_only=True, repr=False)  # repr=False: never in a log (D-76)
-    stdin: bytes | None = field(default=None, kw_only=True, repr=False)  # never in a log (D-96)
+    inputs: tuple[RunInput, ...] = field(default=(), kw_only=True, repr=False)
+    ml_profile: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -90,6 +102,19 @@ class SubmitResult:
     job_id: int
     state: str
     need_class: int
+
+
+@dataclass(frozen=True)
+class AdmissionState:
+    """E2Port.admission_state() (PRODUCT_SPEC section 17): the admission event's fields (D-123) and how long
+    E2's lock has been held (None while it is free) and since the last admission cycle ended (None before
+    the first), in seconds of E2's clock, for the admin status and C-1's watchdog."""
+    paused: bool
+    reason: str | None
+    policy: str
+    in_doubt: int | None
+    lock_held_s: float | None
+    last_cycle_s: float | None
 
 
 @dataclass(frozen=True)

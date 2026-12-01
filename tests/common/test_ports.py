@@ -23,6 +23,7 @@ CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every po
     "submit": (User("01FE24BCS901", "student"), SubmitRequest("cpu_bound", 1000, 512, 0, 5), Path("spool/prog")),
     "capacity_changed": (), "requeue": (1042,), "cancel_queued": (1042, "01FE24BCS901"),
     "pause_admission": ("host health",), "resume_admission": (), "set_policy": ("need",), "queue_view": (),
+    "admission_state": (), "active_job": (User("01FE24BCS901", "student"), "code_run"),
     "snapshot": (), "allocate": (1042, Vector(1000, 512)), "release": (1042,),
     "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "publish": ({"type": "job_state"},),
 }
