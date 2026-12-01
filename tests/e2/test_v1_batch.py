@@ -30,6 +30,7 @@ PROFILES = {"code_eval": {"c": (1000, 256, 0, 28), "cpp": (1000, 256, 0, 28), "j
                           "py": (1000, 256, 0, 48)},
             "python_ml": {"py": (2000, 4096, 0, 1800), "zip": (2000, 4096, 0, 1800)}}
 LOWS = (100, 64, 0, 1)  # cpu, ram, vram, time: today's minima
+BENCHMARKS = ("cpu_bound", "mem_bound", "gpu_bound", "mixed")  # faculty's and administrators' (D-207)
 CPU_MAX, RAM_MAX, VRAM_MAX = 28800, 117964, 14745
 SOURCE_MAX = 65536
 FIELDS = ["workload_type", "problem_id", "lab_session_id", "time_limit_s", "ram_mib", "vram_mib",
@@ -143,8 +144,11 @@ def test_v1_every_decision_of_1000_requests_is_right(e2: E2Service, seeded: Temp
     left: dict[Path, bytes] = {}  # the refused uploads, which submit() must leave in the spool
     for i, case in enumerate(cases):
         source = spool(case.source) if isinstance(case.source, bytes) else case.source
-        # a new student each time: a student has one active Submit and one python_ml job (section 15)
-        user = User(make_user("student"), "student") if i % len(USERS) == 0 else USERS[i % len(USERS)]
+        # a new student each time: a student has one active Submit and one python_ml job (section 15); the
+        # benchmark types are staff's since D-207, so a student's turn with one goes to faculty
+        user = USERS[i % len(USERS)]
+        if user.role == "student":
+            user = USERS[1] if case.req.workload_type in BENCHMARKS else User(make_user("student"), "student")
         try:
             result = e2.submit(user, case.req, source)
         except ApiError as refusal:

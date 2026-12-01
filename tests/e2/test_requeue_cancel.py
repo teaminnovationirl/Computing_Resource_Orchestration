@@ -30,6 +30,8 @@ from tests.helpers import (SMALL, OffsetClock, TempDb, advance, assert_invariant
 from tests.stubs import Stubs
 
 STUDENT = User("01FE24BCS901", "student")
+# cpu_bound is for faculty and administrators since D-207 (students get 403)
+FACULTY = User("FAC001", "faculty")
 REQUEST = SubmitRequest("cpu_bound", 100, 64, 0, 5, source_name="prog.py")
 LOST = "server closed the connection unexpectedly"  # a COMMIT whose acknowledgement never came
 T = TypeVar("T")
@@ -503,7 +505,7 @@ def test_no_resync_can_run_between_a_submits_commit_and_its_push(
     monkeypatch.setattr(service, "validate", validate)
     monkeypatch.setattr(E2Service, "_write_payload", write_payload)
     monkeypatch.setattr(service, "_log_submit", log_submit)
-    result = e2_stubbed.submit(STUDENT, REQUEST, spool(b"print(1)\n"))
+    result = e2_stubbed.submit(FACULTY, REQUEST, spool(b"print(1)\n"))
     assert tried == [("validate", True), ("move", True), ("committed", False)]
     assert ids(e2_stubbed.queue.in_fifo_order()) == [result.job_id]
     assert logged(json_log, "after_commit_failed") == []

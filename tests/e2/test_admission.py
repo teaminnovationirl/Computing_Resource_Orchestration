@@ -25,7 +25,8 @@ from tests.helpers import (SMALL, OffsetClock, TempDb, assert_invariants, job_hi
                            queued)
 from tests.stubs import s0_free
 
-STUDENT = User("01FE24BCS901", "student")
+# cpu_bound is for faculty and administrators since D-207 (students get 403)
+FACULTY = User("FAC001", "faculty")
 REQUEST = SubmitRequest("cpu_bound", 100, 64, 0, 5, source_name="prog.py")
 
 
@@ -202,14 +203,14 @@ def race_once(pool: ThreadPoolExecutor, e2: E2Service, watch: psycopg.Connection
     finds the job allocated by the cycle and answers False; it never lands between admitted and allocate(),
     where it would raise IllegalTransition (D-122) and fail this run."""
     holder = make_job("running", SMALL)
-    waiting = e2.submit(STUDENT, REQUEST, spool(b"print(1)\n")).job_id
+    waiting = e2.submit(FACULTY, REQUEST, spool(b"print(1)\n")).job_id
     barrier = threading.Barrier(4)
 
     def at_once(call: Callable[[], object]) -> object:
         barrier.wait(10)
         return call()
 
-    calls: list[Callable[[], object]] = [e2.run_cycle, partial(e2.submit, STUDENT, REQUEST, spool(b"print(2)\n")),
+    calls: list[Callable[[], object]] = [e2.run_cycle, partial(e2.submit, FACULTY, REQUEST, spool(b"print(2)\n")),
                                          partial(release_job, holder), partial(e2.cancel_queued, waiting, "ADM001")]
     results = [future.result(timeout=30) for future in [pool.submit(at_once, call) for call in calls]]
     e2.run_cycle()  # admit what the race left queued

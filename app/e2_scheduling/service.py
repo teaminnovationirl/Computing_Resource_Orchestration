@@ -59,6 +59,10 @@ RETRY_AFTER_S: Final = 2
 # 3 s bound limits how long a request thread waits, this how many of the server's 40 wait at once.
 SUBMIT_WAITERS_MAX: Final = 8
 STAFF: Final = ("faculty", "administrator")  # not limited (section 15); every other role is, so a new one fails closed
+# The benchmark types, for faculty and administrators only (the KPI runs): any other role gets 403 (the owner's decision
+# of 2026-12-01, D-207, a deviation from FR-02). A tuple: membership by ==, so a workload_type that is not text is no
+# TypeError here but validate()'s 400.
+BENCHMARK_TYPES: Final = ("cpu_bound", "mem_bound", "gpu_bound", "mixed")
 _PAYLOAD_PATH: Final = re.compile(r"payloads/[0-9a-f]{32}")  # what _write_payload() makes
 # The per-student limits of section 15 (D-176, D-186): the types whose active job refuses a submit of each limited
 # type. A Submit is never refused by its student's Run: it cancels a queued one and goes beside one past queued.
@@ -178,11 +182,13 @@ class E2Service:
         """Validate req, the spooled upload at source and a Run's spooled inputs, and queue the job (message 2). A
         source or input that does not resolve to a plain file with one name directly in DATA_DIR/spool, or two that
         are one file, raise ValueError before anything is read or written (D-90). A refused request raises
-        ApiError with no job and no event: 400 for a field; 409 {error, job_id} when the student already has an
-        active job that refuses this one (PRODUCT_SPEC section 15), read before E2's lock, so it answers at once,
-        and read again under the lock, which decides; 503 with retry_after_s when E2's lock is not free within
-        SUBMIT_LOCK_WAIT_S. After a 400, a 409 read before the lock, a ValueError and any failure before the move,
-        the uploads stay where they were for E4-3 to delete; a 409 under the lock and a 503 remove the payload
+        ApiError with no job and no event: 400 for a field; 403 {field, error} for a benchmark type and any role
+        but faculty and administrator, raised before anything is read (D-207); 409 {error, job_id} when the
+        student already has an active job that refuses this one (PRODUCT_SPEC section 15), read before E2's lock,
+        so it answers at once, and read again under the lock, which decides; 503 with retry_after_s when E2's lock
+        is not free within SUBMIT_LOCK_WAIT_S or SUBMIT_WAITERS_MAX submits already wait. After a 400, a 403, a 409
+        read before the lock, a ValueError and any failure before the move, the uploads stay where they were for
+        E4-3 to delete; a 409 under the lock and a 503 remove the payload
         folder and the moved uploads with it (D-195). An accepted upload is moved (renamed, never copied) into
         DATA_DIR/payloads/<hex>/, with a Run's inputs as inputs/<k>.in beside inputs.json (D-194). Any other
         failure before COMMIT removes the payload folder, logs submit_failed at ERROR with its traceback and
@@ -203,6 +209,8 @@ class E2Service:
         try:
             spooled = self._spooled(source)
             inputs = self._spooled_inputs(req.inputs, spooled)
+            if user.role not in STAFF and req.workload_type in BENCHMARK_TYPES:
+                raise ApiError(403, "is for faculty and administrators only", "workload_type")  # D-207, no read
             refs, active = _read_refs(req, user.user_id if limited else None)
             ahead = _refusing(req.workload_type, active) if limited else None
             if ahead is not None:
@@ -274,6 +282,18 @@ class E2Service:
             raise
         self._drain_drops()  # the replaced Runs' inputs, now that E2's lock is free
         return SubmitResult(job_id, "queued", accepted.need_class)
+
+    def active_job(self, user: User, workload_type: str) -> int | None:
+        """The job a new job of workload_type by user would collide with (PRODUCT_SPEC sections 15 and 17, D-208): the
+        lowest of the active jobs that would refuse it, None when none would, for staff, and for a type with no limit.
+        The same read submit() makes before E2's lock, so E4 can answer 409 before it reads an upload byte; the check
+        under the lock still decides. Read-only: one transaction, no row lock, never E2's lock, no write."""
+        assert_outside_tx("e2.active_job")
+        if user.role in STAFF or not isinstance(workload_type, str) or workload_type not in REFUSED_BY:
+            return None
+        with tx("E2") as t:
+            rows = sorted(t.execute(ACTIVE_JOBS, (user.user_id, _SEEN[workload_type])).fetchall())
+        return _refusing(workload_type, rows)
 
     def admission_state(self) -> AdmissionState:
         """PRODUCT_SPEC section 17 (D-196): paused, reason, policy, the job in doubt, how long E2's lock has been
@@ -867,7 +887,7 @@ def _still_running(job_id: int) -> ApiError:
 
 
 def _log_refusal(user_id: str, refusal: ApiError, **fields: object) -> None:
-    """submit_refused: INFO for the user's own (400, 409), WARNING for a 503, which means E2's lock was held
+    """submit_refused: INFO for the user's own (400, 403, 409), WARNING for a 503, which means E2's lock was held
     over SUBMIT_LOCK_WAIT_S."""
     emit = log.warning if refusal.status == 503 else log.info
     emit("submit_refused", engine="E2", user_id=user_id, status=refusal.status, field=refusal.field,

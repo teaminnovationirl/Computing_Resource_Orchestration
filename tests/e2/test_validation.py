@@ -39,6 +39,8 @@ from tests.helpers import TempDb, assert_invariants, link_folder, make_user, spo
 Spool = Callable[[bytes], Path]
 
 STUDENT = User("01FE24BCS901", "student")
+# cpu_bound is for faculty and administrators since D-207 (students get 403)
+FACULTY = User("FAC001", "faculty")
 C_SOURCE = b'#include <stdio.h>\nint main(void) { printf("%d\\n", 42); return 0; }\n'
 CPP_SOURCE = b"#include <iostream>\nint main() { std::cout << 42 << '\\n'; }\n"
 JAVA_SOURCE = b'public class Main { public static void main(String[] a) { System.out.println(42); } }\n'
@@ -552,17 +554,17 @@ def test_the_bounds_follow_the_capacity_loaded_in_resources(e2: E2Service, seede
     the same E2Service stops at 3,600 millicores and 7,372 MiB, and VRAM must be 0. A benchmark type sends its
     vector; a profile larger than the server is test_profiles.py's (D-195)."""
     req = CPU_BOUND
-    e2.submit(STUDENT, change(req, ram_mib=117964), spool(C_SOURCE))
-    assert refused_by_submit(e2, change(req, ram_mib=117965), spool(C_SOURCE)) == (
+    e2.submit(FACULTY, change(req, ram_mib=117964), spool(C_SOURCE))
+    assert refused_by_submit(e2, change(req, ram_mib=117965), spool(C_SOURCE), FACULTY) == (
         "ram_mib", "must be 64 to 117964 (allocatable maximum)")
     with tx("E3") as cur:
         apply(cur, [Row("cpu", None, 4000), Row("ram", None, 8192)])
-    e2.submit(STUDENT, change(req, cpu_millicores=3600, ram_mib=7372), spool(C_SOURCE))
-    assert refused_by_submit(e2, change(req, ram_mib=7373), spool(C_SOURCE)) == (
+    e2.submit(FACULTY, change(req, cpu_millicores=3600, ram_mib=7372), spool(C_SOURCE))
+    assert refused_by_submit(e2, change(req, ram_mib=7373), spool(C_SOURCE), FACULTY) == (
         "ram_mib", "must be 64 to 7372 (allocatable maximum)")
-    assert refused_by_submit(e2, change(req, cpu_millicores=3601), spool(C_SOURCE)) == (
+    assert refused_by_submit(e2, change(req, cpu_millicores=3601), spool(C_SOURCE), FACULTY) == (
         "cpu_millicores", "must be 100 to 3600 (allocatable maximum)")
-    assert refused_by_submit(e2, change(req, vram_mib=1), spool(C_SOURCE)) == (
+    assert refused_by_submit(e2, change(req, vram_mib=1), spool(C_SOURCE), FACULTY) == (
         "vram_mib", "must be 0 (this host has no GPU)")
     assert counts() == (2, 2)
     assert_invariants(settled=True)
@@ -582,6 +584,11 @@ def test_need_class_comes_from_the_session_and_the_type_never_from_the_role(e2: 
     for req, source, expected in cases:
         # a student has one active Submit and one python_ml job at a time (section 15): one student per case
         submitter = User(make_user("student"), "student") if user.role == "student" else user
+        if user.role == "student" and req.workload_type == "cpu_bound":  # staff's since D-207: 403, no job
+            with pytest.raises(ApiError) as caught:
+                e2.submit(submitter, req, spool(source))
+            assert (caught.value.status, caught.value.field) == (403, "workload_type")
+            continue
         result = e2.submit(submitter, req, spool(source))
         assert (result.need_class, job_row(result.job_id)[8]) == (expected, expected)
     assert_invariants(settled=True)
@@ -613,7 +620,8 @@ def test_every_refusal_writes_no_job_no_folder_and_no_event(e2: E2Service, seede
     for req, source, expected in cases:
         path = spool(source)
         left[path] = source
-        assert refused_by_submit(e2, req, path) == expected
+        user = FACULTY if req.workload_type in service.BENCHMARK_TYPES else STUDENT  # staff's since D-207
+        assert refused_by_submit(e2, req, path, user) == expected
     assert counts() == (0, 0)
     assert list(tmp_path.iterdir()) == [tmp_path / "spool"]
     assert {path: path.read_bytes() for path in (tmp_path / "spool").iterdir()} == left
