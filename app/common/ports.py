@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path  # at run time: typing.get_type_hints() resolves the port's annotations (test_ports)
 from typing import Any, Literal, Protocol
 
-from app.common.types import (AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released, Snapshot,
-                              SubmitRequest, SubmitResult, User, Vector)
+from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
+                              Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 
 class E3Port(Protocol):
@@ -22,9 +22,11 @@ class E3Port(Protocol):
 
 class E2Port(Protocol):
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:  # message 2
-        """source is the spooled upload (D-90): a plain file directly in DATA_DIR/spool that the caller has
-        closed (on Windows os.replace fails on an open file). Moved into the job's payload folder on success;
-        left where it is after a 400, a ValueError or any other failure, for the caller to delete."""
+        """source is the spooled upload (D-90), and req.inputs a Run's spooled inputs: plain files directly in
+        DATA_DIR/spool that the caller has closed (on Windows os.replace fails on an open file). Moved into the
+        job's payload folder on success. Left where they are after a 400, a 409 read before E2's lock, a
+        ValueError or any failure before the move, for the caller to delete; a refusal decided after the move
+        (a 409 under the lock, a 503) removes the payload folder, and the moved files with it (D-195)."""
         ...
     def capacity_changed(self) -> None: ...                                # message 8
     def requeue(self, job_id: int) -> bool: ...                            # message 11; False = retries used up
@@ -33,6 +35,12 @@ class E2Port(Protocol):
     def resume_admission(self) -> None: ...                                # message 11
     def set_policy(self, policy: Literal["fcfs", "need"]) -> None: ...     # proposal name
     def queue_view(self) -> list[QueueEntry]: ...                          # proposal name
+    def admission_state(self) -> AdmissionState: ...                       # PRODUCT_SPEC section 17
+    def active_job(self, user: User, workload_type: str) -> int | None:
+        """Read-only (D-208): the job a new job of workload_type would collide with (section 15), None if none, for
+        E4 to answer 409 before it reads an upload byte; E4 must therefore read workload_type before the file part.
+        submit()'s check under E2's lock still decides."""
+        ...
 
 
 class E1Port(Protocol):

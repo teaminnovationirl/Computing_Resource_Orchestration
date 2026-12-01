@@ -4,8 +4,10 @@ allocate unless the test uses e2_real; OffsetClock's time() starts at the databa
 """
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -17,16 +19,19 @@ import app.e2_scheduling.service as service
 import app.e3_allocation as e3
 from app.common.db import tx
 from app.common.errors import IllegalTransition, NotFound
-from app.common.types import Committed, QueueEntry, Released, Snapshot, SubmitRequest, User, Vector
+from app.common.types import Committed, QueueEntry, Released, RunInput, Snapshot, SubmitRequest, User, Vector
 from app.config import Config
 from app.e2_scheduling.policy import Policy
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring.state import transition
-from tests.helpers import (SMALL, OffsetClock, TempDb, assert_invariants, fail_at_end_of_body, job_history, job_state,
-                           logged, lose_commit_ack, make_job, queue_entry, queued)
+from scripts.capacity import Row, apply
+from tests.helpers import (SMALL, OffsetClock, TempDb, advance, assert_invariants, fail_at_end_of_body, job_history,
+                           job_state, link_folder, logged, lose_commit_ack, make_job, make_user, queue_entry, queued)
 from tests.stubs import Stubs
 
 STUDENT = User("01FE24BCS901", "student")
+# cpu_bound is for faculty and administrators since D-207 (students get 403)
+FACULTY = User("FAC001", "faculty")
 REQUEST = SubmitRequest("cpu_bound", 100, 64, 0, 5, source_name="prog.py")
 LOST = "server closed the connection unexpectedly"  # a COMMIT whose acknowledgement never came
 T = TypeVar("T")
@@ -500,7 +505,7 @@ def test_no_resync_can_run_between_a_submits_commit_and_its_push(
     monkeypatch.setattr(service, "validate", validate)
     monkeypatch.setattr(E2Service, "_write_payload", write_payload)
     monkeypatch.setattr(service, "_log_submit", log_submit)
-    result = e2_stubbed.submit(STUDENT, REQUEST, spool(b"print(1)\n"))
+    result = e2_stubbed.submit(FACULTY, REQUEST, spool(b"print(1)\n"))
     assert tried == [("validate", True), ("move", True), ("committed", False)]
     assert ids(e2_stubbed.queue.in_fifo_order()) == [result.job_id]
     assert logged(json_log, "after_commit_failed") == []
@@ -540,3 +545,203 @@ def test_queue_view_shows_the_job_in_doubt_first_and_doubt_publishes_when_it_sta
     e2.run_cycle()  # allocate() settles small; big still does not fit
     assert ids(e2.queue_view()) == [big]
     assert [(e["in_doubt"], e["policy"]) for e in admission_events(seeded.stubs)] == [(small, "need"), (None, "need")]
+
+
+# ---- E2-7: a Run's inputs and a python_ml archive go when E2 ends the job (D-199, Must 2) ----------------------
+
+RUN_WITH_INPUT = SubmitRequest("code_run", source_name="a.py")
+ML_JOB = SubmitRequest("python_ml", source_name="train.py")
+
+
+def payload_files(data_dir: Path, job_id: int) -> list[str]:
+    """The names in the job's payload folder."""
+    with tx("E2") as t:
+        row = t.execute("SELECT payload_path FROM jobs WHERE job_id = %s", (job_id,)).fetchone()
+    assert row is not None
+    return sorted(path.name for path in (data_dir / row[0]).iterdir())
+
+
+def submitted(e2: E2Service, spool: Callable[[bytes], Path], req: SubmitRequest) -> int:
+    """A job of a new student, submitted with a spooled input when it is a Run."""
+    if req.workload_type == "code_run":
+        req = replace(req, inputs=(RunInput(spool(b"7\n")),))
+    return e2.submit(User(make_user("student"), "student"), req, spool(b"print(1)\n")).job_id
+
+
+@pytest.mark.parametrize(("req", "kept"), [(RUN_WITH_INPUT, ["prog.py"]), (ML_JOB, [])], ids=["Run", "python_ml"])
+def test_cancel_queued_removes_a_runs_inputs_and_a_python_ml_archive(seeded: TempDb, tmp_path: Path,
+                                                                     spool: Callable[[bytes], Path], req: SubmitRequest,
+                                                                     kept: list[str]):
+    """Must 2: whoever ends a job removes its inputs or its archive after the COMMIT, so live inputs stay bounded per
+    student; a Run keeps its source. Catches the files kept, and the source removed with them."""
+    e2 = E2Service(Config(data_dir=tmp_path))
+    job_id = submitted(e2, spool, req)
+    assert e2.cancel_queued(job_id, "01FE24BCS901")
+    assert payload_files(tmp_path, job_id) == kept
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize(("retries", "kept"), [(0, ["prog.py"]), (2, ["inputs", "inputs.json", "prog.py"])],
+                         ids=["retries used up", "requeued"])
+def test_a_released_run_out_of_retries_loses_its_inputs_and_a_requeued_one_keeps_them(
+        seeded: TempDb, tmp_path: Path, spool: Callable[[bytes], Path], retries: int, kept: list[str]):
+    """Must 2's addition: requeue() that finds the retries used up leaves the Run released for good, so nothing else
+    would end it: E2 removes its inputs. A Run requeued runs again and keeps them (never at a requeue)."""
+    e2 = E2Service(Config(data_dir=tmp_path, max_retries=retries))
+    job_id = submitted(e2, spool, RUN_WITH_INPUT)
+    e2.queue.remove(job_id)
+    advance(job_id, "released")
+    assert e2.requeue(job_id) is (retries > 0)
+    assert payload_files(tmp_path, job_id) == kept
+    assert_invariants(settled=True)
+
+
+def test_a_python_ml_job_out_of_retries_loses_its_archive(seeded: TempDb, tmp_path: Path,
+                                                          spool: Callable[[bytes], Path]):
+    """Must 2 for python_ml: a job that will never run again loses its archive of up to 1 GiB."""
+    e2 = E2Service(Config(data_dir=tmp_path, max_retries=0))
+    job_id = submitted(e2, spool, ML_JOB)
+    e2.queue.remove(job_id)
+    advance(job_id, "released")
+    assert e2.requeue(job_id) is False
+    assert payload_files(tmp_path, job_id) == []
+    assert_invariants(settled=True)
+
+
+def test_a_failed_removal_or_a_linked_inputs_folder_is_logged_and_the_cancel_stands(
+        seeded: TempDb, tmp_path: Path, spool: Callable[[bytes], Path], json_log: Path,
+        monkeypatch: pytest.MonkeyPatch):
+    """The job's end stands whatever the disk says: a removal that fails is logged (payload_cleanup_failed) and never
+    raised, and an inputs folder that is a link is refused, not followed (CLAUDE.md: every path inside DATA_DIR)."""
+    e2 = E2Service(Config(data_dir=tmp_path))
+    failing = submitted(e2, spool, RUN_WITH_INPUT)
+
+    def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("the disk says no")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", refuse)
+        assert e2.cancel_queued(failing, "test")
+    linked = submitted(e2, spool, RUN_WITH_INPUT)
+    with tx("E2") as t:
+        row = t.execute("SELECT payload_path FROM jobs WHERE job_id = %s", (linked,)).fetchone()
+    assert row is not None
+    inputs, outside = tmp_path / row[0] / "inputs", tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"not E2's")
+    shutil.rmtree(inputs)
+    link_folder(inputs, outside)
+    assert e2.cancel_queued(linked, "test")
+    assert (outside / "keep.txt").read_bytes() == b"not E2's"
+    assert [job_state(failing), job_state(linked)] == ["cancelled", "cancelled"]
+    assert [(line["job_id"], line["level"]) for line in logged(json_log, "payload_cleanup_failed")] == [
+        (failing, "WARNING"), (linked, "WARNING")]
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize(("req", "kept"), [(RUN_WITH_INPUT, ["prog.py"]), (ML_JOB, [])], ids=["Run", "python_ml"])
+def test_the_oversized_cancel_removes_the_files_after_its_event(e2_stubbed: E2Service, seeded: TempDb, tmp_path: Path,
+                                                                spool: Callable[[bytes], Path], req: SubmitRequest,
+                                                                kept: list[str], monkeypatch: pytest.MonkeyPatch):
+    """Code review of E2-7: a queued Run or python_ml job that capacity.py shrank below (D-116) is cancelled by the cycle,
+    and its inputs or its archive go after the COMMIT, after its job_state event, while its Run source stays (D-199).
+    Catches the hook left out, or the type and the path swapped (nothing would be removed, silently)."""
+    e2 = e2_stubbed
+    job_id = submitted(e2, spool, req)
+    before = payload_files(tmp_path, job_id)
+    with tx("E3") as cur:
+        apply(cur, [Row("cpu", None, 1000), Row("ram", None, 131072)])  # 900 allocatable millicores: it never fits
+    seeded.stubs.e3.snapshot_value = Snapshot(cpu_free=900, ram_free=117964, gpu_free={})
+    at_event: list[list[str]] = []
+    real = seeded.stubs.hub.publish
+
+    def publish(event: dict[str, Any]) -> None:
+        if event.get("job_id") == job_id and event.get("state") == "cancelled":
+            at_event.append(payload_files(tmp_path, job_id))
+        real(event)
+
+    monkeypatch.setattr(seeded.stubs.hub, "publish", publish)
+    e2.run_cycle()
+    assert job_history(job_id)[-1] == ("queued", "cancelled", "E2", service.OVERSIZED)
+    assert at_event == [before] and payload_files(tmp_path, job_id) == kept
+    assert_invariants(settled=True)
+
+
+def test_the_removal_needs_no_path_is_junction(seeded: TempDb, tmp_path: Path, spool: Callable[[bytes], Path],
+                                               json_log: Path, monkeypatch: pytest.MonkeyPatch):
+    """Code review of E2-7: Path.is_junction() came in Python 3.12 and the project runs on 3.11 and later; without it a
+    removal hook raised AttributeError and no file was ever removed. Here Path has no is_junction, as on 3.11."""
+    monkeypatch.delattr(Path, "is_junction", raising=False)
+    e2 = E2Service(Config(data_dir=tmp_path))
+    job_id = submitted(e2, spool, RUN_WITH_INPUT)
+    assert e2.cancel_queued(job_id, "test")
+    assert payload_files(tmp_path, job_id) == ["prog.py"]
+    assert logged(json_log, "payload_cleanup_failed") == [] and logged(json_log, "after_commit_failed") == []
+    assert_invariants(settled=True)
+
+
+def test_every_removal_runs_with_e2s_lock_free(e2_stubbed: E2Service, seeded: TempDb, tmp_path: Path,
+                                               spool: Callable[[bytes], Path], monkeypatch: pytest.MonkeyPatch):
+    """Security review of E2-7: an archive of up to 1 GiB is unlinked only once E2's lock is free, never by a hook that
+    every submit and the admission loop wait behind. Each way E2 ends a job (a Submit's replacement, cancel_queued(),
+    requeue() out of retries, the oversized cancel) removes its files with the lock free."""
+    e2 = e2_stubbed
+    seen: list[tuple[int, bool]] = []
+    real = E2Service._drop_files  # pyright: ignore[reportPrivateUsage]
+
+    def watching(self: E2Service, job_id: int, type_code: str, payload_path: str) -> None:
+        seen.append((job_id, self.lock.held_since is None))
+        real(self, job_id, type_code, payload_path)
+
+    monkeypatch.setattr(E2Service, "_drop_files", watching)
+    user = User(make_user("student"), "student")
+    replaced = e2.submit(user, replace(RUN_WITH_INPUT, inputs=(RunInput(spool(b"7\n")),)), spool(b"print(1)\n")).job_id
+    e2.submit(user, SubmitRequest("code_eval", problem_id=12, source_name="a.c"), spool(b"int main(void) { return 0; }\n"))
+    cancelled = submitted(e2, spool, ML_JOB)
+    assert e2.cancel_queued(cancelled, "test")
+    oversized = submitted(e2, spool, RUN_WITH_INPUT)
+    with tx("E3") as cur:
+        apply(cur, [Row("cpu", None, 1000), Row("ram", None, 131072)])
+    seeded.stubs.e3.snapshot_value = Snapshot(cpu_free=900, ram_free=117964, gpu_free={})
+    e2.run_cycle()  # the code_eval Submit at the head cannot fit either: both are cancelled as oversized
+    assert (replaced, True) in seen and (cancelled, True) in seen and (oversized, True) in seen
+    assert all(free for _, free in seen)
+    assert_invariants(settled=True)
+
+
+def test_a_requeue_out_of_retries_removes_with_the_lock_free(seeded: TempDb, tmp_path: Path,
+                                                             spool: Callable[[bytes], Path],
+                                                             monkeypatch: pytest.MonkeyPatch):
+    seen: list[bool] = []
+    real = E2Service._drop_files  # pyright: ignore[reportPrivateUsage]
+
+    def watching(self: E2Service, job_id: int, type_code: str, payload_path: str) -> None:
+        seen.append(self.lock.held_since is None)
+        real(self, job_id, type_code, payload_path)
+
+    monkeypatch.setattr(E2Service, "_drop_files", watching)
+    e2 = E2Service(Config(data_dir=tmp_path, max_retries=0))
+    job_id = submitted(e2, spool, RUN_WITH_INPUT)
+    e2.queue.remove(job_id)
+    advance(job_id, "released")
+    assert e2.requeue(job_id) is False
+    assert seen == [True] and payload_files(tmp_path, job_id) == ["prog.py"]
+    assert_invariants(settled=True)
+
+
+def test_a_payload_folder_that_is_a_link_is_refused_and_the_other_job_keeps_its_files(
+        seeded: TempDb, tmp_path: Path, spool: Callable[[bytes], Path], json_log: Path):
+    """Security review of E2-7: a job's payload folder replaced by a link to another job's folder still resolves directly
+    in DATA_DIR/payloads; it is refused (the folder is looked at with lstat first), so the other job keeps its inputs."""
+    e2 = E2Service(Config(data_dir=tmp_path))
+    victim, cancelled = submitted(e2, spool, RUN_WITH_INPUT), submitted(e2, spool, RUN_WITH_INPUT)
+    with tx("E2") as t:
+        rows = dict(t.execute("SELECT job_id, payload_path FROM jobs WHERE job_id = ANY(%s)",
+                              ([victim, cancelled],)).fetchall())
+    folder = tmp_path / rows[cancelled]
+    shutil.rmtree(folder)
+    link_folder(folder, tmp_path / rows[victim])
+    assert e2.cancel_queued(cancelled, "test")
+    assert payload_files(tmp_path, victim) == ["inputs", "inputs.json", "prog.py"]
+    assert [line["job_id"] for line in logged(json_log, "payload_cleanup_failed")] == [cancelled]
+    assert_invariants(settled=True)

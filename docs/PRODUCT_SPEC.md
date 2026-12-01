@@ -237,7 +237,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | X-3 | faculty authoring: problems (statement, samples, cases, limits, tags, difficulty, a reference solution with suggested limits) and evaluation setup (problems with points and order, window, languages, roster, IP range, preview as a student, publish); until then scripts/add_problem.py and scripts/add_evaluation.py | C-4 | L | full | 6, 12, 13, 14, 16, 17, 18, 19 |
 | N-1 | the notebook, simplest version (section 8) | C-4 | L | light | 3, 8, 12, 17, 18, 19 |
 | N-2 | figures, log streaming, .ipynb, dataset upload and output download | N-1 | M | light | 3, 8, 12, 17, 18, 19 |
-| X-7 | GPU jobs on the lab PC: the GPU profile and pinning | E1-3 | M | full | 3, 12 |
+| X-7 | GPU jobs on the lab PC: the GPU profile and pinning; the python_ml import scan of section 12, moved from E2-7 (D-197) | E1-3 | M | full | 3, 12, 21 |
 | X-2 | the health guard (plan 10.8), with a pause on low free disk (section 20) | C-1 | S | full | 15, 20 |
 | X-5 | TLS; log rotation moved to C-1 | C-4 | S | light | 1 |
 | W-1 | the Windows client program | C-2 | S | light | 1, 18 |
@@ -253,16 +253,16 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 
 ## 10. Build order and the lab PC checkpoint
 
-- Order: E2-7, E1-2, E4-2+3, E4-4, E4-5+6+7, C-1, E2-8, E2-9, E4-8, C-5a, C-5b; **checkpoint: ready for the lab
-  PC**; then on the lab PC E1-3, E1-4 and C-4, after which a browser demo with real code is possible; then X-1,
-  E4-9, C-2, C-3, X-4+6 and Q-3; **final demo**. Should: X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2. After the demo:
-  L-1 to L-3, B-1 to B-6. (owner decision for the tiers and the checkpoint; the order inside a tier proposal)
-- Everything a lab evaluation needs except the real sandbox is done first, on the fake sandbox
-  (SANDBOX_BACKEND=fake); the first real run is on the lab PC. (owner decision)
-- 11 slices lead to the checkpoint, 14 to real code in a browser and 20 to the final demo. (proposal)
-- Dates: the final demo is about 2 to 3 weeks after 2026-11-27, with a short progress demo before it (owner
-  decision); the progress demo comes after C-1 (owner decision, 2026-11-30); the checkpoint is about 2026-12-11,
-  at one slice a day (proposal).
+- Order (owner decision, 2026-12-01, D-203): E2-7, E1-2, E4-2+3, E4-4, E4-5+6+7, C-1, E1-3, E1-4, E2-8, E4-8,
+  C-5a; **the 11 December demo**, a lab evaluation in the browser with real code; then C-5b, C-3, E2-9, C-4, X-1,
+  E4-9, C-2, X-4+6 and Q-3 by 18 December. The same 20 slices; every Needs column of section 9 holds in this order.
+  Should: X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2. After the demo: L-1 to L-3, B-1 to B-6. (owner decision)
+- The section 9 rows "Progress demo" and "Checkpoint: ready for the lab PC" no longer apply: the real sandbox (E1-3)
+  and the lab PC's slices come before the 11 December demo, which replaces "the first real run is on the lab PC" and
+  the checkpoint. (owner decision, 2026-12-01)
+- 11 slices lead to the 11 December demo, and 20 to 18 December. (owner decision, 2026-12-01)
+- Dates: the in-semester demo is 2026-12-11, at the latest 2026-12-18; the end-semester final review comes after.
+  Nothing is cut, and every slice keeps its rigor. (owner decision, 2026-12-01)
 - Pace: 9 slices were built from 2026-11-21 to 2026-11-27, but E2-6 alone took 3 days at full rigor; 20 slices need
   about one a day, so the map fits only if full-rigor slices hold to about a day. If the checkpoint slips, the owner
   picks what to defer. (owner decision)
@@ -300,7 +300,7 @@ Built by: E2-8 (sittings), E4-8 (API), C-5a (the lab pages), C-2 (the practice p
 
 Built by: E2-7 (profiles, validation, seed maxima), E1-2 (applies them), E1-3 (measures EXEC_ALLOWANCE_S), E1-4
 (scripts/add_problem.py refuses limits above the maximum), X-3 (the reference solution), X-7 (the GPU profile on the
-lab PC).
+lab PC and the import scan, D-197).
 
 - No user enters resources. For code_eval, code_run and python_ml the API's vector fields (cpu_millicores, ram_mib,
   vram_mib, time_limit_s) are optional: absent means the profile, present must lie between today's minimum and the
@@ -325,15 +325,18 @@ lab PC).
   sandbox, measured on the lab PC by E1-3. Problem 12 (10 cases of 1,000 ms): Python Submit 48 s, Java 48 s, C 28 s;
   the playground with 5 inputs: Python 90 s, Java 76 s, C and C++ 40 s. (owner decision for the derivation; the
   formula and the values proposal)
-- Seed: max_time_limit_s of code_eval and code_run is 300 (were 60 and 10). A problem whose Python Submit, or Python
-  Run of 5 inputs, would exceed its type's maximum is refused when it is written (scripts/add_problem.py of E1-4,
-  the authoring page of X-3) and at submit (400 problem_id "has limits above the maximum for code_eval").
-  (proposal)
+- Seed: max_time_limit_s of code_eval and code_run is 300 (were 60 and 10). (proposal)
+- A problem is refused when it is written (scripts/add_problem.py of E1-4, the authoring page of X-3) if, over the
+  four languages, its largest derived Submit limit exceeds code_eval's maximum or its largest derived Run of 5
+  inputs exceeds code_run's (D-201: Java's second compile step makes its limit the largest for short problems). At
+  submit a job whose own derived limit exceeds its type's maximum is refused, a guard (400 problem_id "has limits
+  above the maximum for <type>"). (owner decision, 2026-11-30)
 - The python_ml profile is GPU when the source imports torch, tensorflow or jax, read with ast at submit from
   prog.py or from main.py of the zip; at most the first 1 MiB is parsed (inflated from the zip at most 1 MiB + 1)
   and a larger file gets the CPU profile. The request field ml_profile (cpu or gpu) overrides the choice. On a host
   with no GPU row the scan's choice falls back to CPU and an explicit gpu is refused (400 ml_profile). (owner
-  decision for the scan and the override; the cap and the fallback proposal)
+  decision for the scan and the override; the cap and the fallback proposal) X-7 builds the scan; until then
+  python_ml gets the CPU profile unless ml_profile is gpu, which E2-7 builds (D-197). (owner decision, 2026-11-30)
 - Reference solution: faculty may upload one; it runs as a code_eval job on every case, must be accepted, and
   suggests limits that faculty then adjust: time_limit_ms = the slowest case x 3, rounded up to 100 ms, at least
   500; memory_limit_mib = its peak x 2, rounded up to 64, at least 128; each case's peak is kept in its run folder.
@@ -503,9 +506,19 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
   Faculty and administrators are not limited; rejudge jobs are not counted; a requeue may leave two active for a
   while. (proposal)
 - A submit waits for E2's lock at most 3 s, then answers 503 with Retry-After, so a stalled admission cycle never
-  ties up the server's 40 request threads (section 20). (proposal)
+  ties up the server's 40 request threads (section 20); past 8 submits already waiting it answers 503 at once
+  (D-206). (proposal)
 - E2 reads the active-job check before it takes its lock and answers 409 at once, the check under the lock
   deciding. (proposal)
+- E2Port.active_job(user, workload_type) gives that read to E4, which answers 409 before it reads an upload byte, so
+  it needs workload_type before the file part; the check under E2's lock still decides (D-208). (owner decision,
+  2026-12-01)
+- Students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and
+  administrators keep them for the KPI runs. E2's submit refuses them, and E4-2+3's role matrix too (section 23,
+  row 11, D-207). (owner decision, 2026-12-01)
+- A sitting Submit that reaches the server before its deadline counts even when E2's lock wait or the cap of 8
+  waiters turns it away with a 503: E2-8's plan picks the mechanism, the page retries a 503 by itself (C-5a), and
+  X-4+6's last-minute burst counts every 503 of a sitting Submit, target 0 (D-209). (owner decision, 2026-12-01)
 - In a lab sitting a student makes at most 30 Submits per problem, and the exam page shows the Submits left for each
   problem (section 19). (owner decision)
 
@@ -959,7 +972,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | POST /api/auth/login | public; always | plan 10.1, throttled (section 19) | 200 {token, role, user_id}; 400 a password over 72 bytes; 401; 429 | E4-2+3 | proposal |
 | POST /api/auth/logout | any; always | ends the login session | 204; 409 while a lab sitting is open | E4-2+3 | proposal |
 | GET /api/me | any; always | the user and the open sitting | 200 {user_id, role, sitting (sitting_id, lab_session_id, kind, deadline) or null, server_now} | E4-2+3, E4-8 | proposal |
-| POST /api/jobs | any; blocked, evaluation with sitting_id | e2.submit; multipart: workload_type, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
+| POST /api/jobs | any; blocked, evaluation with sitting_id | e2.active_job before any file part is read (409 at once), then e2.submit; multipart: workload_type before the file parts, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
 | GET /api/jobs?owner=me or all&before= | own; faculty and administrators all; blocked | 50 a page, newest first | 200 | E4-2+3 | proposal |
 | GET /api/jobs/{id} | owner, faculty, administrators; evaluation for the open sitting's jobs | the job with history, attempts, case verdicts and compile log | 200; 404 | E4-2+3 | proposal |
 | GET /api/jobs/{id}/first_failing | the job's owner; blocked | for the owner's own bank job outside a sitting that was not accepted: the first failing case and the program's output, from the job's own test results, each cut at 4 KiB | 200; 404 | E4-9 | proposal |
@@ -1000,6 +1013,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | Method | Does | Slice | Tag |
 | --- | --- | --- | --- |
 | E2Port.admission_state() | paused, reason, policy, in_doubt, and the ages of E2's lock and of the last cycle; from E2-9 also exam_mode, the live evaluations and R | E2-7, E2-9 | proposal |
+| E2Port.active_job(user, workload_type) | read-only: the job a new job of the user would collide with (section 15), or none; E4 calls it before it reads an upload byte (D-208) | E2-7 | owner decision |
 | E2Port.join(user, lab_session_id, token_hash, client_ip), E2Port.start(user, lab_session_id) | create a sitting (section 11) | E2-8 | proposal |
 | E2Port.end_sitting(sitting_id, by), extend(lab_session_id, seconds, by, user_id=None), end_now(lab_session_id, by) | section 13 | E2-8 | proposal |
 | E2Port.lock(sitting_id, by), unlock(...), move(...), reopen(sitting_id, by, seconds=0), bind(sitting_id, token_hash) | sections 13 and 19 | E2-8 | proposal |
@@ -1205,8 +1219,9 @@ failure.
 
 | Input | Cap | Worst case at the cap | Bounded by | Slice | Tag |
 | --- | --- | --- | --- | --- | --- |
-| Run inputs | 5, each 1 MiB, spooled file parts | 5 MiB of disk; 5 execs; 5 host compares of at most OUTPUT_CAP_BYTES | the caps, checked before any work; linear | E2-7, E4-2+3, E1-2 | owner decision (5, and the stdin cap); proposal (1 MiB) |
-| python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by E2-7 | the cap before the parse; E4's bound on concurrent python_ml validations (SUMMARY, D-155); a child process with OS limits if E2-7's measure exceeds the budget | E2-7, E4-2+3 | proposal |
+| Run inputs | 5, each 1 MiB, spooled file parts | 5 MiB of disk; 5 execs; 5 host compares of at most OUTPUT_CAP_BYTES; removed after the COMMIT that ends the Run, so at most 5 MiB live a student (10 MiB while a released Run waits for its requeue) | the caps, checked before any work; linear | E2-7, E4-2+3, E1-2 | owner decision (5, the stdin cap, the removal, D-199); proposal (1 MiB) |
+| python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by X-7 | the cap before the parse; E4's bound on concurrent python_ml validations (SUMMARY, D-155); a child process with OS limits if X-7's measure exceeds the budget | X-7 (D-197), E4-2+3 | proposal |
+| python_ml archive | PYTHON_ML_UPLOAD_MAX_BYTES (1 GiB) | removed after the COMMIT that ends the job, so at most 1 GiB live a student (2 GiB while a released one waits for its requeue) | whoever ends the job: E2 (E2-7), E1-2, X-1 | E2-7, E1-2, X-1 | owner decision (D-199) |
 | Draft save | 64 KiB a file, 5 MiB a sitting, the evaluation's problems and languages only, one save per 5 s a student | 5 MiB a sitting; at most 13 KiB/s a student | caps and rate before the write; write and rename | E4-8 | proposal |
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once | the limiter and the semaphore before bcrypt | E4-2+3 | proposal |
 | Run and Submit requests | 1 per 2 s a user, a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits; the rest proposal |
@@ -1271,6 +1286,7 @@ failure.
 | 8 | not baseline: plan 8.1, 10.2, 10.3, 10.4 and 11; D-86, D-96, D-97, D-102, D-150 | replaced as sections 7, 8, 9, 12, 15, 17, 18 and 19 say | the owner's decisions of 2026-11-27 | D-163, D-167, D-174, D-177, D-179, D-182 | owner decision |
 | 9 | context section 11's delete rules: SET NULL for jobs.lab_session_id | RESTRICT | a job names a session only through its sitting, so SET NULL could only collide with jobs_sitting_session_ck | D-178 | proposal |
 | 10 | FR-12 and NFR-08: a worker is lost after 6 s without heartbeats | after a stall of the sweep or of the database, the sweep marks nobody lost for LOST_AFTER_S more | a stall would otherwise mark every running worker lost at once and spend their retries | D-184 | proposal |
+| 11 | FR-02: any user submits any workload type | students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and administrators keep them for the KPI runs | a student's benchmark job takes up to the whole server for 10 to 30 minutes, outside the per-student limits (E2-7's security review) | D-207 | owner decision |
 
 ## 24. Bonus, after the demo
 

@@ -38,12 +38,32 @@ TABLE_3_3 = {
     "DB_POOL_MIN": 4,
     "DB_POOL_MAX": 40,
     "HEALTH_MIN_AVAILABLE_PCT": 10,
+    # PRODUCT_SPEC section 12 (D-165, D-166, D-192)
+    "JUDGE_CPU_MILLICORES": 1000,
+    "RUN_PROFILE_C": "1000,256",
+    "RUN_PROFILE_CPP": "1000,256",
+    "RUN_PROFILE_JAVA": "1000,384",
+    "RUN_PROFILE_PY": "1000,512",
+    "ML_PROFILE_CPU": "2000,4096,0,1800",
+    "ML_PROFILE_GPU": "2000,8192,6144,1800",
+    "PLAYGROUND_INPUT_S": 5,
+    "EXEC_ALLOWANCE_S": 0.5,
+    "RUN_MAX_INPUTS": 5,
+    "STDIN_MAX_BYTES": 1048576,
 }
 
 
 def test_defaults_match_table_3_3():
     config = Config.from_env({})
     assert {f.name.upper(): getattr(config, f.name) for f in dataclasses.fields(config)} == TABLE_3_3
+
+
+def test_the_profiles_read_as_whole_numbers():
+    config = Config()
+    assert [config.profile(name) for name in ("run_profile_c", "run_profile_cpp", "run_profile_java",
+                                              "run_profile_py", "ml_profile_cpu", "ml_profile_gpu")] == [
+        (1000, 256), (1000, 256), (1000, 384), (1000, 512), (2000, 4096, 0, 1800), (2000, 8192, 6144, 1800)]
+    assert Config.from_env({"RUN_PROFILE_C": "500,128"}).profile("run_profile_c") == (500, 128)
 
 
 def test_env_example_lists_every_variable_with_its_default():
@@ -105,6 +125,13 @@ def test_config_is_frozen():
         ("GPU_MODE", "cuda"),
         ("CAPACITY_PROFILE", "S0"),
         ("DATABASE_URL", "  "),
+        ("RUN_PROFILE_C", "1000"),             # a part missing
+        ("RUN_PROFILE_JAVA", "1000,384,0"),    # a part too many
+        ("RUN_PROFILE_PY", "1000,0"),          # only vram_mib may be 0
+        ("ML_PROFILE_CPU", "2000,4096,0,1.5"),  # whole numbers only
+        ("ML_PROFILE_GPU", "2000,8192,-1,1800"),
+        ("JUDGE_CPU_MILLICORES", "0"),
+        ("RUN_MAX_INPUTS", "0"),
     ],
 )
 def test_bad_value_is_rejected_naming_the_variable(name, raw):

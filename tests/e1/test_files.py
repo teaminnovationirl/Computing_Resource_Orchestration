@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from app.e1_execution import files as files_module
-from app.e1_execution.files import (INPUT_FILE, SOURCES, BadPayload, CaseFiles, Files, Payload, RunFolder,
+from app.e1_execution.files import (SOURCES, BadPayload, CaseFiles, Files, Payload, RunFolder,
                                     UnsafePath)
 from app.e2_scheduling import validation
 from tests.helpers import link_folder, logged
@@ -164,7 +164,9 @@ def test_data_dir_may_itself_be_reached_through_a_link(data: Path, tmp_path: Pat
 def test_the_stored_names_are_e2s(files: Files):
     """Catches a name that only one engine knows: E1 may not import E2, so both write the names down."""
     assert set(SOURCES) == {*validation.CODE_FILES.values(), *validation.ML_FILES.values()}
-    assert INPUT_FILE == validation.INPUT_FILE
+    # D-163 (E2-7): a Run's payload holds inputs/<k>.in and inputs.json, no input.txt. E1-2 reads them and compares
+    # its own names with these, as INPUT_FILE was compared with E2's until E2-7.
+    assert (validation.INPUTS_FOLDER, validation.INPUTS_LIST) == ("inputs", "inputs.json")
 
 
 @pytest.mark.parametrize("source", ["prog.c", "prog.cpp", "Main.java", "prog.py", "payload.zip"])

@@ -10,6 +10,7 @@ import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -22,6 +23,11 @@ CHOICES: dict[str, tuple[str, ...]] = {
 # At most 2 retries (FR-14, invariant 8): jobs.retry_count holds 0 to 2, so a larger MAX_RETRIES would
 # make every third requeue fail on the CHECK (D-131).
 RETRIES_MAX = 2
+# The resource profiles of PRODUCT_SPEC section 12 (D-165, D-192), whole numbers separated by commas: a Run's
+# "cpu_millicores,ram_mib", python_ml's "cpu_millicores,ram_mib,vram_mib,time_limit_s". Only vram_mib may be 0.
+PROFILES: dict[str, int] = {"run_profile_c": 2, "run_profile_cpp": 2, "run_profile_java": 2, "run_profile_py": 2,
+                            "ml_profile_cpu": 4, "ml_profile_gpu": 4}
+_VRAM_PART = 2  # the one part of a profile that may be 0
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,22 @@ class Config:
     db_pool_max: int = 40
     # Host MemAvailable as a percentage of MemTotal; mirrors the 10% reserve.
     health_min_available_pct: int = 10
+    # PRODUCT_SPEC section 12 (D-165, D-166): no user enters resources. A Submit gets this CPU and its
+    # problem's memory_limit_mib; a Run its language's profile; python_ml the CPU or the GPU profile.
+    judge_cpu_millicores: int = 1000
+    run_profile_c: str = "1000,256"
+    run_profile_cpp: str = "1000,256"
+    run_profile_java: str = "1000,384"
+    run_profile_py: str = "1000,512"
+    ml_profile_cpu: str = "2000,4096,0,1800"
+    ml_profile_gpu: str = "2000,8192,6144,1800"
+    # The derived time limit: a playground input's limit before the language factor, and the start of each
+    # command in the sandbox (EXEC_ALLOWANCE_S, measured by E1-3).
+    playground_input_s: float = 5.0
+    exec_allowance_s: float = 0.5
+    # A Run's inputs (section 7, D-163): at most this many, each at most this many bytes (D-96).
+    run_max_inputs: int = 5
+    stdin_max_bytes: int = 1048576
 
     def __post_init__(self) -> None:
         for f in fields(self):
@@ -75,6 +97,32 @@ class Config:
                         or (retries and value > RETRIES_MAX)):
                     rule = f"0 to {RETRIES_MAX}" if retries else "more than 0"
                     raise ValueError(f"{name} must be {rule}, got {value!r}")
+        _ = self._profiles  # parsed once here, so a bad profile fails at start-up
+
+    def profile(self, name: str) -> tuple[int, ...]:
+        """The whole numbers of the profile setting name (a key of PROFILES), parsed once per Config."""
+        return self._profiles[name]
+
+    @cached_property
+    def _profiles(self) -> dict[str, tuple[int, ...]]:
+        # cached_property writes the instance's __dict__ directly, which a frozen dataclass allows; not a field
+        return {name: self._parse_profile(name) for name in PROFILES}
+
+    def _parse_profile(self, name: str) -> tuple[int, ...]:
+        """ValueError, naming the variable, unless the setting holds exactly PROFILES[name] parts, each a whole
+        number above 0 (vram_mib may be 0)."""
+        text: str = getattr(self, name)
+        count = PROFILES[name]
+        parts = text.split(",")
+        try:
+            numbers = tuple(int(part) for part in parts)
+        except ValueError:
+            numbers = ()
+        if len(numbers) != count or any(n < 0 or (n == 0 and i != _VRAM_PART) for i, n in enumerate(numbers)):
+            shape = "cpu_millicores,ram_mib" if count == 2 else "cpu_millicores,ram_mib,vram_mib,time_limit_s"
+            raise ValueError(f"{name.upper()} must be {shape}, whole numbers above 0 (vram_mib may be 0), "
+                             f"got {text!r}")
+        return numbers
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Self:
