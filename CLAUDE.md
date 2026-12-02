@@ -52,6 +52,8 @@ another engine's internal modules.
 8. At most 2 retries. A requeued job keeps its submitted_at. A late
    heartbeat from a lost worker is ignored. A worker is marked lost once.
 9. Names: user_id (never usn), cpu_millicores, ram_mib, vram_mib, need_class.
+10. A database or connection error never fails or cancels a job by itself; the job is retried
+   as a lost worker (FR-14) or waits for recovery (D-223).
 
 ## Coding rules
 - Python 3.11+, FastAPI, psycopg 3 with a pool, raw SQL, no ORM, pydantic v2.
