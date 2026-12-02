@@ -105,6 +105,9 @@ CREATE INDEX jobs_queued_idx ON jobs (need_class, submitted_at, job_id) WHERE st
 -- "AND rejudge_of IS NULL" with the column.
 CREATE INDEX jobs_active_user_idx ON jobs (user_id, type_code)
     WHERE state IN ('queued', 'admitted', 'allocated', 'running');
+-- The owner's bound on results (2026-12-01): after each ending of a Run, a python_ml or a benchmark job, E1 reads
+-- the user's jobs of that type ranked 6 to 10 by job_id with one range of this index, and removes their results.
+CREATE INDEX jobs_user_type_idx ON jobs (user_id, type_code, job_id DESC);
 
 -- ======================================================================
 -- E4: job_state_history (append-only, written only by the state trigger)

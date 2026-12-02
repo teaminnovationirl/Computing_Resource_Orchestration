@@ -258,7 +258,8 @@ def test_no_expected_output_reaches_the_sandbox(data: Path, recorder: Recorder):
     for folder in (attempt.run.out, attempt.payload.folder):
         assert not any(b"secret" in p.read_bytes() for p in folder.rglob("*") if p.is_file())
     assert {f.name for f in dataclasses.fields(Program)} == {"runner", "name", "source", "ram_mib", "run",
-                                                             "compile_timeout_s", "output_cap_bytes"}
+                                                             "compile_timeout_s", "output_cap_bytes", "ml"}
+    assert dataclasses.fields(Program)[-1].type == "bool"  # E1-2's python_ml flag holds no path
 
 
 # ---- judging on the fake sandbox ------------------------------------------------------------------------

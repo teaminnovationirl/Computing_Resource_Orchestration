@@ -53,6 +53,11 @@ class E4Port(Protocol):
     def heartbeat(self, attempt_id: int) -> bool: ...        # message 6; False = ignored (worker not alive)
     def register_worker(self, attempt_id: int) -> None: ...  # proposal name
     def close_worker(self, attempt_id: int) -> bool: ...     # proposal name; True = caller owns the ending
+    def reopen_worker(self, attempt_id: int) -> bool:        # proposal name (D-222)
+        """The caller gives back the ending close_worker() gave it, which it could not save: the worker's row alive
+        again with its last beat, so the sweep finds it lost and recovers it (FR-14). True when the row was closed;
+        False, with nothing changed, when it is alive or lost (the sweep has it already)."""
+        ...
     def publish(self, event: dict[str, Any]) -> None: ...    # message 12; outside transactions only
 
 

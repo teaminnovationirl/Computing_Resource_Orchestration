@@ -25,7 +25,8 @@ CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every po
     "pause_admission": ("host health",), "resume_admission": (), "set_policy": ("need",), "queue_view": (),
     "admission_state": (), "active_job": (User("01FE24BCS901", "student"), "code_run"),
     "snapshot": (), "allocate": (1042, Vector(1000, 512)), "release": (1042,),
-    "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "publish": ({"type": "job_state"},),
+    "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "reopen_worker": (7,),
+    "publish": ({"type": "job_state"},),
 }
 
 
@@ -65,8 +66,9 @@ def test_every_stub_call_inside_a_transaction_is_refused(db: TempDb):
 
 def test_stubs_keep_the_port_contracts(db: TempDb):
     """Catches stubs that hide cases the engines must handle: a second release is ALREADY_RELEASED
-    (invariant 4), allocate returns only what was scripted, close_worker is True once per attempt,
-    a published event reaches the hub, and install_stubs() installs what it returns."""
+    (invariant 4), allocate returns only what was scripted, close_worker is True once per attempt
+    until reopen_worker gives it back (D-222), a published event reaches the hub, and install_stubs()
+    installs what it returns."""
     e1, e3, e4 = db.stubs.e1, db.stubs.e3, db.stubs.e4
     assert engines().e3 is e3
     assert e3.snapshot() == Snapshot(cpu_free=28800, ram_free=117964, gpu_free={0: 14745, 1: 14745})
@@ -77,6 +79,7 @@ def test_stubs_keep_the_port_contracts(db: TempDb):
         e3.allocate(1044, Vector(1000, 512))
     assert [e3.release(1042), e3.release(1042)] == [Released(5), AlreadyReleased()]
     assert [e4.close_worker(7), e4.close_worker(7)] == [True, False]
+    assert [e4.reopen_worker(7), e4.reopen_worker(7), e4.close_worker(7)] == [True, False, True]
     e4.publish({"type": "job_state", "job_id": 1042})
     assert db.stubs.hub.events == [{"type": "job_state", "job_id": 1042}]
     assert [e1.dispatch(1042, 5, LIMITS, "payloads/1042"), e1.dispatch(1043, 6, LIMITS, "payloads/1043")] == [1, 2]

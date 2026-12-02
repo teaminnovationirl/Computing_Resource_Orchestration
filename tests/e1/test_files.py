@@ -7,6 +7,7 @@ exist before, 0700, of which only out/ (0777) is mounted. The stored names come 
 from __future__ import annotations
 
 import errno
+import json
 import os
 import stat
 import sys
@@ -18,7 +19,7 @@ from typing import Any
 import pytest
 
 from app.e1_execution import files as files_module
-from app.e1_execution.files import (SOURCES, BadPayload, CaseFiles, Files, Payload, RunFolder,
+from app.e1_execution.files import (SOURCES, BadPayload, CaseFiles, Files, InputFile, Payload, RunFolder,
                                     UnsafePath)
 from app.e2_scheduling import validation
 from tests.helpers import link_folder, logged
@@ -26,6 +27,15 @@ from tests.helpers import link_folder, logged
 HEX = "0123456789abcdef0123456789abcdef"
 REF = f"payloads/{HEX}"
 WINDOWS = sys.platform == "win32"
+
+
+def write_inputs(folder: Path, *data: bytes, samples: tuple[int | None, ...] = ()) -> None:
+    """A Run's inputs as E2's _write_inputs() writes them (D-194): inputs/<k>.in, k from 1, and inputs.json."""
+    (folder / "inputs").mkdir()
+    for k, content in enumerate(data, 1):
+        (folder / "inputs" / f"{k}.in").write_bytes(content)
+    listing = [{"k": k, "sample": samples[k - 1] if k <= len(samples) else None} for k in range(1, len(data) + 1)]
+    (folder / "inputs.json").write_bytes(json.dumps(listing).encode())
 
 
 @pytest.fixture
@@ -164,9 +174,11 @@ def test_data_dir_may_itself_be_reached_through_a_link(data: Path, tmp_path: Pat
 def test_the_stored_names_are_e2s(files: Files):
     """Catches a name that only one engine knows: E1 may not import E2, so both write the names down."""
     assert set(SOURCES) == {*validation.CODE_FILES.values(), *validation.ML_FILES.values()}
-    # D-163 (E2-7): a Run's payload holds inputs/<k>.in and inputs.json, no input.txt. E1-2 reads them and compares
-    # its own names with these, as INPUT_FILE was compared with E2's until E2-7.
+    # D-163 (E2-7): a Run's payload holds inputs/<k>.in and inputs.json, no input.txt; E1-2 reads them and compares
+    # its own names (and the samples' cap) with E2's, as INPUT_FILE was compared until E2-7.
     assert (validation.INPUTS_FOLDER, validation.INPUTS_LIST) == ("inputs", "inputs.json")
+    assert (files_module.INPUTS_FOLDER, files_module.INPUTS_LIST, files_module.SAMPLES_MAX) == (
+        validation.INPUTS_FOLDER, validation.INPUTS_LIST, validation.SAMPLES_MAX)
 
 
 @pytest.mark.parametrize("source", ["prog.c", "prog.cpp", "Main.java", "prog.py", "payload.zip"])
@@ -176,26 +188,27 @@ def test_a_payload_holds_one_source_and_perhaps_an_input(files: Files, data: Pat
     folder.mkdir()
     (folder / source).write_bytes(b"source")
     if stdin:
-        (folder / "input.txt").write_bytes(b"")
+        write_inputs(folder, b"")
     folder = folder.resolve()
-    assert files.payload(REF, with_input=stdin) == Payload(folder, source, folder / "input.txt" if stdin else None)
+    inputs = (InputFile(1, None, folder / "inputs" / "1.in"),) if stdin else ()
+    assert files.payload(REF, with_inputs=stdin) == Payload(folder, source, inputs)
     assert files.payload(REF).path == folder / source
 
 
 def test_the_input_is_the_callers_to_ask_for(files: Files, data: Path):
-    """Every code_run payload holds input.txt, empty when none was given (D-129). Catches one that is missing run
-    with an empty input, and an input handed to a run that has none."""
+    """Every code_run payload holds inputs.json and inputs/1.in at least, an empty input when none was given
+    (D-194). Catches one that is missing run with an empty input, and an input handed to a run that has none."""
     folder = data / REF
     folder.mkdir()
     (folder / "prog.c").write_bytes(b"source")
-    with pytest.raises(BadPayload, match="input.txt"):
-        files.payload(REF, with_input=True)
-    (folder / "input.txt").write_bytes(b"5")
-    assert files.payload(REF).stdin is None
-    assert files.payload(REF, with_input=True).stdin == folder.resolve() / "input.txt"
+    with pytest.raises(BadPayload, match="inputs.json"):
+        files.payload(REF, with_inputs=True)
+    write_inputs(folder, b"5")
+    assert files.payload(REF).inputs == ()
+    assert files.payload(REF, with_inputs=True).inputs == (InputFile(1, None, folder.resolve() / "inputs" / "1.in"),)
 
 
-@pytest.mark.parametrize("name", ["prog.c", "input.txt"])
+@pytest.mark.parametrize("name", ["prog.c", "inputs.json", "1.in"])
 @pytest.mark.parametrize("number", [errno.EACCES, errno.EIO])
 def test_a_payload_that_cannot_be_read_is_the_disks_error(files: Files, data: Path, monkeypatch: pytest.MonkeyPatch,
                                                           name: str, number: int):
@@ -203,11 +216,11 @@ def test_a_payload_that_cannot_be_read_is_the_disks_error(files: Files, data: Pa
     empty input, and a payload would be called empty with no cause (os.path.lexists says False for any error)."""
     folder = data / REF
     folder.mkdir()
-    for file in ("prog.c", "input.txt"):
-        (folder / file).write_bytes(b"source")
+    (folder / "prog.c").write_bytes(b"source")
+    write_inputs(folder, b"source")
     monkeypatch.setattr(files_module.os, "lstat", failing_for(os.lstat, name, number))
     with pytest.raises(OSError) as caught:
-        files.payload(REF, with_input=True)
+        files.payload(REF, with_inputs=True)
     assert caught.value.errno == number and not isinstance(caught.value, ValueError)
 
 
@@ -240,9 +253,9 @@ def test_a_payload_that_e2_did_not_write_is_refused(files: Files, data: Path, ho
     if holds == "two":
         (folder / "Main.java").write_bytes(b"source")
     if holds == "input folder":
-        (folder / "input.txt").mkdir()
+        (folder / "inputs.json").mkdir()
     with pytest.raises(BadPayload):
-        files.payload(REF, with_input=holds == "input folder")
+        files.payload(REF, with_inputs=holds == "input folder")
 
 
 @pytest.mark.parametrize("missing", ["folder", "file"])
@@ -264,19 +277,21 @@ def test_a_payload_reached_through_a_link_is_refused(files: Files, data: Path, t
         files.payload(REF)
 
 
-@pytest.mark.parametrize("name", ["prog.c", "input.txt"])
+@pytest.mark.parametrize("name", ["prog.c", "inputs.json"])
 def test_a_link_inside_a_payload_is_refused(files: Files, data: Path, tmp_path: Path, name: str):
     """Skipped where the OS refuses to create a file link (Windows without the privilege)."""
     folder = data / REF
     folder.mkdir()
     if name != "prog.c":
         (folder / "prog.c").write_bytes(b"source")
+        (folder / "inputs").mkdir()
+        (folder / "inputs" / "1.in").write_bytes(b"")
     try:
         (folder / name).symlink_to(tmp_path / "outside" / "secret")
     except OSError as exc:
         pytest.skip(f"this OS refuses a file symlink: {exc}")
     with pytest.raises(BadPayload):
-        files.payload(REF, with_input=True)
+        files.payload(REF, with_inputs=True)
 
 
 # ---- case -----------------------------------------------------------------------------------------------
@@ -458,3 +473,181 @@ def test_only_the_sandbox_folder_is_open_to_others(files: Files, umask: int):
     for run in runs:  # the job's folder too: whoever may write to it can put an a1 of their own there
         assert [stat.S_IMODE(p.stat().st_mode) for p in (run.folder.parent, run.folder, run.out)] == [0o700, 0o700,
                                                                                                     0o777]
+
+
+# ---- E1-2: a Run's inputs, samples, and what goes once a job has ended ------------------------------------
+
+def test_a_runs_inputs_come_in_k_order_with_their_samples(files: Files, data: Path):
+    folder = data / REF
+    folder.mkdir()
+    (folder / "prog.c").write_bytes(b"source")
+    write_inputs(folder, b"1", b"", b"3", samples=(2, None, 5))
+    inside = folder.resolve() / "inputs"
+    assert files.payload(REF, with_inputs=True).inputs == (
+        InputFile(1, 2, inside / "1.in"), InputFile(2, None, inside / "2.in"), InputFile(3, 5, inside / "3.in"))
+
+
+@pytest.mark.parametrize("listing", [
+    b"x" * 4097, b"not json", b"{}", b"[]", json.dumps([{"k": k, "sample": None} for k in range(1, 7)]).encode(),
+    b'[{"k": 2, "sample": null}]', b'[{"k": 1}]', b'[{"k": 1, "sample": null, "extra": 1}]',
+    b'[{"k": 1, "sample": 0}]', b'[{"k": 1, "sample": 6}]', b'[{"k": 1, "sample": true}]', b'[{"k": true, "sample": null}]',
+    b'[{"k": 1, "sample": "1"}]', b'[1]', b"\xff",
+])
+def test_an_input_list_that_e2_does_not_write_is_refused(files: Files, data: Path, listing: bytes):
+    """D-194's inputs.json, read at most 4 KiB, then checked entry by entry: 1 to 5 inputs, k from 1 in order, a
+    sample of null or 1 to 5 (a bool is no number). Catches a check that lets a sixth input or a sample 0 through."""
+    folder = data / REF
+    folder.mkdir()
+    (folder / "prog.c").write_bytes(b"source")
+    write_inputs(folder, *([b""] * 6))
+    (folder / "inputs.json").write_bytes(listing)
+    with pytest.raises(BadPayload):
+        files.payload(REF, with_inputs=True)
+
+
+@pytest.mark.parametrize("broken", ["no folder", "folder is a link", "an input is missing", "an input is a folder",
+                                    "an input is too large"])
+def test_an_input_that_is_not_a_plain_file_under_the_cap_is_refused(files: Files, data: Path, tmp_path: Path,
+                                                                    broken: str):
+    """Each input is checked by lstat before anything runs (the hostile input budget): never read here."""
+    files = Files(data, max_input_bytes=4)
+    folder = data / REF
+    folder.mkdir()
+    (folder / "prog.c").write_bytes(b"source")
+    write_inputs(folder, b"1234", b"1234")
+    inputs = folder / "inputs"
+    if broken == "no folder":
+        for path in inputs.iterdir():
+            path.unlink()
+        inputs.rmdir()
+    elif broken == "folder is a link":
+        for path in inputs.iterdir():
+            path.unlink()
+        inputs.rmdir()
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        for k in (1, 2):
+            (elsewhere / f"{k}.in").write_bytes(b"1")
+        link_folder(inputs, elsewhere)
+    elif broken == "an input is missing":
+        (inputs / "2.in").unlink()
+    elif broken == "an input is a folder":
+        (inputs / "2.in").unlink()
+        (inputs / "2.in").mkdir()
+    else:
+        (inputs / "2.in").write_bytes(b"12345")
+    with pytest.raises(BadPayload):
+        files.payload(REF, with_inputs=True)
+
+
+def test_a_sample_is_found_in_the_problems_folder_or_is_none(files: Files, data: Path):
+    """D-93: samples/<n>.in and samples/<n>.out beside the problem's statement; a sample it does not have is None."""
+    samples = data / "problems" / "12" / "samples"
+    samples.mkdir(parents=True)
+    (samples / "1.in").write_bytes(b"1\n")
+    (samples / "1.out").write_bytes(b"1\n")
+    (samples / "2.in").write_bytes(b"2\n")
+    assert files.sample(12, 1) == CaseFiles(1, samples.resolve() / "1.in", samples.resolve() / "1.out")
+    assert files.sample(12, 2) is None and files.sample(12, 3) is None and files.sample(13, 1) is None
+    for problem_id, n in ((12, 0), (12, 6), (0, 1), (12, True)):
+        with pytest.raises(ValueError):
+            files.sample(problem_id, n)
+
+
+def test_reads_stop_at_the_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """same_bytes() and read_capped() read at most cap + 1 bytes of a file, whatever its size."""
+    small, same, big = tmp_path / "small", tmp_path / "same", tmp_path / "big"
+    small.write_bytes(b"12345")
+    same.write_bytes(b"12345")
+    big.write_bytes(b"1" * (1 << 20))
+    sizes: list[int] = []
+    real_open = open
+
+    def counting(path: Any, mode: str = "r", *args: Any, **rest: Any) -> Any:
+        file = real_open(path, mode, *args, **rest)
+        real_read = file.read
+
+        def read(size: int = -1) -> bytes:
+            data = real_read(size)
+            sizes.append(len(data))
+            return data
+
+        file.read = read
+        return file
+
+    monkeypatch.setattr(files_module, "open", counting, raising=False)
+    assert files_module.read_capped(small, 5) == b"12345" and files_module.read_capped(big, 5) is None
+    assert files_module.same_bytes(small, same, 5) and not files_module.same_bytes(small, big, 5)
+    assert not files_module.same_bytes(big, big, 5)  # larger than the cap equals nothing
+    assert max(sizes) == 6
+
+
+def test_prune_keeps_only_what_it_is_told(files: Files, data: Path, tmp_path: Path):
+    """The owner's bound: everything else goes, out/ with its tree; a link in out/ is removed, never followed."""
+    run = files.new_run(1042, 1)
+    for name in ("compile.txt", "cases.json", "01.txt", "02.txt", "spec.json", "main.txt"):
+        (run.folder / name).write_bytes(name.encode())
+    (run.out / "deep" / "deeper").mkdir(parents=True)
+    (run.out / "deep" / "deeper" / "prog").write_bytes(b"binary")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "kept").write_bytes(b"kept")
+    link_folder(run.out / "away", victim)
+    files_module.prune(run, {"compile.txt", "cases.json", "01.txt"}, job_id=1042, attempt_id=77)
+    assert sorted(path.name for path in run.folder.iterdir()) == ["01.txt", "cases.json", "compile.txt"]
+    assert (victim / "kept").read_bytes() == b"kept"
+
+
+def test_prune_goes_on_past_what_it_cannot_remove(files: Files, data: Path, monkeypatch: pytest.MonkeyPatch,
+                                                  json_log: Path):
+    """What user 65534 left may not be the server's to delete (D-144): logged, and the rest still goes."""
+    run = files.new_run(1042, 1)
+    for name in ("a.txt", "b.txt", "c.txt"):
+        (run.folder / name).write_bytes(b"x")
+    real = Path.unlink
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "b.txt":
+            raise PermissionError(errno.EACCES, "not ours", str(self))
+        real(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    files_module.prune(run, set(), job_id=1042, attempt_id=77)
+    assert sorted(path.name for path in run.folder.iterdir()) == ["b.txt"]
+    line, = logged(json_log, "attempt_cleanup_failed")
+    assert line["level"] == "ERROR" and line["path"].endswith("b.txt")
+
+
+def test_cut_to_keeps_the_first_bytes(tmp_path: Path):
+    long, short = tmp_path / "long", tmp_path / "short"
+    long.write_bytes(b"x" * 5000)
+    short.write_bytes(b"y" * 10)
+    files_module.cut_to(long, 4096)
+    files_module.cut_to(short, 4096)
+    assert long.read_bytes() == b"x" * 4096 and short.read_bytes() == b"y" * 10
+
+
+@pytest.mark.parametrize("what", ["folder", "link", "nothing"])
+def test_remove_run_removes_one_attempt_and_follows_no_link(files: Files, data: Path, tmp_path: Path, what: str):
+    first, second = files.new_run(1042, 1), files.new_run(1042, 2)
+    (first.out / "prog").write_bytes(b"binary")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "kept").write_bytes(b"kept")
+    if what == "link":
+        files_module.remove_tree(first.folder)
+        link_folder(first.folder, victim)
+    elif what == "nothing":
+        files_module.remove_tree(first.folder)
+    files.remove_run(1042, 1, 77)
+    assert not os.path.lexists(first.folder) and second.folder.is_dir()
+    assert (data / "runs" / "1042").is_dir() and (victim / "kept").read_bytes() == b"kept"
+
+
+def test_remove_run_never_goes_through_a_linked_job_folder(files: Files, data: Path, tmp_path: Path, json_log: Path):
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "a1").mkdir(parents=True)
+    link_folder(data / "runs" / "1042", elsewhere)
+    files.remove_run(1042, 1, 77)
+    assert (elsewhere / "a1").is_dir()
+    assert logged(json_log, "attempt_cleanup_failed")[0]["job_id"] == 1042

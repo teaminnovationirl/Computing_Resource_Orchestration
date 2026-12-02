@@ -20,6 +20,8 @@ from app.e1_execution.files import CaseFiles, RunFolder
 from app.e1_execution.sandbox import ExecResult, SandboxError, SandboxRunner
 
 CaseVerdict = Literal["AC", "WA", "TLE", "RE"]  # test_results.verdict
+SampleVerdict = Literal["AC", "WA"]  # a Run's input that equals a sample (PRODUCT_SPEC section 7)
+OUTPUT_KEPT_BYTES: Final = 4096  # of the first failing case's output once a Submit has ended (section 6)
 _NAMES: Final[Mapping[CaseVerdict, str]] = {
     "AC": "Accepted", "WA": "Wrong Answer", "TLE": "Time Limit Exceeded", "RE": "Runtime Error"}
 COMPILATION_ERROR: Final = "Compilation Error"
@@ -67,9 +69,15 @@ LANGUAGES: Final[Mapping[str, Language]] = {
 }
 
 
-def run_command(source: str, ram_mib: int) -> list[str]:
+def run_command(source: str, ram_mib: int, ml: bool = False) -> list[str]:
     """The command that runs a compiled source. The JVM heap is three quarters of ram_mib; the serial collector
-    keeps the JVM to few threads, which count under the pids limit (D-85, D-100, D-145)."""
+    keeps the JVM to few threads, which count under the pids limit (D-85, D-100, D-145). A python_ml job's prog.py
+    runs with -E -s -B -u, never -I, which would drop the script's own folder from sys.path (E1-3 runs a zip's
+    main.py, which imports its siblings, the same way)."""
+    if ml:
+        if source != PYTHON:
+            raise ValueError(f"a python_ml job runs prog.py, not {source}")
+        return ["python3", "-E", "-s", "-B", "-u", "/job/prog.py"]
     if source == JAVA:
         return ["java", f"-Xmx{ram_mib * 3 // 4}m", "-Xss64m", "-XX:+UseSerialGC", "-cp", "/out", "Main"]
     if source == PYTHON:
@@ -103,6 +111,7 @@ class Program:
     run: RunFolder
     compile_timeout_s: float   # COMPILE_TIMEOUT_S, for each compile step
     output_cap_bytes: int      # OUTPUT_CAP_BYTES, for each captured output
+    ml: bool = False           # a python_ml job: its run command is run_command(..., ml=True)
 
     def compile(self) -> bool:
         """The compile step, and for Java the check that class Main can be run. False is a compile error, its
@@ -137,11 +146,19 @@ class Program:
         return self._exec(f"case {case_no}", run_command(self.source, self.ram_mib), stdin,
                           self.run.case_output(case_no), timeout_s, self.output_cap_bytes)
 
+    def run_input(self, k: int, stdin: Path, time_limit_ms: int) -> ExecResult:
+        """Input k of a Run (PRODUCT_SPEC section 7), its limit scaled for the language as a case's is; what it
+        prints is kept in stdout_<k>.txt and stderr_<k>.txt. A result that timed out is that input's, and the next
+        input runs."""
+        timeout_s = time_limit_ms * LANGUAGES[self.source].time_factor / 1000
+        return self._exec(f"input {k}", run_command(self.source, self.ram_mib, self.ml), stdin,
+                          self.run.input_stdout(k), timeout_s, self.output_cap_bytes, stderr=self.run.input_stderr(k))
+
     def run_once(self, stdin: Path | None, timeout_s: float) -> ExecResult:
-        """The one run of a job without test cases; stdout.txt and stderr.txt keep what it prints. timeout_s is
-        the job's time limit, behind the supervisor's deadline: a result that timed out ends the job as the
-        deadline does."""
-        return self._exec("run", run_command(self.source, self.ram_mib), stdin, self.run.stdout, timeout_s,
+        """The one run of a job without test cases or inputs (python_ml, the benchmark types); stdout.txt and
+        stderr.txt keep what it prints. timeout_s is the job's time limit, behind the supervisor's deadline: a
+        result that timed out ends the job as the deadline does."""
+        return self._exec("run", run_command(self.source, self.ram_mib, self.ml), stdin, self.run.stdout, timeout_s,
                           self.output_cap_bytes, stderr=self.run.stderr)
 
     def _compile_step(self, argv: list[str], output: Path) -> ExecResult:
@@ -221,34 +238,101 @@ def exited(ran: ExecResult) -> str:
     return f"Exited {ran.exit_code}"
 
 
-def write_result(run: RunFolder, compiled: bool | None, ran: ExecResult | None, output_cap_bytes: int) -> None:
-    """The result file of a practice run (code_run; D-96, D-150): runs/<job_id>/a<n>/result.json, which E4-3 serves
-    as text. The supervisor calls it after the confirmed stop and before the transition. compiled is None when the
-    attempt was stopped before the compile step ended; ran is None when the program did not run to its end (a
-    compile error, the deadline, the memory limit): what it had printed by then is still shown, as cut when the
-    captured file is full. The file appears whole: it is written beside and renamed."""
-    if ran is not None and (ran.oom_killed or compiled is not True):
-        raise ValueError("no program runs that did not compile, and a memory kill is no run that ended")
-    ended = ran if ran is not None and not ran.timed_out else None
-    compile_output = _read(run.compile_log, compiled is not None)
-    stdout, stderr = (_read(path, ran is not None) for path in (run.stdout, run.stderr))
+@dataclass(frozen=True)
+class Shown:
+    """One item of a result file's runs[] (PRODUCT_SPEC section 7): an input of a Run, or the one run of a
+    python_ml or benchmark job (k 1, no sample)."""
+    k: int
+    sample: int | None
+    ran: ExecResult | None     # as the worker reported it; None when it did not end by itself or never ran
+    stdout: Path               # what it printed, captured in the attempt's own folder
+    stderr: Path
+    verdict: SampleVerdict | None = None
+
+
+def sample_verdict(result: ExecResult, output: Path, expected: Path) -> SampleVerdict | None:
+    """The verdict of a Run's input that equals a sample byte for byte (section 7), compared as a case is (plan
+    9.6): AC or WA; None when it timed out or exited with an error, which its timed_out and exit_code show."""
+    verdict = case_verdict(result, output, expected)
+    if verdict == "AC" or verdict == "WA":
+        return verdict
+    return None
+
+
+def ran_verdict(inputs: int) -> str:
+    """attempts.verdict of a Run that compiled and ran its inputs (section 7)."""
+    return f"Ran {inputs}"
+
+
+def write_result(run: RunFolder, compiled: bool | None, shown: Sequence[Shown], output_cap_bytes: int,
+                 memory_limit_mib: int) -> None:
+    """The result file of a Run, a python_ml job or a benchmark job (D-150, PRODUCT_SPEC section 7):
+    runs/<job_id>/a<n>/result.json, which E4-3 serves as text: {compiled, compile_output, memory_limit_mib, runs}
+    with one item per input in k order. The supervisor calls it after the confirmed stop and before the transition,
+    on every ending. compiled is None when the attempt was stopped before the compile step ended. An item whose ran
+    is None did not end by itself (the deadline, the memory limit, a compile error, an input never reached): what it
+    had printed by then is still shown, as cut when the captured file is full, and its exit code, time and memory
+    are null, as for one that timed out (D-150's rules, per item). memory_limit_mib says which limit applied: a Run
+    inside a problem runs at its language's profile, not the problem's (section 7). The file appears whole: it is
+    written beside and renamed."""
+    for item in shown:
+        if item.ran is not None and (item.ran.oom_killed or compiled is not True):
+            raise ValueError("no program runs that did not compile, and a memory kill is no run that ended")
+        if item.verdict is not None and (item.ran is None or item.sample is None):
+            raise ValueError("only a sample that ran has a verdict")
     content = {
         "compiled": compiled,
-        "compile_output": _text(compile_output),
+        "compile_output": _text(_read(run.compile_log, compiled is not None)),
+        "memory_limit_mib": memory_limit_mib,
+        "runs": [_item(item, output_cap_bytes) for item in shown],
+    }
+    _write_json(run.result, content)
+
+
+def _item(item: Shown, output_cap_bytes: int) -> dict[str, object]:
+    ran = item.ran
+    ended = ran if ran is not None and not ran.timed_out else None
+    stdout, stderr = (_read(path, ran is not None) for path in (item.stdout, item.stderr))
+    return {
+        "k": item.k,
+        "sample": item.sample,
+        "verdict": item.verdict,
         "exit_code": ended.exit_code if ended else None,
         "time_ms": ended.wall_ms if ended else None,
         "peak_ram_mib": ended.peak_ram_mib if ended else None,
+        "timed_out": ran.timed_out if ran else False,
         "stdout": _text(stdout),
         "stdout_truncated": ran.output_truncated if ran else len(stdout) >= output_cap_bytes,
         "stderr": _text(stderr),
         "stderr_truncated": ran.stderr_truncated if ran else len(stderr) >= output_cap_bytes,
     }
-    part = run.result.with_suffix(".part")
+
+
+def write_cases(run: RunFolder, judged: Judged, ran: Mapping[int, ExecResult]) -> int | None:
+    """cases.json of a Submit once judged: each case's peak memory, which section 12 keeps in the run folder (no
+    column, D-95), and the first failing case, with whether its output is longer than the OUTPUT_KEPT_BYTES that
+    stay once the job has ended (E4-9's first failing case, section 6); verdicts and times are test_results'.
+    Written beside and renamed, after the confirmed stop and before the transition. Returns that case's number,
+    None when every case passed or nothing compiled."""
+    first = next((row.case_no for row in judged.cases if row.verdict != "AC"), None)
+    content = {
+        "cases": [{"case_no": row.case_no, "peak_ram_mib": ran[row.case_no].peak_ram_mib} for row in judged.cases],
+        "first_failing": None if first is None else {
+            "case_no": first, "output_cut": run.case_output(first).stat().st_size > OUTPUT_KEPT_BYTES},
+    }
+    _write_json(run.cases, content)
+    return first
+
+
+def _write_json(path: Path, content: Mapping[str, object]) -> None:
+    """content as JSON at path, written beside (<name>.part) and renamed, so that a reader finds the whole file or
+    none."""
+    part = path.with_suffix(".part")
     file = open(part, "xb")  # one that is there is another call's: FileExistsError, and it is left alone
     try:
         with file:
             file.write(json.dumps(content).encode())
-        os.replace(part, run.result)
+        os.replace(part, path)
     except BaseException:
         try:
             part.unlink()
