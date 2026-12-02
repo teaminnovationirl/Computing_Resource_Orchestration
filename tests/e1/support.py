@@ -3,6 +3,7 @@ command. Import this module as tests.e1.support only.
 """
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -51,7 +52,8 @@ class Recorder(FakeRunner):
 
 
 class Attempt:
-    """Attempt attempt_no of job job_id under DATA_DIR data, its sandbox started; text is the source."""
+    """Attempt attempt_no of job job_id under DATA_DIR data, its sandbox started; text is the source. stdin, when
+    given, is a Run's one input, written as E2 writes it (D-194): inputs/1.in and inputs.json."""
 
     def __init__(self, data: Path, runner: Recorder, source: str, text: str = "", *, stdin: bytes | None = None,
                  job_id: int = 1042, attempt_no: int = 1, ram_mib: int = 512, cap: int = 65536) -> None:
@@ -59,16 +61,25 @@ class Attempt:
         (data / ref).mkdir(parents=True)
         (data / ref / source).write_bytes(text.encode())
         if stdin is not None:
-            (data / ref / "input.txt").write_bytes(stdin)
+            (data / ref / "inputs").mkdir()
+            (data / ref / "inputs" / "1.in").write_bytes(stdin)
+            (data / ref / "inputs.json").write_bytes(json.dumps([{"k": 1, "sample": None}]).encode())
         self._data = data
         self.runner = runner
+        self.ram_mib = ram_mib
+        self.ran: ExecResult | None = None  # what a test last wrote to the result file (test_practice_run)
         self.files = Files(data)
-        self.payload = self.files.payload(ref, with_input=stdin is not None)
+        self.payload = self.files.payload(ref, with_inputs=stdin is not None)
         self.run = self.files.new_run(job_id, attempt_no)
         name = f"job-{job_id}-a{attempt_no}"
         runner.start(SandboxSpec(name, Limits(1000, ram_mib, None, 5), self.payload.folder, self.run.out,
                                  {"orch.job_id": str(job_id), "orch.attempt_id": "77"}))
         self.program = Program(runner, name, source, ram_mib, self.run, compile_timeout_s=10.0, output_cap_bytes=cap)
+
+    @property
+    def stdin(self) -> Path | None:
+        """The path of the one input, None when there is none."""
+        return self.payload.inputs[0].path if self.payload.inputs else None
 
     def cases(self, *expected: bytes) -> list[CaseFiles]:
         """Test cases 1, 2, ... of problem 12 with these expected outputs; the input of case n is its number."""

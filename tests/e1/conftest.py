@@ -1,4 +1,5 @@
-"""Fixtures of the E1 tests (plan 9.9): no database and no Docker, on any OS."""
+"""Fixtures of the E1 tests (plan 9.9), on any OS and without Docker. E1-1's tests need no database; E1-2's use rig,
+the real E1Service on a fresh database (the db fixture of tests/conftest.py)."""
 from __future__ import annotations
 
 import threading
@@ -8,8 +9,12 @@ from typing import Any
 
 import pytest
 
+from pathlib import Path
+
 from app.common.clock import FakeClock
 from app.e1_execution.fake_runner import FakeRunner
+from tests.e1.rig import Rig
+from tests.helpers import TempDb
 
 
 @pytest.fixture
@@ -20,6 +25,12 @@ def clock() -> FakeClock:
 @pytest.fixture
 def runner(clock: FakeClock) -> FakeRunner:
     return FakeRunner(clock)
+
+
+@pytest.fixture
+def rig(db: TempDb, tmp_path: Path, clock: FakeClock) -> Rig:
+    """E1-2's harness (tests/e1/rig.py) on a fresh database, DATA_DIR under tmp_path."""
+    return Rig(db, tmp_path / "data", clock)
 
 
 @pytest.fixture
