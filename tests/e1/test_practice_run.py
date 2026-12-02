@@ -1,5 +1,6 @@
-"""Slice E1-1: a practice run (code_run; D-96, D-150): one run with input.txt as stdin, and the result file that
-E4-3 serves from the attempt's folder.
+"""Slice E1-1, adapted by E1-2: one run and the result file that E4-3 serves from the attempt's folder (D-150). Since
+E1-2 the file is PRODUCT_SPEC section 7's, {compiled, compile_output, memory_limit_mib, runs}, and one run is one item
+of runs[], as for a python_ml or benchmark job; a Run's several inputs are tests/e1/test_run_result.py's.
 
 The oracle is PRODUCT_SPEC section 7 (output, stderr, exit code, time and memory of one run in any of the four
 languages, no verdict) and the fields of the approved plan. The file is read back as JSON, never through the code.
@@ -16,14 +17,18 @@ import pytest
 
 from app.common.clock import FakeClock
 from app.e1_execution import judge
-from app.e1_execution.judge import COMPILATION_ERROR, OutOfMemory, exited, write_result
+from app.e1_execution.judge import COMPILATION_ERROR, OutOfMemory, Shown, exited, write_result
 from app.e1_execution.sandbox import ExecResult
 from tests.e1.support import Attempt, Recorder
 from tests.helpers import logged
 
 COMMENT = {"prog.c": "//", "prog.cpp": "//", "Main.java": "//", "prog.py": "#"}
+# D-150's fields of one run, as each test below expects them; section 7 keeps the last seven in runs[] (E1-2).
 FIELDS = ["compiled", "compile_output", "exit_code", "time_ms", "peak_ram_mib", "stdout", "stdout_truncated", "stderr",
           "stderr_truncated"]
+TOP = ["compiled", "compile_output", "memory_limit_mib", "runs"]
+ITEM = ["k", "sample", "verdict", "exit_code", "time_ms", "peak_ram_mib", "timed_out", "stdout", "stdout_truncated",
+        "stderr", "stderr_truncated"]
 
 
 @pytest.fixture
@@ -43,21 +48,30 @@ def practice(data: Path, recorder: Recorder, source: str, *markers: str, stdin: 
 
 
 def finish(attempt: Attempt) -> dict[str, Any]:
-    """The worker's half and then the supervisor's, as E1-2 will call them; the result file's content."""
+    """The worker's half and then the supervisor's, as E1-2 calls them; the result file's content."""
     compiled = attempt.program.compile()
-    ran = attempt.program.run_once(attempt.payload.stdin, 10.0) if compiled else None
+    ran = attempt.program.run_once(attempt.stdin, 10.0) if compiled else None
     write(attempt, compiled, ran)
     return read(attempt)
 
 
 def write(attempt: Attempt, compiled: bool | None, ran: ExecResult | None) -> None:
-    write_result(attempt.run, compiled, ran, attempt.program.output_cap_bytes)
+    """The result file of one run: one item of runs[], k 1 and no sample (section 7)."""
+    attempt.ran = ran
+    write_result(attempt.run, compiled, [Shown(1, None, ran, attempt.run.stdout, attempt.run.stderr)],
+                 attempt.program.output_cap_bytes, attempt.ram_mib)
 
 
 def read(attempt: Attempt) -> dict[str, Any]:
+    """The result file, checked for section 7's shape with its one item, and given back as D-150's nine fields, so
+    that each test's expectation stays as it was written."""
     content = json.loads(attempt.run.result.read_bytes())
-    assert list(content) == FIELDS
-    return content
+    assert list(content) == TOP and content["memory_limit_mib"] == attempt.ram_mib
+    item, = content["runs"]
+    assert list(item) == ITEM and (item["k"], item["sample"], item["verdict"]) == (1, None, None)
+    assert item["timed_out"] is (attempt.ran is not None and attempt.ran.timed_out)
+    return {"compiled": content["compiled"], "compile_output": content["compile_output"],
+            **{name: item[name] for name in FIELDS[2:]}}
 
 
 @pytest.mark.parametrize("source", COMMENT)
@@ -68,7 +82,7 @@ def test_one_run_with_the_users_input(data: Path, recorder: Recorder, source: st
         "compiled": True, "compile_output": "", "exit_code": 3, "time_ms": 0, "peak_ram_mib": 12,
         "stdout": "5 7\né\n", "stdout_truncated": False, "stderr": "careful\n", "stderr_truncated": False}
     runs = [call for call in recorder.calls if call.stdin is not None]
-    assert [call.stdin for call in runs] == [attempt.payload.folder / "input.txt"]
+    assert [call.stdin for call in runs] == [attempt.payload.folder / "inputs" / "1.in"]
     assert runs[0].timeout_s == 10.0 and runs[0].cap_bytes == 65536
 
 
@@ -82,10 +96,10 @@ def test_the_result_lies_where_e4_looks_for_it(data: Path, recorder: Recorder):
 
 
 def test_an_empty_input_is_still_an_input(data: Path, recorder: Recorder):
-    """Every code_run payload holds input.txt, empty when none was given (D-129)."""
+    """Every code_run payload holds at least inputs/1.in, empty when no input was given (D-194)."""
     attempt = practice(data, recorder, "prog.c", "echo", "print end", stdin=b"")
     assert finish(attempt)["stdout"] == "end\n"
-    assert recorder.calls[-1].stdin == attempt.payload.folder / "input.txt"
+    assert recorder.calls[-1].stdin == attempt.payload.folder / "inputs" / "1.in"
 
 
 def test_time_is_the_runs_own(data: Path, recorder: Recorder, advancing: Callable[..., Any]):
@@ -114,7 +128,7 @@ def test_the_compilers_warnings_are_shown_too(data: Path, recorder: Recorder):
     attempt = practice(data, recorder, "prog.c", "print 1")
     assert attempt.program.compile()
     attempt.run.compile_log.write_bytes(b"prog.c:1: warning: unused\n")
-    write(attempt, True, attempt.program.run_once(attempt.payload.stdin, 10.0))
+    write(attempt, True, attempt.program.run_once(attempt.stdin, 10.0))
     assert read(attempt)["compile_output"] == "prog.c:1: warning: unused\n"
 
 
@@ -141,7 +155,7 @@ def test_a_run_stopped_by_the_memory_limit_still_shows_its_output(data: Path, re
     attempt = practice(data, recorder, "prog.c", "print before", "stderr and here", "oom")
     assert attempt.program.compile()
     with pytest.raises(OutOfMemory):
-        attempt.program.run_once(attempt.payload.stdin, 10.0)
+        attempt.program.run_once(attempt.stdin, 10.0)
     write(attempt, True, None)
     assert read(attempt) == {
         "compiled": True, "compile_output": "", "exit_code": None, "time_ms": None, "peak_ram_mib": None,
@@ -154,7 +168,7 @@ def test_a_flood_stopped_by_a_limit_is_shown_as_cut(data: Path, recorder: Record
     attempt = practice(data, recorder, "prog.c", "flood 11", "stderr 12345678", "oom", cap=10)
     assert attempt.program.compile()
     with pytest.raises(OutOfMemory):
-        attempt.program.run_once(attempt.payload.stdin, 10.0)
+        attempt.program.run_once(attempt.stdin, 10.0)
     write(attempt, True, None)
     result = read(attempt)
     assert (result["stdout"], result["stdout_truncated"], result["stderr_truncated"]) == ("x" * 10, True, False)
@@ -198,7 +212,7 @@ def test_a_result_needs_what_the_run_captured(data: Path, recorder: Recorder, go
     """Catches a captured file that is gone shown as an empty output, and a half-written result left behind."""
     attempt = practice(data, recorder, "prog.c", "print 1")
     assert attempt.program.compile()
-    ran = attempt.program.run_once(attempt.payload.stdin, 10.0)
+    ran = attempt.program.run_once(attempt.stdin, 10.0)
     (attempt.run.folder / gone).unlink()
     with pytest.raises(FileNotFoundError):
         write(attempt, True, ran)
@@ -223,10 +237,10 @@ def test_a_failed_write_leaves_no_partial_result(data: Path, recorder: Recorder,
     """Catches a result written in place, which E4 could read half of: it is written beside and then renamed."""
     attempt = practice(data, recorder, "prog.c", "print 1")
     assert attempt.program.compile()
-    ran = attempt.program.run_once(attempt.payload.stdin, 10.0)
+    ran = attempt.program.run_once(attempt.stdin, 10.0)
 
     def fail(source: Any, target: Any) -> None:
-        assert json.loads(Path(source).read_bytes())["stdout"] == "1\n" and not os.path.lexists(target)
+        assert json.loads(Path(source).read_bytes())["runs"][0]["stdout"] == "1\n" and not os.path.lexists(target)
         raise OSError("disk")
 
     with monkeypatch.context() as patch:
@@ -243,7 +257,7 @@ def test_a_cleanup_that_fails_is_logged_and_hides_nothing(data: Path, recorder: 
     """Catches the cleanup's own error replacing the first one, and a file left behind with no trace."""
     attempt = practice(data, recorder, "prog.c", "print 1")
     assert attempt.program.compile()
-    ran = attempt.program.run_once(attempt.payload.stdin, 10.0)
+    ran = attempt.program.run_once(attempt.stdin, 10.0)
 
     def fail(*args: Any, **rest: Any) -> None:
         raise OSError("disk full")
@@ -265,7 +279,7 @@ def test_the_part_of_another_call_is_left_alone(data: Path, recorder: Recorder):
     """Catches a cleanup that deletes a file it did not make."""
     attempt = practice(data, recorder, "prog.c", "print 1")
     assert attempt.program.compile()
-    ran = attempt.program.run_once(attempt.payload.stdin, 10.0)
+    ran = attempt.program.run_once(attempt.stdin, 10.0)
     part = attempt.run.folder / "result.part"
     part.write_bytes(b"another call")
     with pytest.raises(FileExistsError):
@@ -277,5 +291,5 @@ def test_the_verdict_text_of_a_run_without_cases(data: Path, recorder: Recorder)
     """Plan 9.6 for every type without test cases, code_run included: it has no verdict of its own."""
     attempt = practice(data, recorder, "prog.c", "exit 3")
     assert attempt.program.compile()
-    assert exited(attempt.program.run_once(attempt.payload.stdin, 10.0)) == "Exited 3"
+    assert exited(attempt.program.run_once(attempt.stdin, 10.0)) == "Exited 3"
     assert COMPILATION_ERROR == "Compilation Error"

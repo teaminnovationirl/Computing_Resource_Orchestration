@@ -159,7 +159,7 @@ class RecordingHub:
 
 class StubE4(_Recorder):
     """Records heartbeats and worker calls; heartbeat gives alive; close_worker is True once per
-    attempt; publish goes to the hub."""
+    attempt until reopen_worker gives it back; publish goes to the hub."""
 
     def __init__(self, hub: RecordingHub) -> None:
         super().__init__()
@@ -180,6 +180,13 @@ class StubE4(_Recorder):
             first = attempt_id not in self._closed
             self._closed.add(attempt_id)
         return first
+
+    def reopen_worker(self, attempt_id: int) -> bool:
+        self._record("reopen_worker", attempt_id)
+        with self._lock:
+            closed = attempt_id in self._closed
+            self._closed.discard(attempt_id)
+        return closed
 
     def publish(self, event: dict[str, Any]) -> None:
         self._record("publish", event)
