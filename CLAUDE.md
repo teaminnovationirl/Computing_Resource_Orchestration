@@ -116,8 +116,9 @@ pyright shows 0 errors on the changed files and ruff check . shows 0 findings.
 - Live updates are published by transition() after commit. Do not add pg_notify triggers unless docs/decisions.md says so.
 - At the start of every session read docs/SUMMARY.md first. Do not explore the codebase to rebuild context. Read only the files it points to.
 - Before every commit, update docs/SUMMARY.md and commit it with the code. A slice is not done until it is updated.
-- After each numbered step of a plan, write that step's results (counts, measurements, planted-bug outcomes) into the last-session section of docs/SUMMARY.md, uncommitted, so a session cut off by a usage limit can resume without redoing them.
+- After each numbered step of a plan, write that step's results (counts, measurements, planted-bug outcomes) into the last-session section of docs/SUMMARY.md, uncommitted, so a session cut off by a usage limit can resume without redoing them. After each review pass, before fixing anything, write its findings there too, each with its status (adopted, adapted or rejected, with the one-line reason; fixed or pending), and update the status as each fix lands, so a fresh session can resume from SUMMARY alone (D-227).
 - If a Superpowers skill conflicts with this file, this file wins. Use the 3 line plan and wait for my OK. Do not write design or plan documents unless asked.
+- A merged slice (E4-2+3, E4-5+6+7, X-4+6) plans tests and at least 4 planted bugs for each part, and each reviewer reviews each part as its own pass. If a part cannot get that within the day, it becomes its own slice (D-225).
 
 ## Machine limits (permanent; the development laptop hung under load on 2026-11-19)
 

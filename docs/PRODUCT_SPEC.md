@@ -1071,10 +1071,15 @@ C-5a, C-5b, C-2, C-3.
 **Login and request limits**
 
 - Login is throttled in E4's memory: per user_id and address, 5 failures, then a delay that doubles from 60 s; per
-  address, 20 failures a minute; at most 4 bcrypt checks at once, else 429; a password over 72 bytes answers 400.
-  Keying on the address too means a student cannot lock another user out. (proposal)
-- Per user, before any lock: Run and Submit 1 per 2 s, a burst of 3 and 2 in flight, else 429. E2 reads the
-  active-job check before it takes its lock, so a 409 never waits for it (section 15). (proposal)
+  address, 20 failures a minute, after which only accounts that already failed from that address wait, so one
+  student's failures never make a lab behind one gateway wait, and staff get an alert (login_failures) when an
+  address passes 20 failures a minute; at most 4 bcrypt checks at once, else 429, which the login page retries by
+  itself after its Retry-After; a password over 72 bytes answers 400. Keying on the address too means a student
+  cannot lock another user out. (proposal; the per-address rule, the alert and the page's retry owner decisions,
+  D-226)
+- Per student, before any lock: Run and Submit 1 per 2 s, a burst of 3 and 2 in flight, else 429; staff are exempt,
+  as section 15 exempts them from the per-student limits. E2 reads the active-job check before it takes its lock,
+  so a 409 never waits for it (section 15). (proposal; students only an owner decision, D-226)
 - In a lab sitting a student makes at most 30 Submits per problem, which bounds what timing and verdicts per case can
   leak; verdicts and times per case stay visible (section 7), and the exam page shows the Submits left for each
   problem. (owner decision)
@@ -1224,8 +1229,8 @@ failure.
 | python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by X-7 | the cap before the parse; E4's bound on concurrent python_ml validations (SUMMARY, D-155); a child process with OS limits if X-7's measure exceeds the budget | X-7 (D-197), E4-2+3 | proposal |
 | python_ml archive | PYTHON_ML_UPLOAD_MAX_BYTES (1 GiB) | removed after the COMMIT that ends the job, so at most 1 GiB live a student (2 GiB while a released one waits for its requeue) | whoever ends the job: E2 (E2-7), E1-2, X-1 | E2-7, E1-2, X-1 | owner decision (D-199) |
 | Draft save | 64 KiB a file, 5 MiB a sitting, the evaluation's problems and languages only, one save per 5 s a student | 5 MiB a sitting; at most 13 KiB/s a student | caps and rate before the write; write and rename | E4-8 | proposal |
-| Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once | the limiter and the semaphore before bcrypt | E4-2+3 | proposal |
-| Run and Submit requests | 1 per 2 s a user, a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits; the rest proposal |
+| Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
+| Run and Submit requests | 1 per 2 s a student (staff exempt), a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits and for students only (D-226); the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
 | Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
 | Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |

@@ -33,12 +33,14 @@ class _Recorder:
 
 class StubE1(_Recorder):
     """Records dispatch, stop and cancel; dispatch returns attempt ids 1, 2, ...; set stop_error
-    (for example StopNotConfirmed()) to make stop() fail."""
+    (for example StopNotConfirmed()) to make stop() fail, and cancel_error (for example E1's ApiError 409 until
+    X-1, D-212) to make cancel() fail."""
 
     def __init__(self) -> None:
         super().__init__()
         self._attempt_ids = itertools.count(1)
         self.stop_error: Exception | None = None
+        self.cancel_error: Exception | None = None
 
     def dispatch(self, job_id: int, allocation_id: int, limits: Limits, file_ref: str) -> int:
         self._record("dispatch", job_id, allocation_id, limits, file_ref)
@@ -52,16 +54,19 @@ class StubE1(_Recorder):
 
     def cancel(self, job_id: int, by: str) -> None:
         self._record("cancel", job_id, by)
+        if self.cancel_error is not None:
+            raise self.cancel_error
 
 
 class StubE2(_Recorder):
-    """Records every call; submit returns the scripted submit_results in order."""
+    """Records every call; submit returns the scripted submit_results in order and raises an item that is an
+    exception; cancel_queued returns cancel_result, or raises it when it is an exception."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.submit_results: list[SubmitResult] = []
+        self.submit_results: list[SubmitResult | Exception] = []
         self.requeue_result = True
-        self.cancel_result = True
+        self.cancel_result: bool | Exception = True
         self.queue: list[QueueEntry] = []
         self.admission = AdmissionState(False, None, "fcfs", None, None, None)
         self.active: int | None = None  # what active_job() answers
@@ -71,7 +76,10 @@ class StubE2(_Recorder):
         with self._lock:
             if not self.submit_results:
                 raise AssertionError("StubE2.submit: no result scripted")
-            return self.submit_results.pop(0)
+            result = self.submit_results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def capacity_changed(self) -> None:
         self._record("capacity_changed")
@@ -82,6 +90,8 @@ class StubE2(_Recorder):
 
     def cancel_queued(self, job_id: int, by: str) -> bool:
         self._record("cancel_queued", job_id, by)
+        if isinstance(self.cancel_result, Exception):
+            raise self.cancel_result
         return self.cancel_result
 
     def pause_admission(self, reason: str) -> None:
