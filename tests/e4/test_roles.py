@@ -1,0 +1,175 @@
+"""Every route's class and roles (PRODUCT_SPEC section 19) and the role matrix (plan 10.3 as section 19 amends it:
+an unknown or foreign id answers 404); the owner's focus 1 and 2 of 2026-12-02."""
+from __future__ import annotations
+
+from typing import Annotated
+
+import pytest
+from fastapi import APIRouter, FastAPI
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from app.common.types import SubmitResult
+from app.e4_monitoring.auth import (ADMINISTRATORS, ANYONE, PUBLIC, STAFF, Access, Caller, RouteClass, access)
+from tests.e4.support import (bearer, make_account, make_bank, multipart, session_for, store_attempt, store_job,
+                              write_tree)
+from tests.helpers import make_problem
+
+ALWAYS, EVALUATION, BLOCKED = RouteClass.ALWAYS, RouteClass.EVALUATION, RouteClass.BLOCKED
+DECLARED = {
+    ("POST", "/api/auth/login"): (ALWAYS, PUBLIC),
+    ("POST", "/api/auth/logout"): (ALWAYS, ANYONE),
+    ("GET", "/api/me"): (ALWAYS, ANYONE),
+    ("POST", "/api/jobs"): (BLOCKED, ANYONE),
+    ("GET", "/api/jobs"): (BLOCKED, ANYONE),
+    ("GET", "/api/jobs/{job_id}"): (EVALUATION, ANYONE),
+    ("GET", "/api/jobs/{job_id}/run"): (EVALUATION, ANYONE),
+    ("POST", "/api/jobs/{job_id}/cancel"): (BLOCKED, ANYONE),
+    ("GET", "/api/problems/{problem_id}"): (EVALUATION, ANYONE),
+    ("GET", "/api/resources"): (BLOCKED, ANYONE),
+    ("GET", "/api/queue"): (BLOCKED, ANYONE),
+    ("PUT", "/api/admin/policy"): (BLOCKED, ADMINISTRATORS),
+    ("GET", "/api/admin/status"): (BLOCKED, STAFF),
+}
+
+
+def served(app: FastAPI) -> list[tuple[str, APIRoute]]:
+    """Every route the app serves, with its full path. FastAPI 0.164 keeps an included router in app.routes as one
+    lazy entry; its routes are its router's public routes under its prefix (read by duck typing, not FastAPI's private
+    class). Any other entry (a mount, a nested router) fails here: C-1 adds its static mount to this walk."""
+    routes: list[tuple[str, APIRoute]] = []
+    for entry in app.routes:
+        if isinstance(entry, APIRoute):
+            routes.append((entry.path, entry))
+            continue
+        router, context = getattr(entry, "original_router", None), getattr(entry, "include_context", None)
+        assert isinstance(router, APIRouter) and context is not None, f"{entry!r} is not an API route or router"
+        for route in router.routes:
+            assert isinstance(route, APIRoute), f"{route!r} under {context.prefix} is not an API route"
+            routes.append((context.prefix + route.path, route))
+    return routes
+
+
+def declared(app: FastAPI) -> dict[tuple[str, str], tuple[RouteClass, frozenset[str]]]:
+    """Each route's class and roles, from its one Access dependency; AssertionError for a route that does not
+    declare exactly one."""
+    found: dict[tuple[str, str], tuple[RouteClass, frozenset[str]]] = {}
+    for path, route in served(app):
+        methods = route.methods or set()
+        marks = [d.call for d in route.dependant.dependencies if isinstance(d.call, Access)]
+        assert len(marks) == 1, f"{sorted(methods)} {path} declares {len(marks)} access dependencies"
+        for method in methods:
+            found[(method, path)] = (marks[0].route_class, marks[0].roles)
+    return found
+
+
+def test_every_route_declares_its_class_and_roles(app):
+    """Catches a route added without access(), or with another class or roles than section 17 gives it."""
+    assert declared(app) == DECLARED
+
+
+def test_the_walk_fails_on_a_route_without_access(app):
+    """Catches a walk that would let an undeclared route through: one without access() makes it fail."""
+
+    @app.get("/api/undeclared")
+    def undeclared() -> dict[str, str]:
+        return {}
+
+    with pytest.raises(AssertionError, match="/api/undeclared declares 0"):
+        declared(app)
+
+
+def test_the_walk_fails_on_a_route_with_two(app):
+    """Catches a route that adds a second access() and so two answers to who may call it."""
+
+    @app.get("/api/twice")
+    def twice(a: Annotated[Caller, access(BLOCKED, ANYONE)],
+              b: Annotated[Caller, access(BLOCKED, STAFF)]) -> dict[str, str]:
+        return {}
+
+    with pytest.raises(AssertionError, match="/api/twice declares 2"):
+        declared(app)
+
+
+@pytest.fixture
+def world(client: TestClient, db, data_dir):
+    """A student who owns a queued job, another student who owns one (each with a started attempt and its
+    result.json, so /run answers as its roles allow), faculty, an administrator, a bank problem and a private one;
+    tokens made as login makes them."""
+    student, other = make_account("student"), make_account("student")
+    faculty, admin = make_account("faculty"), make_account("administrator")
+    tokens = {name: session_for(user[0]) for name, user in
+              (("student", student), ("faculty", faculty), ("administrator", admin), ("other", other))}
+    bank, private = make_problem(), make_problem()
+    make_bank(bank)
+    own, foreign = store_job(student[0]), store_job(other[0])
+    for job in (own, foreign):
+        store_attempt(job, verdict="Exited 0")
+        write_tree(data_dir / "runs" / str(job) / "a1", {"result.json": b'{"compiled": null, "runs": []}'})
+    return {"tokens": tokens, "own": own, "foreign": foreign, "bank": bank, "private": private, "student": student}
+
+
+CALLERS = ("student", "faculty", "administrator", None)
+
+
+def _call(client: TestClient, method: str, path: str, token: str | None, db, **kwargs):
+    headers = {} if token is None else bearer(token)
+    headers.update(kwargs.pop("headers", {}))
+    return client.request(method, path, headers=headers, **kwargs)
+
+
+def test_the_role_matrix(client, db, world):
+    """Catches a role that reaches what section 19 and plan 10.3 refuse it, or is refused what they allow, on every
+    route, with the stubs answering for the engines."""
+    db.stubs.e2.submit_results = [SubmitResult(1042 + n, "queued", 3) for n in range(3)]
+    content_type, body = multipart([("workload_type", "code_run")], [("source", "a.py", b"print(1)\n")])
+    own, foreign, bank, private = world["own"], world["foreign"], world["bank"], world["private"]
+    matrix = [
+        ("POST", "/api/jobs", {"content": body, "headers": {"Content-Type": content_type}}, (201, 201, 201, 401)),
+        ("GET", "/api/jobs", {}, (200, 200, 200, 401)),
+        ("GET", "/api/jobs?owner=all", {}, (403, 200, 200, 401)),
+        ("GET", f"/api/jobs/{own}", {}, (200, 200, 200, 401)),
+        ("GET", f"/api/jobs/{foreign}", {}, (404, 200, 200, 401)),
+        ("GET", f"/api/jobs/{own}/run", {}, (200, 200, 200, 401)),
+        ("GET", f"/api/jobs/{foreign}/run", {}, (404, 200, 200, 401)),
+        ("GET", f"/api/problems/{bank}", {}, (200, 200, 200, 401)),
+        ("GET", f"/api/problems/{private}", {}, (404, 200, 200, 401)),
+        ("GET", "/api/resources", {}, (200, 200, 200, 401)),
+        ("GET", "/api/queue", {}, (200, 200, 200, 401)),
+        ("PUT", "/api/admin/policy", {"json": {"policy": "need"}}, (403, 403, 200, 401)),
+        ("GET", "/api/admin/status", {}, (403, 200, 200, 401)),
+        ("POST", f"/api/jobs/{foreign}/cancel", {}, (404, 403, 202, 401)),
+        ("POST", f"/api/jobs/{own}/cancel", {}, (202, 403, 202, 401)),
+        ("GET", "/api/me", {}, (200, 200, 200, 401)),
+        ("POST", "/api/auth/logout", {}, (204, 204, 204, 401)),
+    ]
+    seen = {(method, path.split("?")[0]) for method, path, _, _ in matrix}
+    covered = {(m, p) for (m, p) in DECLARED if any(_matches(p, path) and m == method for method, path in seen)}
+    assert covered == set(DECLARED) - {("POST", "/api/auth/login")}, "a route has no row in the matrix"
+    for method, path, kwargs, expected in matrix:
+        got = tuple(_call(client, method, path, None if who is None else world["tokens"][who], db, **dict(kwargs))
+                    .status_code for who in CALLERS)
+        assert got == expected, f"{method} {path}: {got}"
+
+
+def _matches(template: str, path: str) -> bool:
+    parts, given = template.split("/"), path.split("/")
+    return len(parts) == len(given) and all(p == g or p.startswith("{") for p, g in zip(parts, given, strict=True))
+
+
+def test_a_foreign_id_answers_as_an_unknown_one_and_shows_nothing(client, db, world):
+    """Catches a student reaching another student's job, result or cancel by id (ids are sequential), and an answer
+    that tells a foreign id from an unknown one (focus 2)."""
+    token = world["tokens"]["student"]
+    foreign, unknown = world["foreign"], 9_000_000
+    for template in ("/api/jobs/{}", "/api/jobs/{}/run"):
+        theirs = client.get(template.format(foreign), headers=bearer(token))
+        nobodys = client.get(template.format(unknown), headers=bearer(token))
+        assert theirs.status_code == nobodys.status_code == 404
+        assert theirs.json() == nobodys.json() == {"error": "not found"}
+    theirs = client.post(f"/api/jobs/{foreign}/cancel", headers=bearer(token))
+    nobodys = client.post(f"/api/jobs/{unknown}/cancel", headers=bearer(token))
+    assert theirs.status_code == nobodys.status_code == 404 and theirs.json() == nobodys.json()
+    assert not [c for c in db.stubs.e2.calls if c[0] == "cancel_queued"]
+    private = client.get(f"/api/problems/{world['private']}", headers=bearer(token))
+    assert private.json() == client.get("/api/problems/9000000", headers=bearer(token)).json()
