@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from app.common.db import assert_outside_tx
+from app.common.events import Hub
 from app.common.ports import Engines, install
 from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
                               Snapshot, SubmitRequest, SubmitResult, User, Vector)
@@ -169,11 +170,11 @@ class RecordingHub:
 
 class StubE4(_Recorder):
     """Records heartbeats and worker calls; heartbeat gives alive; close_worker is True once per
-    attempt until reopen_worker gives it back; publish goes to the hub."""
+    attempt until reopen_worker gives it back; publish goes to the hub (a test may put E4-4's real hub there)."""
 
     def __init__(self, hub: RecordingHub) -> None:
         super().__init__()
-        self.hub = hub
+        self.hub: Hub = hub
         self.alive = True
         self._closed: set[int] = set()
 

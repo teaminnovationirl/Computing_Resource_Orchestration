@@ -816,7 +816,9 @@ class Supervisor:
                           (self.attempt_id, [row.case_no for row in outcome.rows],
                            [row.verdict for row in outcome.rows], [row.time_ms for row in outcome.rows]))
             t.execute(_CLOSE, (outcome.end_reason, outcome.verdict, self.attempt_id))
-            transition(t, self.job_id, outcome.state, "E1", outcome.reason, expected="running")
+            # The verdict reaches the page in the end event (section 19's allow-list; owner decision h of D-237)
+            transition(t, self.job_id, outcome.state, "E1", outcome.reason, {"verdict": outcome.verdict},
+                       expected="running")
 
     def _refused(self, outcome: _Outcome) -> None:
         """The job left running under this supervisor's claim, which only another engine's move can do: staff are

@@ -1,16 +1,18 @@
 """Every route's class and roles (PRODUCT_SPEC section 19) and the role matrix (plan 10.3 as section 19 amends it:
-an unknown or foreign id answers 404); the owner's focus 1 and 2 of 2026-12-02."""
+an unknown or foreign id answers 404); the owner's focus 1 and 2 of 2026-12-02. The WebSocket route declares its access
+with auth.declare() (E4-4); its checks are tests/e4/test_hub_socket.py's."""
 from __future__ import annotations
 
 from typing import Annotated
 
 import pytest
-from fastapi import APIRouter, FastAPI
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, FastAPI, WebSocket
+from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
 
 from app.common.types import SubmitResult
-from app.e4_monitoring.auth import (ADMINISTRATORS, ANYONE, PUBLIC, STAFF, Access, Caller, RouteClass, access)
+from app.e4_monitoring.auth import (ACCESS_MARK, ADMINISTRATORS, ANYONE, PUBLIC, STAFF, Access, Caller, RouteClass,
+                                    access)
 from tests.e4.support import (bearer, make_account, make_bank, multipart, session_for, store_attempt, store_job,
                               write_tree)
 from tests.helpers import make_problem
@@ -30,33 +32,42 @@ DECLARED = {
     ("GET", "/api/queue"): (BLOCKED, ANYONE),
     ("PUT", "/api/admin/policy"): (BLOCKED, ADMINISTRATORS),
     ("GET", "/api/admin/status"): (BLOCKED, STAFF),
+    ("WS", "/ws/events"): (ALWAYS, ANYONE),
 }
 
 
-def served(app: FastAPI) -> list[tuple[str, APIRoute]]:
+Served = APIRoute | APIWebSocketRoute
+
+
+def served(app: FastAPI) -> list[tuple[str, Served]]:
     """Every route the app serves, with its full path. FastAPI 0.164 keeps an included router in app.routes as one
     lazy entry; its routes are its router's public routes under its prefix (read by duck typing, not FastAPI's private
     class). Any other entry (a mount, a nested router) fails here: C-1 adds its static mount to this walk."""
-    routes: list[tuple[str, APIRoute]] = []
+    routes: list[tuple[str, Served]] = []
     for entry in app.routes:
-        if isinstance(entry, APIRoute):
+        if isinstance(entry, APIRoute | APIWebSocketRoute):
             routes.append((entry.path, entry))
             continue
         router, context = getattr(entry, "original_router", None), getattr(entry, "include_context", None)
         assert isinstance(router, APIRouter) and context is not None, f"{entry!r} is not an API route or router"
         for route in router.routes:
-            assert isinstance(route, APIRoute), f"{route!r} under {context.prefix} is not an API route"
+            assert isinstance(route, APIRoute | APIWebSocketRoute), f"{route!r} under {context.prefix} is not an API route"
             routes.append((context.prefix + route.path, route))
     return routes
 
 
 def declared(app: FastAPI) -> dict[tuple[str, str], tuple[RouteClass, frozenset[str]]]:
-    """Each route's class and roles, from its one Access dependency; AssertionError for a route that does not
-    declare exactly one."""
+    """Each route's class and roles, from its one Access dependency, or for a WebSocket route (method WS) its
+    dependencies and the Access auth.declare() marked it with; AssertionError for a route that does not declare
+    exactly one."""
     found: dict[tuple[str, str], tuple[RouteClass, frozenset[str]]] = {}
     for path, route in served(app):
-        methods = route.methods or set()
         marks = [d.call for d in route.dependant.dependencies if isinstance(d.call, Access)]
+        if isinstance(route, APIWebSocketRoute):
+            methods = {"WS"}
+            marks += [mark for mark in [getattr(route.endpoint, ACCESS_MARK, None)] if isinstance(mark, Access)]
+        else:
+            methods = route.methods or set()
         assert len(marks) == 1, f"{sorted(methods)} {path} declares {len(marks)} access dependencies"
         for method in methods:
             found[(method, path)] = (marks[0].route_class, marks[0].roles)
@@ -76,6 +87,18 @@ def test_the_walk_fails_on_a_route_without_access(app):
         return {}
 
     with pytest.raises(AssertionError, match="/api/undeclared declares 0"):
+        declared(app)
+
+
+def test_the_walk_fails_on_a_websocket_route_without_its_access(app):
+    """Catches a WebSocket route added without auth.declare(), which a walk of dependencies alone would pass: its
+    caller comes in its first message, so no dependency declares it."""
+
+    @app.websocket("/ws/undeclared")
+    async def undeclared(websocket: WebSocket) -> None:
+        await websocket.close()
+
+    with pytest.raises(AssertionError, match="/ws/undeclared declares 0"):
         declared(app)
 
 
@@ -145,7 +168,8 @@ def test_the_role_matrix(client, db, world):
     ]
     seen = {(method, path.split("?")[0]) for method, path, _, _ in matrix}
     covered = {(m, p) for (m, p) in DECLARED if any(_matches(p, path) and m == method for method, path in seen)}
-    assert covered == set(DECLARED) - {("POST", "/api/auth/login")}, "a route has no row in the matrix"
+    # Login takes no token; the WebSocket route's roles are test_hub_socket's (each role's hello, 4401 without a token)
+    assert covered == set(DECLARED) - {("POST", "/api/auth/login"), ("WS", "/ws/events")}, "a route has no row in the matrix"
     for method, path, kwargs, expected in matrix:
         got = tuple(_call(client, method, path, None if who is None else world["tokens"][who], db, **dict(kwargs))
                     .status_code for who in CALLERS)

@@ -120,6 +120,17 @@ def test_a_submit_runs_every_case_and_completes_with_its_verdict(rig: Rig):
     assert_invariants(settled=True)
 
 
+def test_the_end_event_carries_the_verdict(rig: Rig):
+    """Owner decision h of D-237. Catches a verdict that never reaches the page: E1's end move passes it to the
+    job_state event, whose allow-list (section 19) the hub sends on."""
+    problem = rig.problem(ACCEPTED)
+    job = rig.job("code_eval", "prog.c", text("prog.c", "print-expected"), problem_id=problem)
+    rig.run(job)
+    ends = [event for event in rig.db.stubs.hub.events if event.get("type") == "job_state"
+            and event.get("job_id") == job.job_id and event.get("state") == "completed"]
+    assert [event.get("verdict") for event in ends] == ["Accepted 10/10"]
+
+
 def test_beats_every_2_s_reach_e4(rig: Rig, clock: FakeClock):
     """Plan 9.4: a beat every 2 s from the worker's own thread, each relayed to e4.heartbeat()."""
     job = rig.job("cpu_bound", "prog.c", text("prog.c", "sleep 7"))
