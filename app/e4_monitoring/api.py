@@ -39,6 +39,8 @@ from app.config import Config
 from app.e4_monitoring import schemas
 from app.e4_monitoring.auth import ADMINISTRATORS, ANYONE, STAFF, Auth, Caller, RouteClass, access, signed_in
 from app.e4_monitoring.auth import router as auth_router
+from app.e4_monitoring.hub import Hub
+from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
                                        disk_error, read_upload)
 
@@ -165,7 +167,7 @@ class QueueView:
 @dataclass
 class E4State:
     """E4's per-process API state: logins, the students' request rate, the python_ml slots, the uploads being read,
-    the queue view and the upload bounds (tests change upload_s)."""
+    the queue view, the upload bounds (tests change upload_s) and the hub."""
     config: Config
     clock: Clock
     auth: Auth
@@ -176,6 +178,7 @@ class E4State:
     body_cap: int
     cancel_rate: RateLimit
     e2_calls: threading.BoundedSemaphore
+    hub: Hub
     upload_s: float = UPLOAD_S
 
 
@@ -196,14 +199,16 @@ def result_max(config: Config) -> int:
 
 
 def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = None) -> None:
-    """E4's routes, error map and edge middleware on app; auth is the process's Auth, made here unless a test passes
-    one. C-1 builds the FastAPI without its docs routes, so app.routes holds only declared routes."""
+    """E4's routes, error map and edge middleware on app, and WS /ws/events; auth is the process's Auth, made here
+    unless a test passes one. C-1 builds the FastAPI without its docs routes, so app.routes holds only declared routes,
+    and its lifespan starts the hub on uvicorn's loop (app.state.hub.start(loop), then await stop())."""
     body_cap = max(caps_for(kind, config).body_bytes for kind in (ML, CODE_RUN, CODE_EVAL))
     state = E4State(config, clock, auth if auth is not None else Auth(config, clock), RateLimit(clock),
                     MlSlots(ML_SLOTS), threading.BoundedSemaphore(UPLOADS_MAX), QueueView(clock), body_cap,
-                    RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX))
+                    RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX), Hub(clock))
     app.state.e4 = state
     app.state.auth = state.auth
+    app.state.hub = state.hub
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _invalid)
     app.add_exception_handler(StarletteHTTPException, _refused)
@@ -213,6 +218,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.add_middleware(EdgeMiddleware, upload_cap=body_cap)
     app.include_router(auth_router, prefix="/api")
     app.include_router(router, prefix="/api")
+    app.include_router(hub_router)
 
 
 def state_of(where: FastAPI | Request) -> E4State:
