@@ -2,7 +2,8 @@
 
 POST /api/auth/login checks a password with bcrypt and returns a token of which only the SHA-256 is stored, in
 login_sessions with an expiry; every route declares access(route_class, roles), one dependency that loads the caller
-from the token's hash in one indexed query and refuses a role or a class it does not admit.
+from the token's hash in one indexed query and refuses a role or a class it does not admit. The hub runs the same query
+(Access.load) for a socket's auth message and again every 60 s, and a logout closes the token's sockets.
 
 The login throttle lives in this process's memory (section 19, the owner's answers of D-226):
 - per user_id and address, FAILURES_PER_KEY failures, then a delay that doubles from FIRST_DELAY_S;
@@ -468,7 +469,14 @@ class Access:
         address = request.client.host if request.client is not None else "unknown"
         if self.roles == PUBLIC:
             return Caller(None, address)
-        hashed = _bearer(request.headers.get("authorization"))
+        return self.load(_bearer(request.headers.get("authorization")), address)
+
+    def load(self, hashed: str | None, address: str) -> Caller:
+        """The caller of a token's hash, connected from address: one indexed query, the same for a route's header and
+        for the hub's auth message and its re-check every 60 s (section 19). ApiError 401 for a missing, unknown or
+        expired token, 403 for a role or a class this access refuses. A PUBLIC access has no caller to load."""
+        if self.roles == PUBLIC:
+            raise ValueError("Access.load(): a PUBLIC access loads no caller")
         row = None if hashed is None else _read_caller(hashed)
         if row is None:
             raise ApiError(401, LOGIN_REQUIRED)
@@ -483,6 +491,30 @@ class Access:
 def access(route_class: RouteClass, roles: frozenset[str]) -> Any:
     """Depends(Access(...)) for a route's caller parameter: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)]."""
     return Depends(Access(route_class, roles))
+
+
+# The attribute a WebSocket endpoint's Access is kept in (declare())
+ACCESS_MARK: Final = "access"
+
+
+def declare(endpoint: Callable[..., object], declared: Access) -> None:
+    """Marks a WebSocket endpoint with the Access it applies itself: its caller comes in its first message, which no
+    dependency can read, so the test that walks app.routes reads this mark as it reads a route's dependency."""
+    setattr(endpoint, ACCESS_MARK, declared)
+
+
+_OWNS: Final = "SELECT 1 FROM lab_sessions WHERE lab_session_id = %s AND (faculty_id = %s OR %s)"
+
+
+def owns_evaluation(user: User, lab_session_id: int) -> bool:
+    """Whether user may watch evaluation lab_session_id: its faculty owner or an administrator (section 19's monitor
+    check, which E4-8's monitor route reuses). One indexed query for any staff member, so an evaluation that does not
+    exist costs and answers as another's does; False without a query for a student."""
+    if user.role not in STAFF:
+        return False
+    with tx("E4") as t:
+        row = t.execute(_OWNS, (lab_session_id, user.user_id, user.role == "administrator")).fetchone()
+    return row is not None
 
 
 def _bearer(header: str | None) -> str | None:
@@ -532,10 +564,11 @@ def signed_in(caller: Caller) -> User:
 
 
 @router.post("/auth/logout", status_code=204)
-def logout(caller: Annotated[Caller, access(RouteClass.ALWAYS, ANYONE)]) -> Response:
+def logout(request: Request, caller: Annotated[Caller, access(RouteClass.ALWAYS, ANYONE)]) -> Response:
     user = signed_in(caller)
     if caller.token_hash is not None:
         end_session(caller.token_hash)
+        request.app.state.hub.close_token(caller.token_hash)  # the token's sockets close 4401 (section 19)
     log.info("logout", engine="E4", user_id=user.user_id, address=caller.address)
     return Response(status_code=204)
 
