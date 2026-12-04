@@ -1,10 +1,12 @@
 """Fixtures of the E4 API tests (plan 10.9): the API on a fresh database with the stubs behind the ports, a
-DATA_DIR with its five folders, a FakeClock for the throttle, and bcrypt counted by Checks."""
+DATA_DIR with its five folders, a FakeClock for the throttle and the hub, bcrypt counted by Checks, and the app's hub
+started on a loop of its own (live)."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -17,6 +19,8 @@ from app.config import Config
 from app.e2_scheduling import E2Service
 from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import Auth
+from app.e4_monitoring.hub import Hub
+from tests.e4.sockets import Driver
 from tests.e4.support import CHEAP_DUMMY, Checks
 from tests.helpers import ROOT, TempDb
 
@@ -64,6 +68,24 @@ def client(app: FastAPI) -> Iterator[TestClient]:
     """A client at ADDRESS; a 500 comes back as a reply, not as the exception."""
     with TestClient(app, raise_server_exceptions=False, client=(ADDRESS, 50000)) as made:
         yield made
+
+
+@pytest.fixture
+def live(app: FastAPI, clock: FakeClock) -> Iterator[Callable[..., Driver]]:
+    """Starts the app's hub on a loop thread of its own, as C-1's lifespan will on uvicorn's loop; given keyword
+    arguments, a Hub(clock, **them) first replaces the app's. Every hub started is stopped afterwards."""
+    started: list[Driver] = []
+
+    def start(**kwargs: Any) -> Driver:
+        if kwargs:
+            app.state.hub = app.state.e4.hub = Hub(clock, **kwargs)
+        driver = Driver(app, app.state.hub)
+        started.append(driver)
+        return driver
+
+    yield start
+    for driver in started:
+        driver.close()
 
 
 @dataclass
