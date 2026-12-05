@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +19,10 @@ import psycopg
 import pytest
 
 from app.common.clock import FakeClock
+from app.common.db import Tx
 from app.config import Config
 from app.e4_monitoring.liveness import Liveness, LivenessSweep, Lost, open_liveness_pool
-from tests.e4.workers import Pool, age, running_attempt
+from tests.e4.workers import Pool, age, row_of, running_attempt
 from tests.helpers import TempDb, assert_invariants, logged
 
 
@@ -364,4 +366,70 @@ def test_stop_answers_false_while_a_tick_runs_on_and_true_once_it_has_ended(
         release.set()
     assert sweep.stop(5) is True
     assert [r["timeout_s"] for r in logged(json_log, "liveness_sweep_stop_timeout")] == [0.1]
+    assert_invariants()
+
+
+# ---- the owner's answers of 2026-12-05: a jump of the database's clock ----------------------------------------------
+
+class Jumping(Liveness):
+    """A Liveness whose sweep reads the database's clock skew_s off the real one, as after a jump of the database
+    host's clock. Rows keep what the test writes: a beat on the jumped clock is a last beat moved forward."""
+
+    def __init__(self, pool: Pool, clock: FakeClock, lost_after_s: float) -> None:
+        super().__init__(pool, clock, lost_after_s)
+        self.skew_s = 0.0
+
+    def _db_now(self, t: Tx) -> tuple[datetime, float]:
+        db_now, mono = super()._db_now(t)
+        return db_now + timedelta(seconds=self.skew_s), mono
+
+
+def test_a_forward_jump_of_the_database_clock_is_a_stall_that_marks_no_live_worker(
+        db: TempDb, lpool: Pool, clock: FakeClock, cfg: Config, json_log: Path):
+    """Catches the database's clock trusted across a jump (the owner's answers of 2026-12-05): the sweep measures
+    silence on that clock, so a forward jump of over 4 s (WSL2 or Docker Desktop after the host sleeps) would mark
+    every live worker lost at once, each spending a retry. The jump is a stall: nobody is marked for lost_after_s,
+    then a worker that really died is."""
+    liveness = Jumping(lpool, clock, cfg.lost_after_s)
+    _, live = running_attempt()
+    dead_job, dead = running_attempt()
+    for attempt in (live, dead):
+        liveness.register_worker(attempt)
+    with sweeping(liveness, clock, cfg) as (_, lost, _):
+        step(clock)  # 1.0: the first reading of the database's clock
+        age(db, live, 1.5)  # its last beat 1.5 s ago, between two beats
+        age(db, dead, 3.0)  # killed 3 s ago
+        liveness.skew_s = 5.0
+        step(clock)  # 2.0: the database's clock is 5 s ahead
+        step(clock)  # 3.0: the live worker's next beat is not in yet
+        assert lost == []
+        for _ in range(5):  # 4.0 to 8.0, the live worker beating on the jumped clock
+            age(db, live, -5.0)
+            step(clock)
+        assert marked(lost) == [(dead, dead_job)]
+    row = row_of(db, live)
+    assert row is not None and row[0] == "alive"
+    assert [(r["reason"], round(r["jump_s"])) for r in logged(json_log, "sweep_stalled")] == [("clock_jump", 5)]
+    assert_invariants()
+
+
+def test_a_backward_jump_of_the_database_clock_is_a_stall_too(db: TempDb, lpool: Pool, clock: FakeClock,
+                                                              cfg: Config, json_log: Path):
+    """Catches a jump taken only forward (the owner's answers of 2026-12-05: forward or back): a clock that stepped
+    back is no more to be trusted on the next tick, so a worker silent across the step is marked only once
+    lost_after_s has passed on the new clock."""
+    liveness = Jumping(lpool, clock, cfg.lost_after_s)
+    job, attempt = running_attempt()
+    liveness.register_worker(attempt)
+    with sweeping(liveness, clock, cfg) as (_, lost, _):
+        step(clock)  # 1.0: the first reading
+        age(db, attempt, 12.0)
+        liveness.skew_s = -5.0
+        step(clock)  # 2.0: the database's clock is 5 s behind, and the worker looks silent for 7 s
+        for _ in range(5):  # 3.0 to 7.0
+            step(clock)
+        assert lost == []
+        step(clock)  # 8.0
+        assert marked(lost) == [(attempt, job)]
+    assert [(r["reason"], round(r["jump_s"])) for r in logged(json_log, "sweep_stalled")] == [("clock_jump", -5)]
     assert_invariants()

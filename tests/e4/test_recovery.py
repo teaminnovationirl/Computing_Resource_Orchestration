@@ -28,7 +28,7 @@ from app.common.errors import StopNotConfirmed
 from app.common.ports import Engines, install
 from app.config import Config
 from app.e2_scheduling import E2Service
-from app.e4_monitoring.liveness import Liveness, open_liveness_pool
+from app.e4_monitoring.liveness import PASS_S, Liveness, open_liveness_pool
 from app.e4_monitoring.recovery import (GRACE_S, REASON_LEAK, REASON_LOST, REASON_STUCK, Recovery, RecoveryPass,
                                         recover)
 from app.e4_monitoring.state import transition
@@ -161,12 +161,15 @@ def test_recover_stops_first_then_fails_releases_and_requeues(db: TempDb, ports:
     assert_invariants(settled=True)
 
 
-def test_a_stop_not_confirmed_releases_nothing_requeues_nothing_and_alerts(db: TempDb, ports: Ports, json_log: Path):
+def test_a_stop_not_confirmed_releases_nothing_requeues_nothing_and_alerts(db: TempDb, ports: Ports,
+                                                                          recovery: Recovery, json_log: Path):
     """Catches a release or a requeue after a stop that was not confirmed (plan 10.6, invariant 4): the job's
     processes may still run on what it holds."""
     job = make_job("running")
     ports.e1.stop_error = StopNotConfirmed(f"job {job}: a sandbox is left")
-    assert recover(job, REASON_LOST, 0) == "stop_not_confirmed"
+    assert recovery.submit(job, REASON_LOST, 0)
+    assert recovery.wait_idle(10)
+    assert recovery.kept() == {job: (REASON_LOST, 0)}
     assert ports.ordered() == [("e1.stop", "running")]
     assert job_state(job) == "running" and retries_of(job) == 0
     assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job}]
@@ -300,8 +303,8 @@ def test_a_kept_released_job_whose_stop_is_not_confirmed_once_is_requeued_at_a_l
         db: TempDb, ports: Ports, recovery: Recovery, liveness: Liveness, json_log: Path):
     """Catches a kept recover dropped when its stop is not confirmed (E46-CR-1): a job E4 failed and released, whose
     requeue raised, is found by no pass query (released jobs are read only at startup), so it would wait, released
-    with a retry left, for the next restart. Its stop is alerted at each try that is not confirmed, and the job is
-    queued at the first pass whose stop is."""
+    with a retry left, for the next restart. Its stop not confirmed is alerted, and the job is queued at the first
+    pass whose stop is."""
     job = make_job("running")
     ports.failures["e2.requeue"] = [psycopg.OperationalError("test: the requeue's connection dropped")]
     assert recovery.submit(job, REASON_LOST, 0)
@@ -764,7 +767,8 @@ def test_alerts_the_hub_refuses_are_logged_and_recovery_goes_on(
     monkeypatch.setattr(db.stubs.hub, "publish", refuse)
     refused = make_job("running")
     ports.failures["e1.stop"] = [StopNotConfirmed(f"test: job {refused}: a sandbox is left")]
-    assert recover(refused, REASON_LOST, 0) == "stop_not_confirmed"
+    assert recovery.submit(refused, REASON_LOST, 0)
+    assert recovery.wait_idle(10)
     first, _ = running_attempt()
     second, _ = running_attempt()
     for job in (first, second):
@@ -775,4 +779,119 @@ def test_alerts_the_hub_refuses_are_logged_and_recovery_goes_on(
     assert [(r["kind"], r["job_id"]) for r in logged(json_log, "alert_failed")] == [
         ("stop_not_confirmed", refused), ("job_stuck", first), ("job_stuck", second)]
     assert [r["job_id"] for r in logged(json_log, "job_stuck")] == [first, second]
+    assert_invariants(settled=True)
+
+
+# ---- the owner's answers of 2026-12-05: a job's alerts while its recover keeps failing --------------------------------
+
+def test_a_sandbox_that_never_stops_is_alerted_and_logged_once_over_several_passes(
+        db: TempDb, ports: Ports, recovery: Recovery, liveness: Liveness, json_log: Path):
+    """Catches stop_not_confirmed alerted, or logged, at every try: the pass tries a kept recover every 30 s, so one
+    sandbox that never stops would raise about 120 alerts an hour. The tries go on, with nothing released or
+    requeued, and the job stays kept."""
+    job = make_job("running")
+    ports.e1.stop_error = StopNotConfirmed(f"test: job {job}: a sandbox is left")
+    assert recovery.submit(job, REASON_LOST, 0)
+    assert recovery.wait_idle(10)
+    run = RecoveryPass(recovery, liveness)
+    for _ in range(3):
+        run.run()
+        assert recovery.wait_idle(10)
+    assert ports.ordered() == [("e1.stop", "running")] * 4
+    assert job_state(job) == "running" and recovery.kept() == {job: (REASON_LOST, 0)}
+    assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job}]
+    assert [r["job_id"] for r in logged(json_log, "stop_not_confirmed")] == [job]
+    assert_invariants()
+
+
+def test_a_job_whose_stop_fails_again_after_its_recovery_is_alerted_again(
+        db: TempDb, ports: Ports, recovery: Recovery, liveness: Liveness, json_log: Path):
+    """Catches a job's stop_not_confirmed mark kept after its recover finished (D-157): the mark would outlive the
+    job's recovery, and the job's next loss whose stop is not confirmed would not be alerted."""
+    job = make_job("running")
+    ports.failures["e1.stop"] = [StopNotConfirmed(f"test: job {job}: a sandbox is left")]
+    assert recovery.submit(job, REASON_LOST, 0)
+    assert recovery.wait_idle(10)
+    RecoveryPass(recovery, liveness).run()  # the stop confirmed this time: the job requeued
+    assert recovery.wait_idle(10)
+    assert job_state(job) == "queued" and recovery.kept() == {}
+    advance(job, "running")
+    ports.failures["e1.stop"] = [StopNotConfirmed(f"test: job {job}: a sandbox is left")]
+    assert recovery.submit(job, REASON_LOST, 1)
+    assert recovery.wait_idle(10)
+    assert [a["job_id"] for a in alerts(db, "stop_not_confirmed")] == [job, job]
+    assert [r["job_id"] for r in logged(json_log, "stop_not_confirmed")] == [job, job]
+    assert_invariants()
+
+
+@contextmanager
+def clocked(clock: FakeClock) -> Iterator[Recovery]:
+    """A Recovery on the test's clock, shut down at the end."""
+    made = Recovery(clock=clock)
+    try:
+        yield made
+    finally:
+        assert made.shutdown(10)
+
+
+def test_a_recover_that_keeps_raising_is_alerted_once_after_60_s(db: TempDb, ports: Ports, liveness: Liveness,
+                                                                 json_log: Path):
+    """Catches recover_failing never raised, raised before 60 s, or raised at every try after them: a recover that
+    raises at every pass (here a requeue that always fails, after the release) is retried in silence, and its
+    released job is in no pass query, so no other alert ever names it. The ERROR line of the failure stays once per
+    change."""
+    clock = FakeClock()
+    dropped = psycopg.OperationalError("test: the requeue's connection dropped")
+    with clocked(clock) as recovery:
+        job = make_job("running")
+        ports.failures["e2.requeue"] = [dropped] * 4  # at 0, 30, 60 and 90 s; done at 120 s
+        assert recovery.submit(job, REASON_LOST, 0)
+        assert recovery.wait_idle(10)
+        run = RecoveryPass(recovery, liveness)
+        seen = [len(alerts(db, "recover_failing"))]
+        for _ in range(4):
+            clock.advance(PASS_S)
+            run.run()
+            assert recovery.wait_idle(10)
+            seen.append(len(alerts(db, "recover_failing")))
+        assert seen == [0, 0, 1, 1, 1]
+        assert alerts(db, "recover_failing") == [{"type": "alert", "kind": "recover_failing", "job_id": job}]
+        assert [(r["job_id"], r["failing_s"]) for r in logged(json_log, "recover_failing")] == [(job, 60.0)]
+        failed = logged(json_log, "recover_failed")
+        assert [r["job_id"] for r in failed] == [job] and "e2.requeue(job_id)" in failed[0]["traceback"]
+        assert job_state(job) == "queued" and retries_of(job) == 1 and recovery.kept() == {}
+    assert_invariants(settled=True)
+
+
+def test_a_job_whose_recover_fails_again_after_its_recovery_waits_60_s_again_for_its_alert(
+        db: TempDb, ports: Ports, liveness: Liveness):
+    """Catches a job's first failing time or recover_failing mark kept after its recover finished (D-157): the job's
+    next loss would be alerted at its first raise, or never."""
+    clock = FakeClock()
+    dropped = psycopg.OperationalError("test: the requeue's connection dropped")
+    with clocked(clock) as recovery:
+        job = make_job("running")
+        ports.failures["e2.requeue"] = [dropped] * 3  # at 0, 30 and 60 s (alerted); done at 90 s
+        assert recovery.submit(job, REASON_LOST, 0)
+        assert recovery.wait_idle(10)
+        run = RecoveryPass(recovery, liveness)
+        for _ in range(3):
+            clock.advance(PASS_S)
+            run.run()
+            assert recovery.wait_idle(10)
+        assert job_state(job) == "queued" and recovery.kept() == {}
+        assert len(alerts(db, "recover_failing")) == 1
+        advance(job, "running")
+        ports.failures["e2.requeue"] = [dropped] * 3  # its next loss: at 120, 150 and 180 s; done at 210 s
+        clock.advance(PASS_S)
+        assert recovery.submit(job, REASON_LOST, 1)
+        assert recovery.wait_idle(10)
+        seen = [len(alerts(db, "recover_failing"))]
+        for _ in range(3):
+            clock.advance(PASS_S)
+            run.run()
+            assert recovery.wait_idle(10)
+            seen.append(len(alerts(db, "recover_failing")))
+        assert seen == [1, 1, 2, 2]
+        assert job_state(job) == "queued" and retries_of(job) == 2 and recovery.kept() == {}
     assert_invariants(settled=True)

@@ -20,13 +20,14 @@ from __future__ import annotations
 import threading
 from collections import Counter, deque
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Final, NamedTuple
 
 import psycopg
 from psycopg.rows import TupleRow
 from psycopg_pool import ConnectionPool
 
-from app.common.clock import Clock
+from app.common.clock import Clock, RealClock
 from app.common.db import Tx, open_pool, tx
 from app.common.logging import log
 from app.common.ports import engines
@@ -42,6 +43,10 @@ DETAIL_MAX: Final = 200  # a proposal (E45-SF-2): the first line of the error's 
 PASS_S: Final = 30.0  # D-224: the recovery pass every 30 s
 LOSSES_ALERTED: Final = 3  # section 20: an alert when more than 3 workers are lost
 LOSSES_WINDOW_S: Final = 10.0  # section 20: within 10 s, at most once a window
+CLOCK_JUMP_S: Final = 2.0  # a proposal (the owner's answers of 2026-12-05): above any gap a pool wait or a
+# slow answer leaves (the real clock is read after the database's), below the 3 s that can make a live worker
+# look silent for lost_after_s; section 20's clock step is the same 2 s
+_REAL: Final = RealClock()  # paired with the database's clock, which no test can move
 # Errors of the connection, not of the statement (decision 1): OperationalError (a dropped backend, a pool timeout,
 # statement_timeout's QueryCanceled), and the session the server ended for its idle-in-transaction timeout, which
 # psycopg files under InternalError (25P03).
@@ -62,12 +67,20 @@ REOPEN: Final = ("UPDATE worker_liveness w SET status = 'alive' FROM attempts a 
 TAKE_CLOSED: Final = ("UPDATE worker_liveness SET status = 'lost' WHERE attempt_id = %(a)s AND status = 'closed' "
                       "RETURNING 1")
 # The job's retry_count is read with the mark, for recovery's guard (E4-6); the jobs row is read, not locked.
-SWEEP: Final = ("WITH tick AS (SELECT clock_timestamp() AS now) "
+SWEEP: Final = ("WITH tick AS (SELECT %(now)s::timestamptz AS now) "
                 "UPDATE worker_liveness w SET status = 'lost' FROM tick, attempts a JOIN jobs j ON j.job_id = a.job_id "
                 "WHERE w.status = 'alive' AND w.last_beat_at < tick.now - make_interval(secs => %(lost_after)s) "
                 "AND w.attempt_id <> ALL(%(held)s::bigint[]) AND a.attempt_id = w.attempt_id "
                 "RETURNING w.attempt_id, a.job_id, (extract(epoch FROM tick.now - w.last_beat_at) * 1000)::bigint, "
                 "j.retry_count")
+
+
+class ClockJumped(Exception):
+    """The database's clock moved more than CLOCK_JUMP_S apart from the real monotonic clock since the last sweep."""
+
+    def __init__(self, jump_s: float) -> None:
+        super().__init__(f"the database's clock moved {jump_s:+.3f} s beyond the monotonic clock")
+        self.jump_s = jump_s
 
 
 class Lost(NamedTuple):
@@ -103,6 +116,7 @@ class Liveness:
         self._failed_until: dict[int, float] = {}  # attempt_id: when the hold of its failed beat ends
         self._failures: Counter[str] = Counter()  # beats failed since the last heartbeat_failed line, by kind
         self._failure_logged_at: float | None = None
+        self._reading: tuple[datetime, float] | None = None  # the last sweep's database clock and real clock
 
     def register_worker(self, attempt_id: int) -> None:
         """The worker's row, alive with a beat now; a second call changes nothing (plan 10.5). A database error
@@ -192,11 +206,35 @@ class Liveness:
 
     def mark_lost(self) -> list[Lost]:
         """One sweep: every alive worker silent for lost_after_s and not held, marked lost exactly once (plan 10.5),
-        against one clock_timestamp() for the tick."""
+        against one clock_timestamp() for the tick. ClockJumped, with nobody marked, when the database's clock moved
+        more than CLOCK_JUMP_S either way beyond the real monotonic clock since the last sweep (the owner's answers of
+        2026-12-05): silence is measured on that clock, so a jump would make live workers look silent."""
         held = self.held()
         with tx("E4", pool=self._pool) as t:
-            t.execute(SWEEP, {"lost_after": self._lost_after_s, "held": held})
+            db_now, mono = self._db_now(t)
+            jump_s = self._jump(db_now, mono)
+            if jump_s is not None:
+                raise ClockJumped(jump_s)
+            t.execute(SWEEP, {"now": db_now, "lost_after": self._lost_after_s, "held": held})
             return [Lost(row[0], row[1], row[2], row[3]) for row in t.fetchall()]
+
+    def _db_now(self, t: Tx) -> tuple[datetime, float]:
+        """The database's clock_timestamp(), and the real monotonic clock read right after it: the database's clock
+        is real in tests too, so it pairs with the real clock, not the sweep's Clock."""
+        row = t.execute("SELECT clock_timestamp()").fetchone()
+        if row is None:
+            raise RuntimeError("SELECT clock_timestamp() returned no row")
+        return row[0], _REAL.monotonic()
+
+    def _jump(self, db_now: datetime, mono: float) -> float | None:
+        """How far the database's clock moved beyond the real clock since the last reading, when that is more than
+        CLOCK_JUMP_S either way; None otherwise. Each reading replaces the last, so a jump is found once."""
+        with self._lock:
+            last, self._reading = self._reading, (db_now, mono)
+        if last is None:
+            return None
+        gap = (db_now - last[0]).total_seconds() - (mono - last[1])
+        return gap if abs(gap) > CLOCK_JUMP_S else None
 
 
 class E4Service:
@@ -242,8 +280,9 @@ class LivenessSweep(threading.Thread):
 
     Ticks run every sweep_s on the Clock without drift: a tick is due a period after the last one was due, and when
     one starts a whole period late, the next is due a period after it started. A tick that starts more than
-    lost_after_s / 2 late (the process or the database stalled, so beats may have gone unrecorded), or whose sweep
-    fails, starts a quiet period of lost_after_s in which nobody is marked lost (section 20, decision 2). Each lost
+    lost_after_s / 2 late (the process or the database stalled, so beats may have gone unrecorded), whose sweep
+    fails, or whose sweep finds the database's clock jumped (ClockJumped), starts a quiet period of lost_after_s in
+    which nobody is marked lost (section 20, decision 2, the owner's answers of 2026-12-05). Each lost
     worker goes to on_lost, which must not block (it submits a recovery). More than LOSSES_ALERTED losses within
     LOSSES_WINDOW_S raise one workers_lost alert a window. on_pass runs every PASS_S once the sweep has run grace_s
     without a stall (D-224, decision 5); it must not block either (it submits the pass). A failing sweep, on_lost,
@@ -324,6 +363,9 @@ class LivenessSweep(threading.Thread):
     def _sweep(self, now: float) -> None:
         try:
             lost = self._liveness.mark_lost()
+        except ClockJumped as jump:
+            self._stall(now, "clock_jump", True, jump_s=round(jump.jump_s, 3))
+            return
         except Exception as exc:  # noqa: BLE001 (section 20: a failed tick never ends the sweep; logged once per change)
             self._stall(now, "failed", self._tick_failed(exc))
             return
