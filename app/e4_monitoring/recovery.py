@@ -29,13 +29,13 @@ from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
-from app.common.clock import RealClock
+from app.common.clock import Clock, RealClock
 from app.common.db import assert_outside_tx, retrying, tx
 from app.common.errors import NotFound, StopNotConfirmed
 from app.common.logging import log
 from app.common.ports import engines
 from app.config import Config
-from app.e4_monitoring.liveness import Liveness, Lost, failure_key
+from app.e4_monitoring.liveness import Liveness, Lost, failure_key, first_line
 from app.e4_monitoring.state import JobState, transition
 
 THREADS: Final = 4  # plan 17.2
@@ -46,8 +46,10 @@ REASON_STUCK: Final = "no live worker"  # the pass, past the grace
 REASON_LEAK: Final = "allocation leak"  # the pass: an ended job still holding its allocation
 _CLOCK: Final = RealClock()
 
-Outcome = Literal["requeued", "retries_used_up", "released", "nothing_held", "requeued_since", "no_job",
-                  "stop_not_confirmed"]
+RECOVER_FAILING_S: Final = 60.0  # a proposal (the owner's answers of 2026-12-05): recover_failing once a job's
+# recover has kept raising this long
+
+Outcome = Literal["requeued", "retries_used_up", "released", "nothing_held", "requeued_since", "no_job"]
 
 _RETRIES: Final = "SELECT retry_count FROM jobs WHERE job_id = %s"
 _LOCK_JOB: Final = "SELECT state FROM jobs WHERE job_id = %s FOR UPDATE"
@@ -85,7 +87,7 @@ def recover(job_id: int, reason: str, retries: int) -> Outcome:
     recover does nothing (requeued_since).
 
     First e1.stop(), which returns once the job's processes are stopped and confirmed and its open attempt closed;
-    StopNotConfirmed is logged as an ERROR line and alerted, and nothing is released or requeued (stop_not_confirmed).
+    StopNotConfirmed raises, with nothing released or requeued (invariant 4), and Recovery logs and alerts it.
     Then one tx("E4") locks the job: a running job moves to failed, an allocated one to cancelled as not started
     (D-04), both by E4 with reason. Then e3.release(), unless the job is released already. Then e2.requeue(), only when
     the job's last end is E4's, made now or by an earlier recover (decision 3): a job whose end E1 saved is released
@@ -99,12 +101,7 @@ def recover(job_id: int, reason: str, retries: int) -> Outcome:
         return "no_job"
     if found != retries:
         return _done(job_id, reason, start, "requeued_since", None, retries=retries, retries_now=found)
-    try:
-        engines().e1.stop(job_id)
-    except StopNotConfirmed as exc:
-        log.error("stop_not_confirmed", engine="E4", job_id=job_id, reason=reason, error=str(exc))
-        _alert("stop_not_confirmed", job_id)
-        return "stop_not_confirmed"
+    engines().e1.stop(job_id)
     state, own_end = retrying(partial(_end, job_id, reason))
     outcome: Outcome
     if state in ("queued", "admitted"):
@@ -168,18 +165,21 @@ def _alert(kind: str, job_id: int | None, detail: str | None = None) -> None:
 
 class Recovery:
     """The recovery executor (plan 17.2), one per process: C-1 builds it before the reconciliation at startup and shuts
-    it down once the sweep has stopped. A job has at most one recover in flight. A recover that raised is kept, with
-    its reason and retry_count, for the next pass (decision 5), its traceback logged when its failure starts or
-    changes; so is one whose stop was not confirmed, with no traceback (E46-CR-1). The pass runs here too, one at a
-    time. A job's entries go once its recover returns any other outcome (D-157)."""
+    it down once the sweep has stopped. A job has at most one recover in flight. A recover that raised, its stop not
+    confirmed included, is kept with its reason and retry_count for the next pass (decision 5, E46-CR-1), and alerted
+    once a job (the owner's answers of 2026-12-05). The pass runs here too, one at a time. A job's entries go once its
+    recover returns (D-157). The clock times recover_failing; C-1 leaves the real one."""
 
-    def __init__(self, *, threads: int = THREADS) -> None:
+    def __init__(self, *, threads: int = THREADS, clock: Clock = _CLOCK) -> None:
         self._executor = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="e4-recovery")
+        self._clock = clock
         self._lock = threading.Lock()  # a leaf: never held across I/O
         self._changed = threading.Condition(self._lock)
         self._in_flight: set[int] = set()
         self._kept: dict[int, tuple[str, int]] = {}  # job_id: (reason, retries) of a recover that raised
         self._failures: dict[int, tuple[str, str]] = {}  # job_id: the last failure of its kept recover
+        self._raising_since: dict[int, float] = {}  # job_id: when its kept recover first raised, on the clock
+        self._alerted: set[tuple[str, int]] = set()  # (kind, job_id) alerted since the job's recover last returned
         self._pass_in_flight = False
         self._pass_failure: tuple[str, str] | None = None  # touched only by the one pass in flight
         self._closed = False
@@ -255,28 +255,45 @@ class Recovery:
 
     def _recover(self, job_id: int, reason: str, retries: int) -> None:
         try:
-            outcome = recover(job_id, reason, retries)
+            recover(job_id, reason, retries)
         except Exception as exc:  # noqa: BLE001 (decision 5: kept for the next pass, logged once per change)
-            failure = failure_key(exc)
-            with self._lock:
-                self._kept[job_id] = (reason, retries)
-                changed = self._failures.get(job_id) != failure
-                self._failures[job_id] = failure
-            if changed:
-                log.exception("recover_failed", engine="E4", job_id=job_id, reason=reason, retries=retries)
+            self._failed(job_id, reason, retries, exc)
         else:
             with self._lock:
-                if outcome == "stop_not_confirmed":
-                    # Kept with no traceback: its ERROR line and alert are written. A released job is in no pass
-                    # query, so only this entry tries it again (E46-CR-1). The failure before it is forgotten, so
-                    # one that comes back is logged again (E46-SF-1).
-                    self._kept[job_id] = (reason, retries)
-                    self._failures.pop(job_id, None)
-                else:
-                    self._kept.pop(job_id, None)
-                    self._failures.pop(job_id, None)
+                self._kept.pop(job_id, None)
+                self._failures.pop(job_id, None)
+                self._raising_since.pop(job_id, None)
+                self._alerted -= {(kind, job_id) for kind in ("stop_not_confirmed", "recover_failing")}
         finally:
             self._settle(lambda: self._in_flight.discard(job_id))
+
+    def _failed(self, job_id: int, reason: str, retries: int, exc: Exception) -> None:
+        """A recover that did not finish, kept for the next pass: a released job is in no pass query, so only this
+        entry tries it again (E46-CR-1). Its ERROR line is written when its failure starts or changes: a stop not
+        confirmed as stop_not_confirmed, any other raise as recover_failed with its traceback (called inside the
+        except). Each kind is alerted once until the job's recover returns (the owner's answers of 2026-12-05):
+        stop_not_confirmed at once, recover_failing once its raises have gone on for RECOVER_FAILING_S."""
+        unstopped = isinstance(exc, StopNotConfirmed)
+        kind = "stop_not_confirmed" if unstopped else "recover_failing"
+        failure = failure_key(exc)
+        now = self._clock.monotonic()
+        with self._lock:
+            self._kept[job_id] = (reason, retries)
+            changed = self._failures.get(job_id) != failure
+            self._failures[job_id] = failure
+            failing_s = 0.0 if unstopped else now - self._raising_since.setdefault(job_id, now)
+            alert = (unstopped or failing_s >= RECOVER_FAILING_S) and (kind, job_id) not in self._alerted
+            if alert:
+                self._alerted.add((kind, job_id))
+        if changed and unstopped:
+            log.error("stop_not_confirmed", engine="E4", job_id=job_id, reason=reason, error=str(exc))
+        elif changed:
+            log.exception("recover_failed", engine="E4", job_id=job_id, reason=reason, retries=retries)
+        if alert and not unstopped:
+            log.error("recover_failing", engine="E4", job_id=job_id, reason=reason, retries=retries,
+                      failing_s=round(failing_s, 1), error=f"{type(exc).__qualname__}: {first_line(exc)}")
+        if alert:
+            _alert(kind, job_id)
 
     def _pass(self, run: Callable[[], object]) -> None:
         try:
