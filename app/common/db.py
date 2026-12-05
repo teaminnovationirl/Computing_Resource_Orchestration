@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Final, Literal, TypeVar
+from typing import Any, Final, Literal, TypeVar
 
 import psycopg
 from psycopg import sql
@@ -93,23 +93,34 @@ class Tx:
                 del self.hooks[mark:]
 
 
-def init_pool(dsn: str, min_size: int, max_size: int) -> None:
-    """Open the process's pool (D-49). One probe connection comes first, so a wrong DSN fails at
-    once with the server's own message, where a pool would only log it and time out after 30 s.
-    The pool checks each connection before handing it out, so one the server dropped is replaced."""
-    global _pool
-    if _pool is not None:
-        raise RuntimeError("init_pool(): a pool is already open; call close_pool() first")
-    psycopg.connect(dsn, connect_timeout=CONNECT_TIMEOUT_S).close()
+def open_pool(dsn: str, min_size: int, max_size: int, *, timeout_s: float = 30.0,
+              options: str | None = None) -> ConnectionPool[psycopg.Connection[TupleRow]]:
+    """Open a pool and return it (D-49): the process's pool, or one an engine keeps for itself (E4's liveness pool).
+    One probe connection comes first, so a wrong DSN fails at once with the server's own message, where a pool
+    would only log it and time out. The pool checks each connection before handing it out, so one the server
+    dropped is replaced. timeout_s bounds the wait for a connection; options are libpq's (`-c name=value`), set on
+    every connection of the pool."""
+    kwargs: dict[str, Any] = {"connect_timeout": CONNECT_TIMEOUT_S}
+    if options is not None:
+        kwargs["options"] = options
+    psycopg.connect(dsn, **kwargs).close()
     pool: ConnectionPool[psycopg.Connection[TupleRow]] = ConnectionPool(
         dsn, min_size=min_size, max_size=max_size, open=False, check=ConnectionPool.check_connection,
-        kwargs={"connect_timeout": CONNECT_TIMEOUT_S})
+        kwargs=kwargs, timeout=timeout_s)
     try:
         pool.open(wait=True, timeout=CONNECT_TIMEOUT_S)
     except BaseException:
         pool.close()
         raise
-    _pool = pool
+    return pool
+
+
+def init_pool(dsn: str, min_size: int, max_size: int) -> None:
+    """Open the process's pool (D-49), the one tx() uses unless it is given another."""
+    global _pool
+    if _pool is not None:
+        raise RuntimeError("init_pool(): a pool is already open; call close_pool() first")
+    _pool = open_pool(dsn, min_size, max_size)
 
 
 def close_pool() -> None:
@@ -130,15 +141,16 @@ def assert_outside_tx(what: str) -> None:
 
 
 @contextmanager
-def tx(engine: Engine) -> Iterator[Tx]:
-    """One transaction as one engine's database role (invariant 6). COMMIT on a clean exit; on any
-    exception ROLLBACK, then the same exception is re-raised. Nested tx() on one thread is refused,
-    so an engine call that opens its own transaction never runs while the caller holds locks.
-    Hooks run after COMMIT, once the connection is back in the pool; a failing hook is logged and
-    the next one still runs, because the commit stands (D-47)."""
+def tx(engine: Engine, *, pool: ConnectionPool[psycopg.Connection[TupleRow]] | None = None) -> Iterator[Tx]:
+    """One transaction as one engine's database role (invariant 6), on the process's pool or on the pool given
+    (E4's liveness pool). COMMIT on a clean exit; on any exception ROLLBACK, then the same exception is re-raised.
+    Nested tx() on one thread is refused, whatever the pools, so an engine call that opens its own transaction
+    never runs while the caller holds locks. Hooks run after COMMIT, once the connection is back in its pool; a
+    failing hook is logged and the next one still runs, because the commit stands (D-47)."""
     if engine not in ROLE:
         raise ValueError(f"unknown engine {engine!r}; expected one of {', '.join(ROLE)}")
-    pool = _pool
+    if pool is None:
+        pool = _pool
     if pool is None:
         raise RuntimeError("tx(): no pool; call init_pool() first")
     flag = _open_flag()
