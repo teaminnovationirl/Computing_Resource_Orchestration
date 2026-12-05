@@ -866,8 +866,9 @@ def _topic(name: str, event: Mapping[str, Any]) -> str | None:
 
 def _foreign(websocket: WebSocket) -> bool:
     """A browser's page of another site: its Origin names another host than the Host it asked (the security review's
-    finding 3, D-240). No Origin (the Windows client) is not foreign; its token is checked as any page's. A reverse
-    proxy in front of uvicorn must pass the Host on (C-1). Linear in the header, which uvicorn caps."""
+    finding 3, D-240). No Origin (a client that is not a browser; the Windows client sends one, D-241) is not
+    foreign; its token is checked as any page's. A reverse proxy in front of uvicorn must pass the Host on (C-1).
+    Linear in the header, which uvicorn caps."""
     origin = websocket.headers.get("origin")
     if origin is None:
         return False
