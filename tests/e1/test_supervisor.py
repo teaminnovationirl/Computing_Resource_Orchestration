@@ -20,7 +20,7 @@ import pytest
 from psycopg_pool import PoolTimeout
 
 from app.common.clock import FakeClock
-from app.common.db import Tx, tx
+from app.common.db import tx
 from app.common.types import Limits, Vector
 from app.config import Config
 from app.e1_execution import supervisor
@@ -30,7 +30,7 @@ from app.e1_execution.supervisor import Supervisor
 from app.e1_execution.worker import Line
 from app.e2_scheduling import E2Service
 from app.e4_monitoring.state import transition
-from tests.e1.rig import Job, OomOnKill, Rig, Scripted, text
+from tests.e1.rig import BACKOFF, DropTheDatabase, Job, OomOnKill, Rig, Scripted, fail_saves, text
 from tests.helpers import TempDb, assert_invariants, logged
 
 ACCEPTED = [b"%d\n" % n for n in range(1, 11)]  # problem cases: the input of case n is n
@@ -63,40 +63,6 @@ def watch(rig: Rig, job: Job) -> list[tuple[str, bool, bool]]:
 
     stub.publish = publish  # type: ignore[method-assign]
     return seen
-
-
-class DropTheDatabase:
-    """Installed as the supervisor's transition(): the database drops while the job's move to to_state is saved. For
-    the first `times` such moves the server ends the saving transaction's backend (pg_terminate_backend from the
-    owner's connection, which waits until it is gone) just before the move, so the real server rolls back what the
-    transaction wrote and the move fails as a dropped connection does. Each drop releases `dropped`."""
-
-    def __init__(self, owner_url: str, to_state: str, times: int) -> None:
-        self.owner_url, self.to_state, self.times = owner_url, to_state, times
-        self.dropped = threading.Semaphore(0)
-
-    def __call__(self, t: Tx, job_id: int, to_state: str, *args: Any, **kwargs: Any) -> Any:
-        if to_state == self.to_state and self.times > 0:
-            self.times -= 1
-            row = t.execute("SELECT pg_backend_pid()").fetchone()
-            assert row is not None
-            with psycopg.connect(self.owner_url, autocommit=True) as owner:
-                assert owner.execute("SELECT pg_terminate_backend(%s, 5000)", (row[0],)).fetchone() == (True,)
-            self.dropped.release()
-        return transition(t, job_id, to_state, *args, **kwargs)  # pyright: ignore[reportArgumentType]
-
-
-BACKOFF = (1.0, 2.0, 4.0, 8.0, 16.0, 16.0, 13.0)  # the waits between the 8 tries of an end's save (D-222)
-
-
-def fail_saves(drop: DropTheDatabase, clock: FakeClock, saves: int) -> None:
-    """Let `saves` tries of an end's save meet the dropped database, advancing the clock through the wait that follows
-    each one; none follows the last of the 8."""
-    for n in range(saves):
-        assert drop.dropped.acquire(timeout=10)  # real seconds bound a failing test
-        if n < len(BACKOFF):
-            clock.wait_for_waiters(1)  # the supervisor alone, waiting to try again
-            clock.advance(BACKOFF[n])
 
 
 # ---- the happy path -------------------------------------------------------------------------------------

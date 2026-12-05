@@ -19,9 +19,11 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 from psycopg.conninfo import make_conninfo
+from psycopg_pool import PoolTimeout
 
 import app.common.db as common_db
-from app.common.db import Engine, assert_outside_tx, close_pool, in_transaction, init_pool, retrying, tx
+from app.common.db import (Engine, assert_outside_tx, close_pool, in_transaction, init_pool, open_pool, retrying,
+                            tx)
 from tests.helpers import TempDb, assert_invariants
 
 RACES = 100
@@ -465,3 +467,62 @@ def test_misuse_fails_loudly(db: TempDb):
     with tx("E2"):
         with pytest.raises(RuntimeError, match="retrying"):
             retrying(lambda: None)
+
+
+# ---- a pool of its own (E4-5: the liveness pool, decision 7) ------------------------------------------------------
+
+def test_tx_on_a_given_pool_runs_there_as_the_engine_and_its_hooks_follow_the_commit(db: TempDb):
+    """Catches tx(pool=...) taking the process's pool instead of the one given, running without the engine's role,
+    or running its hooks before COMMIT or before the connection is back in the given pool."""
+    own = open_pool(db.app_url, 1, 1, timeout_s=1.0, options="-c application_name=own_pool")
+    try:
+        seen: list[tuple[bool, bool]] = []
+
+        def hook() -> None:
+            stats = own.get_stats()
+            seen.append((_committed(db.owner_url, "own_pool") == 1, stats["pool_available"] == stats["pool_size"]))
+
+        with tx("E2", pool=own) as cur:
+            row = cur.execute("SELECT current_setting('application_name'), current_user").fetchone()
+            assert row == ("own_pool", "e2_role")
+            cur.execute(NEW_TYPE, ("own_pool",))
+            cur.after_commit(hook)
+        assert seen == [(True, True)]
+        with tx("E2") as cur:
+            assert cur.execute("SELECT current_setting('application_name')").fetchone() != ("own_pool",)
+    finally:
+        own.close()
+
+
+def test_tx_on_a_given_pool_is_refused_inside_another_transaction(db: TempDb):
+    """Catches a second pool slipping past the nesting rule: a liveness call inside an engine's transaction would
+    keep that transaction's locks while it waits on the other pool (invariant 3)."""
+    own = open_pool(db.app_url, 1, 1, timeout_s=1.0)
+    try:
+        with tx("E4"):
+            with pytest.raises(RuntimeError, match="nested"):
+                with tx("E4", pool=own):
+                    pass
+        with tx("E4", pool=own):
+            with pytest.raises(RuntimeError, match="nested"):
+                with tx("E4"):
+                    pass
+    finally:
+        own.close()
+
+
+def test_open_pool_keeps_its_options_and_its_own_wait_for_a_connection(db: TempDb):
+    """Catches open_pool() dropping its options (the liveness pool's statement_timeout) or waiting psycopg_pool's
+    default 30 s for a connection when its own timeout is shorter: a pool of one, its connection held."""
+    own = open_pool(db.app_url, 1, 1, timeout_s=0.2, options="-c statement_timeout=1500")
+    try:
+        with tx("E4", pool=own) as cur:
+            assert cur.execute("SHOW statement_timeout").fetchone() == ("1500ms",)
+        with own.connection():
+            started = time.monotonic()
+            with pytest.raises(PoolTimeout):
+                with tx("E4", pool=own):
+                    pass
+            assert time.monotonic() - started < 5
+    finally:
+        own.close()

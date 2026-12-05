@@ -17,9 +17,9 @@ from typing import Any
 import psycopg
 
 import app.e3_allocation as e3
-from app.common.clock import FakeClock
-from app.common.db import tx
-from app.common.ports import E2Port, Engines, install
+from app.common.clock import Clock, FakeClock
+from app.common.db import Tx, tx
+from app.common.ports import E2Port, E4Port, Engines, install
 from app.common.types import Limits, SubmitRequest, Vector
 from app.config import Config
 from app.e1_execution.launcher import Channel, Launcher, Received, ThreadLauncher, Worker
@@ -58,7 +58,7 @@ class Runner(Recorder):
     """FakeRunner recording every exec (tests.e1.support.Recorder), whose start() a test can make fail, and whose
     stop a test can make impossible to confirm (stuck: list_sandboxes keeps naming every sandbox it started)."""
 
-    def __init__(self, clock: FakeClock) -> None:
+    def __init__(self, clock: Clock) -> None:
         super().__init__(clock)
         self.start_error: Exception | None = None
         self.list_error: Exception | None = None  # raised by list_sandboxes(), as a runner that cannot tell
@@ -141,10 +141,45 @@ class _OomOnKillWorker:
         return self._worker.exit_code
 
 
+class DropTheDatabase:
+    """Installed as the supervisor's transition(): the database drops while the job's move to to_state is saved. For
+    the first `times` such moves the server ends the saving transaction's backend (pg_terminate_backend from the
+    owner's connection, which waits until it is gone) just before the move, so the real server rolls back what the
+    transaction wrote and the move fails as a dropped connection does. Each drop releases `dropped`."""
+
+    def __init__(self, owner_url: str, to_state: str, times: int) -> None:
+        self.owner_url, self.to_state, self.times = owner_url, to_state, times
+        self.dropped = threading.Semaphore(0)
+
+    def __call__(self, t: Tx, job_id: int, to_state: str, *args: Any, **kwargs: Any) -> Any:
+        if to_state == self.to_state and self.times > 0:
+            self.times -= 1
+            row = t.execute("SELECT pg_backend_pid()").fetchone()
+            assert row is not None
+            with psycopg.connect(self.owner_url, autocommit=True) as owner:
+                assert owner.execute("SELECT pg_terminate_backend(%s, 5000)", (row[0],)).fetchone() == (True,)
+            self.dropped.release()
+        return transition(t, job_id, to_state, *args, **kwargs)  # pyright: ignore[reportArgumentType]
+
+
+BACKOFF = (1.0, 2.0, 4.0, 8.0, 16.0, 16.0, 13.0)  # the waits between the 8 tries of an end's save (D-222)
+
+
+def fail_saves(drop: DropTheDatabase, clock: FakeClock, saves: int) -> None:
+    """Let `saves` tries of an end's save meet the dropped database, advancing the clock through the wait that follows
+    each one; none follows the last of the 8."""
+    for n in range(saves):
+        assert drop.dropped.acquire(timeout=10)  # real seconds bound a failing test
+        if n < len(BACKOFF):
+            clock.wait_for_waiters(1)  # the supervisor alone, waiting to try again
+            clock.advance(BACKOFF[n])
+
+
 class Rig:
-    def __init__(self, db: TempDb, data: Path, clock: FakeClock, *, e2: E2Port | None = None,
+    def __init__(self, db: TempDb, data: Path, clock: Clock, *, e2: E2Port | None = None, e4: E4Port | None = None,
                  launcher: Callable[[Runner], Launcher] | None = None, config: Config | None = None) -> None:
-        """launcher builds the launcher from the rig's runner; the thread launcher when not given."""
+        """launcher builds the launcher from the rig's runner; the thread launcher when not given. e2 and e4 replace
+        the stubs (E4-5+6+7's end-to-end tests run the real E4)."""
         self.db = db
         self.data = data
         self.clock = clock
@@ -156,7 +191,7 @@ class Rig:
         self.e1 = E1Service(self.config, self.runner, self.launcher, clock)
         self.e2: E2Port = e2 if e2 is not None else db.stubs.e2
         self._threads: list[threading.Thread] = []
-        install(Engines(e1=self.e1, e2=self.e2, e3=e3, e4=db.stubs.e4))
+        install(Engines(e1=self.e1, e2=self.e2, e3=e3, e4=e4 if e4 is not None else db.stubs.e4))
         with tx("E2") as t:
             for row in TYPES:
                 t.execute("INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) "
