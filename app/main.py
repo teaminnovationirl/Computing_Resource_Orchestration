@@ -1,0 +1,525 @@
+"""The server (plan 12.1; PRODUCT_SPEC section 9 row 6, slice C-1b): create_app() builds the FastAPI app, its lifespan
+starts the engines in plan 12.1's order and stops them in reverse, and main() runs it under uvicorn:
+
+    python -m app.main --host 0.0.0.0 --port 8000
+
+uvicorn binds the port only once the lifespan's startup has ended, so no request arrives before E4's reconciliation
+(FR-14) and E2's rebuild; a startup that fails undoes the steps it did and uvicorn exits with code 3 without ever
+binding. Until C-1a the edge has no bounds on slow connections, and until C-1c no watchdog watches the loops (D-253).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import ipaddress
+import os
+import stat
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Protocol, cast
+
+import anyio
+import psycopg
+import uvicorn
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from psycopg.conninfo import conninfo_to_dict
+from psycopg.rows import TupleRow
+from starlette.exceptions import HTTPException
+from starlette.types import Scope
+
+import app.e3_allocation as e3
+from app.common.clock import Clock, RealClock
+from app.common.db import CONNECT_TIMEOUT_S, close_pool, init_pool, tx
+from app.common.logging import configure, log
+from app.common.ports import Engines, install
+from app.config import Config
+from app.e1_execution.fake_runner import FakeRunner
+from app.e1_execution.launcher import Launcher, ThreadLauncher
+from app.e1_execution.sandbox import SandboxRunner
+from app.e1_execution.service import E1Service
+from app.e2_scheduling.loop import AdmissionLoop
+from app.e2_scheduling.service import E2Service
+from app.e4_monitoring.api import install as install_api
+from app.e4_monitoring.hub import Hub
+from app.e4_monitoring.liveness import E4Service, Liveness, LivenessSweep, Pool, open_liveness_pool
+from app.e4_monitoring.recovery import GRACE_S, Recovery, RecoveryPass, reconcile
+from app.edge import uvicorn_config
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+WEB: Final = Path(__file__).resolve().parents[1] / "web"  # the pages; mounted at / once the review page slice adds them
+DEFAULT_HOST: Final = "127.0.0.1"  # loopback unless asked: the lab PC passes --host 0.0.0.0
+DEFAULT_PORT: Final = 8000
+BAD_SETTING: Final = 2  # exit code of a setting Config refuses; uvicorn's own STARTUP_FAILURE is 3
+FOLDERS: Final = ("problems", "payloads", "runs", "logs", "spool")  # DATA_DIR's five (PRODUCT_SPEC section 19)
+# db/schema.sql's 16 tables; a test reads them from the file, so the two cannot drift apart.
+TABLES: Final = frozenset({
+    "users", "login_sessions", "workload_types", "lab_sessions", "problems", "problem_tags", "test_cases", "jobs",
+    "job_state_history", "attempts", "worker_liveness", "test_results", "resources", "allocations",
+    "allocation_items", "allocation_audit"})
+_TABLES_SQL: Final = ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                      "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')")
+# One server per database (advisory locks are per database): the key reads "CROSYS01" in ASCII.
+INSTANCE_LOCK_KEY: Final = 0x43524F5359533031
+# The main pool's bounds (C-1b, approved 2026-12-05): a transaction left open, a statement that hangs and a lock wait
+# each end as a database error, which invariant 10 governs; retrying() still retries only 40P01 and 40001. The
+# liveness pool keeps its own (decision 7).
+MAIN_POOL_OPTIONS: Final = ("-c idle_in_transaction_session_timeout=30s -c statement_timeout=30s "
+                            "-c lock_timeout=5s")
+# Open files the server may need (a proposal): C-1a's 3,000 connections, the pools' 43 and room for files, pipes and
+# workers. C-1a derives it from CONNECTIONS_MAX.
+NOFILE_NEEDED: Final = 4096
+# Each step of the stop is bounded, in real seconds (plan 12.1's order; proposals).
+ADMISSION_STOP_S: Final = 5.0
+SWEEP_STOP_S: Final = 5.0
+RECOVERY_STOP_S: Final = 10.0
+E1_STOP_S: Final = 10.0
+HUB_STOP_S: Final = 5.0
+# A static path longer than this is answered 404 before its lookup: Starlette resolves each path with os.path.realpath,
+# whose cost grows with the square of the path's length (C-1b's security review, finding 1; a proposal). The pages'
+# own paths are a few dozen characters.
+STATIC_PATH_MAX: Final = 255
+LOCK_FILE: Final = "server.lock"  # DATA_DIR's lock (C-1b's security review, finding 6)
+_REAL: Final = RealClock()  # the steps' times, whatever clock the engines run on
+
+
+class StartRefused(Exception):
+    """The server will not start: event names the log line, reason says why, and neither holds a secret."""
+
+    def __init__(self, event: str, reason: str) -> None:
+        super().__init__(reason)
+        self.event = event
+        self.reason = reason
+
+
+class Rlimits(Protocol):
+    """The part of the resource module (POSIX only) that the open-files step uses; tests pass a fake."""
+    RLIMIT_NOFILE: int
+    RLIM_INFINITY: int
+
+    def getrlimit(self, resource: int, /) -> tuple[int, int]: ...
+
+    def setrlimit(self, resource: int, limits: tuple[int, int], /) -> None: ...
+
+
+@dataclass(frozen=True)
+class _Seams:
+    config: Config
+    clock: Clock
+    runner: SandboxRunner | None
+    launcher: Launcher | None
+
+
+@dataclass
+class Running:
+    """What the startup built, on app.state.running while the server runs: for tests and C-1c's watchdog."""
+    e1: E1Service
+    e2: E2Service
+    e4: E4Service
+    hub: Hub
+    liveness: Liveness
+    recovery: Recovery
+    admission: AdmissionLoop | None = None
+    sweep: LivenessSweep | None = None
+
+
+def create_app(config: Config | None = None, *, clock: Clock | None = None, runner: SandboxRunner | None = None,
+               launcher: Launcher | None = None, web: Path = WEB) -> FastAPI:
+    """The app, its settings read now (Config.from_env() unless config is given: a bad one raises ValueError naming
+    its variable). FastAPI's docs routes are off, so app.routes holds only declared routes; web is mounted at / only
+    when the folder exists (a missing one would answer every other path with a 500). clock, runner and launcher are
+    seams for tests: a launcher comes with the runner it was built on; without them the lifespan builds them from
+    SANDBOX_BACKEND."""
+    cfg = config if config is not None else Config.from_env()
+    if launcher is not None and runner is None:
+        raise ValueError("create_app(): a launcher comes with the runner it was built on")
+    used: Clock = clock if clock is not None else RealClock()
+    app = FastAPI(title="Computing Resource Allocation & Utilization Orchestration System", docs_url=None,
+                  redoc_url=None, openapi_url=None, lifespan=_lifespan)
+    app.state.seams = _Seams(cfg, used, runner, launcher)
+    install_api(app, cfg, used)
+    if web.is_dir():
+        app.mount("/", _Pages(directory=web, html=True), name="web")
+    return app
+
+
+# --- the checks before anything starts ---------------------------------------------------------------------------------
+
+def folder_refusal(path: Path, st: os.stat_result | None, owner: int | None) -> str | None:
+    """Why the server refuses the folder at path, given its lstat (None when it does not exist), or None: it must be a
+    folder and not a link; with owner (POSIX: the effective uid), owned by owner and writable by no group and no other
+    user, since what lies there is the server's alone (payloads, results, the spool, the logs)."""
+    if st is None:
+        return f"{path} does not exist"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{path} is a link"
+    if not stat.S_ISDIR(st.st_mode):
+        return f"{path} is not a folder"
+    if owner is not None:
+        if st.st_uid != owner:
+            return f"{path} is not owned by the server's user"
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return f"{path} can be written by other users (chmod go-w, as scripts/reset_db.sh does)"
+    return None
+
+
+def check_data_dir(data_dir: Path, owner: int | None) -> list[str]:
+    """The refusals of DATA_DIR and its five folders, checked before configure() would make logs/."""
+    refusals: list[str] = []
+    for path in (data_dir, *(data_dir / name for name in FOLDERS)):
+        try:
+            st: os.stat_result | None = path.lstat()
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            refusals.append(f"{path} cannot be read: {exc.strerror}")
+            continue
+        refusal = folder_refusal(path, st, owner)
+        if refusal is not None:
+            refusals.append(refusal)
+    return refusals
+
+
+def raise_open_files(limits: Rlimits) -> int:
+    """POSIX: the soft limit of open files raised to the hard one, both logged; a WARNING when it stays under
+    NOFILE_NEEDED (Linux's usual 1,024 would cap a full lab). A refused raise is logged and the start goes on. Returns
+    the soft limit in force."""
+    infinite = limits.RLIM_INFINITY
+    soft, hard = limits.getrlimit(limits.RLIMIT_NOFILE)
+    target = hard if hard != infinite else max(soft, NOFILE_NEEDED)
+    if soft != infinite and soft < target:
+        try:
+            limits.setrlimit(limits.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError) as exc:
+            log.warning("open_files_not_raised", soft=soft, hard=hard, error=str(exc))
+        else:
+            soft = target
+    log.info("open_files", soft=soft, hard=hard)
+    if soft != infinite and soft < NOFILE_NEEDED:
+        log.warning("open_files_low", soft=soft, needed=NOFILE_NEEDED)
+    return soft
+
+
+def _rlimits() -> Rlimits | None:
+    """The resource module, or None where there is none (Windows has no such limit for sockets)."""
+    try:
+        return cast(Rlimits, importlib.import_module("resource"))
+    except ImportError:
+        return None
+
+
+def check_dsn(url: str) -> None:
+    """A DATABASE_URL that does not parse is refused by name, never by value: psycopg's message can quote the URL
+    with its password (D-137)."""
+    try:
+        conninfo_to_dict(url)
+    except psycopg.ProgrammingError:
+        raise StartRefused("database_url_invalid", "DATABASE_URL does not parse") from None
+
+
+def check_schema() -> None:
+    """Exactly db/schema.sql's 16 tables (plan 12.1), or the server does not start."""
+    with tx("E4") as t:
+        found = {name for (name,) in t.execute(_TABLES_SQL).fetchall()}
+    missing, extra = sorted(TABLES - found), sorted(found - TABLES)
+    if missing or extra:
+        raise StartRefused("schema_mismatch", f"the database does not hold db/schema.sql's 16 tables: missing "
+                                              f"{', '.join(missing) or 'none'}; extra {', '.join(extra) or 'none'}")
+
+
+def take_instance_lock(dsn: str) -> psycopg.Connection[TupleRow]:
+    """INSTANCE_LOCK_KEY on a connection of its own, held while the server runs: a second server on this database
+    is refused (two would admit against one capacity and recover each other's live jobs)."""
+    conn = psycopg.connect(dsn, autocommit=True, connect_timeout=CONNECT_TIMEOUT_S)
+    try:
+        row = conn.execute("SELECT pg_try_advisory_lock(%s)", (INSTANCE_LOCK_KEY,)).fetchone()
+    except BaseException:
+        conn.close()
+        raise
+    if row is None or not row[0]:
+        conn.close()
+        raise StartRefused("instance_locked", "another server runs on this database")
+    return conn
+
+
+class DataDirLock:
+    """An OS lock on DATA_DIR/server.lock, held while the server runs (C-1b's security review, finding 6; the owner's
+    answer of 2026-12-06): two servers on one DATA_DIR, even on two databases, would remove each other's payloads at
+    the reconciliation and write the same runs/<job_id>. The OS lets it go when the process ends, crash or not."""
+
+    def __init__(self, data_dir: Path) -> None:
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(data_dir / LOCK_FILE, flags, 0o600)
+        try:
+            _lock(fd)
+        except OSError:
+            os.close(fd)
+            raise StartRefused("data_dir_locked", f"another server uses {data_dir}") from None
+        self._fd: int | None = fd
+
+    def release(self) -> None:
+        """Unlocked and closed, once; a second call does nothing."""
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                _unlock(fd)
+            finally:
+                os.close(fd)
+
+
+def _lock(fd: int) -> None:
+    """Exclusive, without waiting: OSError when another open file holds it (flock and msvcrt both lock per open file,
+    so a second lock in one process is refused as well)."""
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fd: int) -> None:
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class _Pages(StaticFiles):
+    """web/ at /: a route path longer than STATIC_PATH_MAX is answered 404 in get_path, before any per-part work, so
+    neither realpath nor the API's threads ever see it (C-1b's security review, finding 1)."""
+
+    def get_path(self, scope: Scope) -> str:
+        if len(scope["path"]) > STATIC_PATH_MAX:
+            raise HTTPException(status_code=404)
+        return super().get_path(scope)
+
+
+# --- the lifespan --------------------------------------------------------------------------------------------------
+
+class _Steps:
+    """Each step's time in ms, in the order the steps ran (logged by server_started and server_stopped), and the one
+    worker thread the stop's steps take turns on: requests still running may hold every token of anyio's default
+    limiter, which would hold the stop up past its bounds (C-1b's security review, finding 8)."""
+
+    def __init__(self) -> None:
+        self.ms: dict[str, float] = {}
+        self.current = ""
+        self.limiter = anyio.CapacityLimiter(1)
+
+    @contextmanager
+    def step(self, name: str) -> Iterator[None]:
+        self.current = name
+        start = _REAL.monotonic()
+        yield
+        self.ms[name] = _ms_since(start)
+
+
+def _ms_since(start: float) -> float:
+    return round((_REAL.monotonic() - start) * 1000, 1)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    seams = cast(_Seams, app.state.seams)
+    stops = _Steps()
+    stack = AsyncExitStack()
+    try:
+        await _start(app, seams, stack, stops)
+    except BaseException:
+        await stack.aclose()  # the steps done, undone in reverse
+        log.info("start_undone", steps=stops.ms)
+        raise
+    try:
+        yield
+    finally:
+        await stack.aclose()
+        log.info("server_stopped", steps=stops.ms)
+
+
+async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Steps) -> None:
+    """Plan 12.1's startup. Each step that leaves something running pushes its stop onto stack, so a failing step
+    undoes the steps done, in reverse, and the server's stop runs them in plan 12.1's order: admission, the sweep,
+    recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
+    cfg, clock = seams.config, seams.clock
+    steps = _Steps()
+    started = _REAL.monotonic()
+    configured = False
+    try:
+        with steps.step("data_dir"):
+            owner = os.geteuid() if sys.platform != "win32" else None
+            refusals = check_data_dir(cfg.data_dir, owner)
+            if refusals:
+                for refusal in refusals:  # logging is not configured yet: stderr is where this goes
+                    print(f"start refused: {refusal}", file=sys.stderr)
+                raise StartRefused("data_dir_refused", "; ".join(refusals))
+        with steps.step("data_dir_lock"):  # before configure(): a second server must not write the first's log
+            try:
+                dir_lock = DataDirLock(cfg.data_dir)
+            except StartRefused as refused:
+                print(f"start refused: {refused.reason}", file=sys.stderr)
+                raise
+            stack.push_async_callback(_stop, stops, "data_dir_lock", dir_lock.release)  # pushed first: let go last
+        with steps.step("logging"):
+            configure(cfg.data_dir)
+            configured = True
+            log.info("data_dir", path=str(cfg.data_dir.resolve()))
+            if owner is None:
+                log.info("data_dir_owner_unchecked", reason="Windows: who may write DATA_DIR is NTFS's to decide")
+        with steps.step("open_files"):
+            limits = _rlimits()
+            if limits is not None:
+                raise_open_files(limits)
+        with steps.step("pool"):
+            check_dsn(cfg.database_url)
+            init_pool(cfg.database_url, cfg.db_pool_min, cfg.db_pool_max, options=MAIN_POOL_OPTIONS)
+            stack.push_async_callback(_stop, stops, "pool", close_pool)
+        with steps.step("schema"):
+            check_schema()
+        with steps.step("instance_lock"):
+            lock = take_instance_lock(cfg.database_url)
+            stack.push_async_callback(_stop, stops, "instance_lock", lock.close)
+        with steps.step("runner"):
+            runner, launcher = _sandbox(seams)
+        with steps.step("liveness"):
+            lpool: Pool = open_liveness_pool(cfg.database_url)
+            stack.push_async_callback(_stop, stops, "liveness_pool", lpool.close)
+            liveness = Liveness(lpool, clock, cfg.lost_after_s)
+        with steps.step("engines"):
+            hub = cast(Hub, app.state.hub)
+            e1 = E1Service(cfg, runner, launcher, clock)
+            e2 = E2Service(cfg, clock)
+            e4 = E4Service(liveness, hub.publish)  # the one Liveness: the sweep below gets it too (D-242)
+            install(Engines(e1=e1, e2=e2, e3=e3, e4=e4))
+        with steps.step("hub"):
+            hub.start(asyncio.get_running_loop())  # before the reconciliation, whose alerts staff must get (E47-CR-3)
+            stack.push_async_callback(_stop_async, stops, "hub", lambda: hub.stop(HUB_STOP_S))
+            stack.push_async_callback(_stop, stops, "e1", lambda: e1.shutdown(E1_STOP_S))
+        with steps.step("reconcile"):
+            recovery = Recovery(clock=clock)
+            stack.push_async_callback(_stop, stops, "recovery", lambda: recovery.shutdown(RECOVERY_STOP_S))
+            running = Running(e1, e2, e4, hub, liveness, recovery)
+            app.state.running = running
+            await anyio.to_thread.run_sync(reconcile, recovery, cfg)
+        with steps.step("rebuild"):
+            await anyio.to_thread.run_sync(e2.rebuild)  # after the reconciliation's requeues (plan 12.1)
+        with steps.step("loops"):
+            stack.push_async_callback(_stop_loops, stops, running)
+            running.admission = AdmissionLoop(e2, clock, cfg)
+            running.admission.start()
+            running.sweep = LivenessSweep(liveness, clock, cfg, on_lost=recovery.on_lost,
+                                          on_pass=RecoveryPass(recovery, liveness).start, grace_s=GRACE_S)
+            running.sweep.start()
+    except StartRefused as refused:
+        if configured:
+            log.error(refused.event, step=steps.current, reason=refused.reason)
+        raise
+    except BaseException:
+        if configured:
+            log.exception("start_failed", step=steps.current)
+        raise
+    log.info("server_started", ms=_ms_since(started), steps=steps.ms, sandbox=cfg.sandbox_backend,
+             policy=cfg.default_policy, pid=os.getpid())
+
+
+def _sandbox(seams: _Seams) -> tuple[SandboxRunner, Launcher]:
+    """The tests' runner and launcher, else SANDBOX_BACKEND's: fake is FakeRunner with the thread launcher; docker is
+    refused until E1-3 builds its runner and the subprocess launcher."""
+    if seams.runner is not None:
+        return seams.runner, seams.launcher if seams.launcher is not None else ThreadLauncher(seams.runner, seams.clock)
+    if seams.config.sandbox_backend != "fake":
+        raise StartRefused("sandbox_unavailable", "SANDBOX_BACKEND=docker is built by slice E1-3; until then set "
+                                                  "SANDBOX_BACKEND=fake")
+    runner = FakeRunner(seams.clock)
+    return runner, ThreadLauncher(runner, seams.clock)
+
+
+async def _stop(stops: _Steps, name: str, stop: Callable[[], object]) -> None:
+    """One step of the stop, in a worker thread so the event loop goes on (the hub stops on it later); a step that
+    raises is logged and the next one runs; one that returns False ran out of its time, which it logged itself."""
+    start = _REAL.monotonic()
+    try:
+        await anyio.to_thread.run_sync(stop, limiter=stops.limiter)
+    except Exception:  # noqa: BLE001 (logged; every later step still runs)
+        log.exception("stop_failed", step=name)
+    stops.ms[name] = _ms_since(start)
+
+
+async def _stop_async(stops: _Steps, name: str, stop: Callable[[], Awaitable[object]]) -> None:
+    start = _REAL.monotonic()
+    try:
+        if await stop() is False:
+            log.warning("stop_late", step=name)
+    except Exception:  # noqa: BLE001 (logged; every later step still runs)
+        log.exception("stop_failed", step=name)
+    stops.ms[name] = _ms_since(start)
+
+
+async def _stop_loops(stops: _Steps, running: Running) -> None:
+    """Admission first, so nothing more is dispatched; then the sweep; each only if its thread started."""
+    admission, sweep = running.admission, running.sweep
+    if admission is not None and admission.ident is not None:
+        await _stop(stops, "admission", lambda: admission.stop(ADMISSION_STOP_S))
+    if sweep is not None and sweep.ident is not None:
+        await _stop(stops, "sweep", lambda: sweep.stop(SWEEP_STOP_S))
+
+
+# --- the command ---------------------------------------------------------------------------------------------------
+
+def _port(text: str) -> int:
+    try:
+        port = int(text)
+    except ValueError:
+        port = -1
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"must be a port number from 0 to 65535, got {text!r}")
+    return port
+
+
+def _loopback(host: str) -> bool:
+    """host reaches this machine alone: localhost, or an address of 127.0.0.0/8 or ::1."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """`python -m app.main --host H --port P`: the settings from the environment (.env.example lists them), then the
+    server until a stop signal. Exit code 2 for a setting Config refuses or for SANDBOX_BACKEND=fake on a host that
+    is not loopback, 3 when the startup fails (uvicorn's), 0 after a graceful stop by Ctrl+C. After a stop by another
+    signal uvicorn raises that signal again, so the process ends by it (SIGTERM on Linux)."""
+    parser = argparse.ArgumentParser(prog="python -m app.main", description="Run the server (plan 12.1).")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="the address to listen on (default: loopback)")
+    parser.add_argument("--port", type=_port, default=DEFAULT_PORT, help=f"default {DEFAULT_PORT}")
+    args = parser.parse_args(argv)
+    try:
+        config = Config.from_env()
+    except ValueError as exc:  # Config's message names the variable
+        print(f"start refused: {exc}", file=sys.stderr)
+        raise SystemExit(BAD_SETTING) from None
+    # FakeRunner runs no program and its markers can copy a case's expected output, so its verdicts are not real:
+    # never on the LAN (C-1b's security review, finding 4; the owner's answer of 2026-12-06).
+    if config.sandbox_backend == "fake" and not _loopback(args.host):
+        print(f"start refused: SANDBOX_BACKEND=fake runs no program, so its verdicts are not real; it serves loopback "
+              f"only (--host 127.0.0.1), not {args.host}", file=sys.stderr)
+        raise SystemExit(BAD_SETTING)
+    server = uvicorn.Server(uvicorn_config(create_app(config), host=args.host, port=args.port))
+    try:
+        server.run()
+    except KeyboardInterrupt:  # uvicorn raises Ctrl+C's SIGINT again after its graceful stop, as uvicorn.run() expects
+        return
+
+
+if __name__ == "__main__":
+    main()

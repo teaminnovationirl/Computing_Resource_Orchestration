@@ -137,3 +137,13 @@ def test_config_is_frozen():
 def test_bad_value_is_rejected_naming_the_variable(name, raw):
     with pytest.raises(ValueError, match=name):
         Config.from_env({name: raw})
+
+
+def test_the_repr_holds_no_database_password():
+    """Catches the dataclass repr printing both URLs with their passwords: C-1b keeps the Config on app.state, and a
+    failing assertion's message or a stray log line would show it (C-1b's security review, finding 10)."""
+    config = Config(database_url="postgresql://orch_app:s3cretApp@localhost:5432/orch",
+                    admin_database_url="postgresql://postgres:s3cretAdmin@localhost:5432/postgres")
+    shown = repr(config)
+    assert "s3cretApp" not in shown and "s3cretAdmin" not in shown
+    assert "sandbox_backend='docker'" in shown  # the other fields are still shown

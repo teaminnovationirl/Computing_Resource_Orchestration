@@ -98,7 +98,8 @@ docker compose up -d db          # PostgreSQL 16 for development
 ./scripts/reset_db.sh            # roles, schema, seed
 pytest -q                        # unit and integration tests
 pytest -q -m docker              # sandbox tests (Linux only)
-uvicorn app.main:create_app --factory --workers 1 --port 8000
+$env:SANDBOX_BACKEND = "fake"    # until E1-3; fake serves loopback only
+python -m app.main --host 127.0.0.1 --port 8000   # one process; the lab PC passes --host 0.0.0.0
 
 ## A slice is done when
 Tests pass (show the summary line), the invariant query returns no rows,
@@ -114,9 +115,10 @@ pyright shows 0 errors on the changed files and ruff check . shows 0 findings.
 - docs/LAN_BUILD_GUIDE.md is only for LAN, agent, discovery, isolate and deployment slices, and only the section the prompt names. Where it differs from the plan, docs/decisions.md decides.
 - Liveness and heartbeat SQL uses clock_timestamp(), never now().
 - Live updates are published by transition() after commit. Do not add pg_notify triggers unless docs/decisions.md says so.
-- At the start of every session read docs/SUMMARY.md first. Do not explore the codebase to rebuild context. Read only the files it points to.
+- At the start of every session follow the resume rule below: docs/HANDOFF.md first, then only what it lists. Do not explore the codebase to rebuild context.
 - Before every commit, update docs/SUMMARY.md and commit it with the code. A slice is not done until it is updated.
 - After each numbered step of a plan, write that step's results (counts, measurements, planted-bug outcomes) into the last-session section of docs/SUMMARY.md, uncommitted, so a session cut off by a usage limit can resume without redoing them. After each review pass, before fixing anything, write its findings there too, each with its status (adopted, adapted or rejected, with the one-line reason; fixed or pending), and update the status as each fix lands, so a fresh session can resume from SUMMARY alone (D-227).
+- After every change that matters (a fix made, a finding recorded, a test result, a decision), add one line under a "Since the last rewrite" heading at the end of docs/HANDOFF.md, so the handoff is never more than one change behind (D-260). At each step's end, rewrite docs/HANDOFF.md whole, those lines folded in and the heading left empty, about 60 lines at most: Goal (the slice and its aim); Current state (branch, the plan's step, last test counts, what is uncommitted); Files involved; What changed this session; What failed, and why; Next step (the exact next action and command, with the model and effort it needs); Read next (only the files and sections a fresh session needs, the approved plan included). Each slice's approved plan lives in docs/plans/<slice>.md. Resume rule: a fresh session reads docs/HANDOFF.md, its "Since the last rewrite" lines included, then runs git status and git diff --stat to catch anything done after it was written, reads only what Read next lists, and does not re-read the codebase (D-257).
 - If a Superpowers skill conflicts with this file, this file wins. Use the 3 line plan and wait for my OK. Do not write design or plan documents unless asked.
 - A merged slice (E4-2+3, E4-5+6+7, X-4+6) plans tests and at least 4 planted bugs for each part, and each reviewer reviews each part as its own pass. If a part cannot get that within the day, it becomes its own slice (D-225).
 

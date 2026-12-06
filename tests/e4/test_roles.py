@@ -3,21 +3,27 @@ an unknown or foreign id answers 404); the owner's focus 1 and 2 of 2026-12-02. 
 with auth.declare() (E4-4); its checks are tests/e4/test_hub_socket.py's."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 import pytest
 from fastapi import APIRouter, FastAPI, WebSocket
 from fastapi.routing import APIRoute, APIWebSocketRoute
+from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
+from starlette.routing import Mount
 
 from app.common.types import SubmitResult
+from app.config import Config
 from app.e4_monitoring.auth import (ACCESS_MARK, ADMINISTRATORS, ANYONE, PUBLIC, STAFF, Access, Caller, RouteClass,
                                     access)
+from app.main import create_app
 from tests.e4.support import (bearer, make_account, make_bank, multipart, session_for, store_attempt, store_job,
                               write_tree)
 from tests.helpers import make_problem
 
 ALWAYS, EVALUATION, BLOCKED = RouteClass.ALWAYS, RouteClass.EVALUATION, RouteClass.BLOCKED
+ADDRESS = "10.0.0.1"  # the client address of conftest's client
 DECLARED = {
     ("POST", "/api/auth/login"): (ALWAYS, PUBLIC),
     ("POST", "/api/auth/logout"): (ALWAYS, ANYONE),
@@ -42,11 +48,15 @@ Served = APIRoute | APIWebSocketRoute
 def served(app: FastAPI) -> list[tuple[str, Served]]:
     """Every route the app serves, with its full path. FastAPI 0.164 keeps an included router in app.routes as one
     lazy entry; its routes are its router's public routes under its prefix (read by duck typing, not FastAPI's private
-    class). Any other entry (a mount, a nested router) fails here: C-1 adds its static mount to this walk."""
+    class). One StaticFiles mount at /, the last entry, is create_app()'s web/ (public files: no route, no data), and
+    the walk passes over it; any other entry (another mount, a nested router) fails here."""
     routes: list[tuple[str, Served]] = []
-    for entry in app.routes:
+    for n, entry in enumerate(app.routes, 1):
         if isinstance(entry, APIRoute | APIWebSocketRoute):
             routes.append((entry.path, entry))
+            continue
+        if isinstance(entry, Mount) and isinstance(entry.app, StaticFiles):
+            assert entry.path == "" and n == len(app.routes), f"{entry!r} is not the one static mount, at / and last"
             continue
         router, context = getattr(entry, "original_router", None), getattr(entry, "include_context", None)
         assert isinstance(router, APIRouter) and context is not None, f"{entry!r} is not an API route or router"
@@ -77,6 +87,33 @@ def declared(app: FastAPI) -> dict[tuple[str, str], tuple[RouteClass, frozenset[
 def test_every_route_declares_its_class_and_roles(app):
     """Catches a route added without access(), or with another class or roles than section 17 gives it."""
     assert declared(app) == DECLARED
+
+
+@pytest.fixture
+def web(tmp_path: Path) -> Path:
+    """A web folder as the review page slice adds one, with files at two API paths, which must never be served."""
+    folder = tmp_path / "web"
+    write_tree(folder, {"index.html": b"<p>page</p>", "api/me": b"shadow", "api/queue": b"shadow"})
+    return folder
+
+
+def test_create_apps_app_serves_the_declared_routes_with_one_static_mount_last(db, config: Config, clock, web: Path):
+    """C-1's app as main() builds it: the walk over create_app()'s routes finds exactly the declared ones and passes
+    over its one StaticFiles mount at /, which comes last, so every API path matches first. Catches a mount placed
+    before the API (it would answer /api/me from web/ and refuse every POST with 405), a second mount, and FastAPI's
+    docs routes left on. No lifespan runs: no token, so every route answers before it reaches an engine."""
+    made = create_app(config, clock=clock, web=web)
+    assert declared(made) == DECLARED
+    mounts = [entry for entry in made.routes if isinstance(entry, Mount)]
+    assert len(mounts) == 1 and made.routes[-1] is mounts[0] and isinstance(mounts[0].app, StaticFiles)
+    client = TestClient(made, raise_server_exceptions=False, client=(ADDRESS, 50000))
+    page = client.get("/")
+    assert (page.status_code, page.text) == (200, "<p>page</p>")
+    for method, path in DECLARED:
+        if method != "WS":
+            reply = client.request(method, path.replace("{job_id}", "1").replace("{problem_id}", "1"))
+            assert reply.headers["content-type"] == "application/json", (method, path, reply.status_code)
+            assert reply.status_code in (400, 401), (method, path, reply.status_code)  # login's empty body: 400
 
 
 def test_the_walk_fails_on_a_route_without_access(app):

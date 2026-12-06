@@ -12,15 +12,36 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import threading
 from datetime import UTC, datetime
+from io import TextIOWrapper
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Final
 
+from app.common.clock import Clock, RealClock
+
 LOGGER: Final = logging.getLogger("orch")
 # psycopg and psycopg_pool report what fails beneath the callers (a refused connection, a broken one
-# discarded) on this logger, at the WARNING level psycopg sets; configure() sends it to the same places (D-136).
+# discarded) on this logger, at WARNING; configure() sends it to the same places (D-136) and sets that level itself,
+# since psycopg sets it only at import, and only while the level is NOTSET.
 LIBRARY: Final = logging.getLogger("psycopg")
+# uvicorn's own lines (its start and stop, a failed startup's traceback, a request the app failed); uvicorn logs
+# them only to its stderr otherwise (E47-SF-1). Its access log stays off (edge.py).
+UVICORN: Final = logging.getLogger("uvicorn.error")
+ROUTED: Final = (LOGGER, LIBRARY, UVICORN)
+# server.log rotates (Q1-05, D-184): at most LOG_BACKUPS old files of LOG_MAX_BYTES each beside it (proposals).
+LOG_MAX_BYTES: Final = 50 * 1024 * 1024
+LOG_BACKUPS: Final = 5
+# uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3): its INFO line for each WebSocket
+# handshake (the peer's address, path and query, up to 8 KiB) is dropped, as the hub keeps its own per-socket lines at
+# DEBUG (D-119); each of its WARNING messages (a malformed request, an unsupported upgrade) is written at most once in
+# PEER_WARNING_S, with the number held back since (a proposal; C-1a's edge_summary will count them). Its lifecycle
+# lines and ERRORs pass.
+_HANDSHAKE: Final = '%s - "WebSocket '
+PEER_WARNING_S: Final = 60.0
 
 
 class _JsonLines(logging.Formatter):
@@ -64,20 +85,66 @@ class EventLog:
 log: Final = EventLog()
 
 
-def configure(data_dir: Path) -> None:
-    """Send the records of LOGGER and LIBRARY to stdout and data_dir/logs/server.log as JSON lines;
-    main.py calls this once at startup. Calling it again replaces the handlers."""
+class _PrivateLog(RotatingFileHandler):
+    """server.log, and the new file each rollover starts, created for the server's user alone (0600 on POSIX): the lines
+    hold user_ids, addresses and tracebacks (C-1b's security review, finding 5). A file made before keeps its mode;
+    reset_db.sh makes logs/ 700."""
+
+    def _open(self) -> TextIOWrapper:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # the text layer translates
+        return open(os.open(self.baseFilename, flags, 0o600), "a", encoding=self.encoding, errors=self.errors)
+
+
+class PeerLines(logging.Filter):
+    """uvicorn.error's filter: the per-handshake INFO lines dropped, each WARNING message written at most once in
+    PEER_WARNING_S on clock (the next one written carries held_back, the number dropped since). Keyed by the message's
+    format string, of which uvicorn has a handful, so the table stays small."""
+
+    def __init__(self, clock: Clock) -> None:
+        super().__init__()
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._written: dict[str, tuple[float, int]] = {}  # message -> (when last written, how many held back since)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.INFO and str(record.msg).startswith(_HANDSHAKE):
+            return False
+        if record.levelno != logging.WARNING:
+            return True
+        key, now = str(record.msg), self._clock.monotonic()
+        with self._lock:
+            last = self._written.get(key)
+            if last is not None and now - last[0] < PEER_WARNING_S:
+                self._written[key] = (last[0], last[1] + 1)
+                return False
+            self._written[key] = (now, 0)
+        if last is not None and last[1]:
+            record.__dict__["fields"] = {"held_back": last[1]}
+        return True
+
+
+def configure(data_dir: Path, clock: Clock | None = None) -> None:
+    """Send the records of every logger of ROUTED to stdout and data_dir/logs/server.log as JSON lines, the file
+    rotated past LOG_MAX_BYTES and uvicorn's per-peer lines held back on clock (real time unless given); main.py calls
+    this once at startup. Calling it again replaces the handlers and the filter."""
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    for logger in (LOGGER, LIBRARY):
+    for logger in ROUTED:
         for old in logger.handlers[:]:
             logger.removeHandler(old)
             old.close()
+    for old_filter in UVICORN.filters[:]:
+        if isinstance(old_filter, PeerLines):
+            UVICORN.removeFilter(old_filter)
+    UVICORN.addFilter(PeerLines(clock if clock is not None else RealClock()))
     formatter = _JsonLines()
-    for handler in (logging.StreamHandler(sys.stdout), logging.FileHandler(log_dir / "server.log", encoding="utf-8")):
+    file = _PrivateLog(log_dir / "server.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    for handler in (logging.StreamHandler(sys.stdout), file):
         handler.setFormatter(formatter)
-        LOGGER.addHandler(handler)
-        LIBRARY.addHandler(handler)
-    LOGGER.setLevel(logging.INFO)
-    LOGGER.propagate = False
-    LIBRARY.propagate = False
+        for logger in ROUTED:
+            logger.addHandler(handler)
+    for logger in (LOGGER, UVICORN):
+        logger.setLevel(logging.INFO)
+    LIBRARY.setLevel(logging.WARNING)  # the pool's INFO line for every connection it hands out stays out
+    for logger in ROUTED:
+        logger.propagate = False

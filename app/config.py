@@ -9,7 +9,7 @@ decision line in docs/decisions.md.
 import math
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Self, cast
@@ -32,10 +32,11 @@ _VRAM_PART = 2  # the one part of a profile that may be 0
 
 @dataclass(frozen=True)
 class Config:
-    # Proposals, except capacity_profile "s0", which comes from S0.
-    database_url: str = "postgresql://orch_app:orch@localhost:5432/orch"
+    # Proposals, except capacity_profile "s0", which comes from S0. The two URLs hold passwords, so the repr leaves
+    # them out (C-1b's security review, finding 10).
+    database_url: str = field(default="postgresql://orch_app:orch@localhost:5432/orch", repr=False)
     # Tests and scripts only.
-    admin_database_url: str = "postgresql://postgres:postgres@localhost:5432/postgres"
+    admin_database_url: str = field(default="postgresql://postgres:postgres@localhost:5432/postgres", repr=False)
     data_dir: Path = Path("./data")
     sandbox_backend: str = "docker"  # "fake" in tests
     sandbox_image: str = "judge-c:1"
