@@ -19,6 +19,7 @@ from websockets.typing import Origin
 
 from app.common.clock import RealClock
 from app.config import Config
+from app.edge import uvicorn_config
 from app.e4_monitoring import hub as hub_module
 from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import Auth
@@ -40,9 +41,7 @@ def served(db, config: Config) -> Iterator[tuple[FastAPI, str]]:
     clock = RealClock()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     install(app, config, clock, auth=Auth(config, clock, dummy_hash=CHEAP_DUMMY, check=Checks()))
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="on",
-                                           ws_max_size=8192,  # section 21's frame cap, as C-1 runs it
-                                           ws_per_message_deflate=False))  # no zlib state a socket (D-240), as C-1
+    server = uvicorn.Server(uvicorn_config(app, host="127.0.0.1", port=0))  # as main() runs it (C-1b)
     thread = threading.Thread(target=server.run, name="uvicorn", daemon=True)
     thread.start()
     until(lambda: server.started, 15)

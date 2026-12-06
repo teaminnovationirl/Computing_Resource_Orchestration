@@ -115,12 +115,13 @@ def open_pool(dsn: str, min_size: int, max_size: int, *, timeout_s: float = 30.0
     return pool
 
 
-def init_pool(dsn: str, min_size: int, max_size: int) -> None:
-    """Open the process's pool (D-49), the one tx() uses unless it is given another."""
+def init_pool(dsn: str, min_size: int, max_size: int, *, options: str | None = None) -> None:
+    """Open the process's pool (D-49), the one tx() uses unless it is given another; options as open_pool()'s (main.py
+    sets the main pool's timeouts with them, C-1b)."""
     global _pool
     if _pool is not None:
         raise RuntimeError("init_pool(): a pool is already open; call close_pool() first")
-    _pool = open_pool(dsn, min_size, max_size)
+    _pool = open_pool(dsn, min_size, max_size, options=options)
 
 
 def close_pool() -> None:

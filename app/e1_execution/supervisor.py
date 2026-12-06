@@ -306,15 +306,25 @@ class Supervisor:
         except Exception:  # noqa: BLE001 (the database is down too: alerted above, left to the reconciliation)
             log.exception("dispatch_cleanup_failed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id)
 
-    def abandon(self) -> None:
+    def abandon(self, timeout_s: float | None = None) -> bool:
         """stop() takes the attempt over (message 9): no sandbox is started and no worker launched from now on, the
-        worker is killed, and the thread ends without writing anything."""
-        with self._phase:
+        worker is killed, and the thread ends without writing anything. True. With timeout_s (shutdown()'s bound),
+        a sandbox start or a worker launch in progress is waited for that many real seconds at most (E1-3's docker
+        run can take until its CLI's timeout): past them the flag is set all the same and False returned. The start
+        then finishes and the thread launches nothing after it, but it may commit the job's running first; a worker
+        whose launch was in progress runs on. Either is left as a crash leaves it, for the reconciliation."""
+        if not self._phase.acquire(timeout=-1 if timeout_s is None else timeout_s):
+            self._abandoned = True  # read by the thread at its next step
+            return False
+        try:
             self._abandoned = True
             worker = self._worker
+        finally:
+            self._phase.release()
         if worker is not None:
             worker.kill()
             worker.channel.arrived.set()
+        return True
 
     def join_worker(self, timeout_s: float) -> bool:
         """For stop(), once the sandbox is gone: the worker has ended (a thread worker ends after its command
@@ -326,6 +336,10 @@ class Supervisor:
 
     def _main(self) -> None:
         try:
+            with self._phase:
+                abandoned = self._abandoned
+            if abandoned:  # shutdown() or stop() came before dispatch() started this thread: it begins nothing, no
+                return     # folder and no query; the open attempt is the reconciliation's or stop()'s
             self._attempt()
         except Exception as fault:  # noqa: BLE001 (a fault: logged with its traceback, alerted, and handed on by _abort)
             log.exception("supervisor_failed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id)

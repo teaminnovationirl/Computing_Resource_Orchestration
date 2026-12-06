@@ -11,7 +11,6 @@ Never run two test sessions against one server at once: both rebuild these datab
 from __future__ import annotations
 
 import contextlib
-import logging
 import secrets
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -25,9 +24,9 @@ from psycopg.conninfo import make_conninfo
 
 from app.common import ports
 from app.common.db import close_pool, init_pool
-from app.common.logging import LIBRARY, LOGGER, configure
+from app.common.logging import configure
 from app.config import Config
-from tests.helpers import TempDb
+from tests.helpers import TempDb, reset_logging
 from tests.stubs import install_stubs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -197,9 +196,4 @@ def json_log(tmp_path: Path) -> Iterator[Path]:
     """Logging as main.py configures it, into tmp_path/logs/server.log; undone afterwards."""
     configure(tmp_path)
     yield tmp_path / "logs" / "server.log"
-    for logger in (LOGGER, LIBRARY):
-        for handler in logger.handlers[:]:
-            logger.removeHandler(handler)
-            handler.close()
-        logger.propagate = True
-    LOGGER.setLevel(logging.NOTSET)
+    reset_logging()

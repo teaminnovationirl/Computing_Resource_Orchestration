@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import secrets
 import stat
 import sys
@@ -27,6 +28,7 @@ from psycopg import errors
 
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
+from app.common.logging import LIBRARY, ROUTED, PeerLines
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
@@ -310,6 +312,20 @@ def lose_commit_ack(monkeypatch: pytest.MonkeyPatch, module: ModuleType, *failur
             raise failure
 
     monkeypatch.setattr(module, "tx", ack_lost)
+
+
+def reset_logging() -> None:
+    """Undo app.common.logging.configure(): every logger it routes back to the standard tree, its handlers closed
+    (a later test's caplog sees records again, and the file of a temporary DATA_DIR is let go), at its level before:
+    NOTSET, and psycopg's WARNING, which psycopg sets only at import."""
+    for logger in ROUTED:
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
+        for peer_filter in [entry for entry in logger.filters if isinstance(entry, PeerLines)]:
+            logger.removeFilter(peer_filter)
+        logger.propagate = True
+        logger.setLevel(logging.WARNING if logger is LIBRARY else logging.NOTSET)
 
 
 def logged(path: Path, event: str) -> list[dict[str, Any]]:

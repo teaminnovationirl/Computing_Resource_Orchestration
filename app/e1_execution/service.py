@@ -20,6 +20,7 @@ from app.e1_execution.sandbox import SandboxRunner
 from app.e1_execution.supervisor import WORKER_JOIN_S, Context, StartBreaker, Supervisor, stop_and_confirm
 
 SUPERVISOR_JOIN_S: Final = 5.0  # real seconds: an abandoned supervisor's thread ends at its next look
+_REAL: Final = RealClock()  # shutdown()'s wait bounds threads and processes, in real time whatever the clock
 
 
 class E1Service:
@@ -27,20 +28,30 @@ class E1Service:
 
     def __init__(self, config: Config, runner: SandboxRunner, launcher: Launcher, clock: Clock | None = None) -> None:
         self._clock: Clock = clock if clock is not None else RealClock()
-        self._lock = threading.Lock()  # guards the registry only; nothing else is done while it is held
+        self._lock = threading.Lock()  # guards the registry and _closed only; nothing else is done while it is held
         self._supervisors: dict[int, Supervisor] = {}
+        self._closed = False
         files = Files(config.data_dir, max_inputs=config.run_max_inputs, max_input_bytes=config.stdin_max_bytes)
         self._ctx = Context(config, runner, launcher, self._clock, files, StartBreaker(self._clock), self._forget)
 
     def dispatch(self, job_id: int, allocation_id: int, limits: Limits, file_ref: str) -> int:
         """Message 5 (plan 9.7): the job's next attempt, numbered 1 to 3, is inserted and handed to a supervisor
         thread, and dispatch() returns its attempt_id at once: it runs on E2's admission thread, right after
-        allocate()'s COMMIT (D-72). RuntimeError inside a transaction; a database error (a fourth attempt, a second
-        open one) raises with nothing started. Whatever happens to the attempt later, the supervisor ends it."""
+        allocate()'s COMMIT (D-72). RuntimeError inside a transaction, and after shutdown(): with nothing written when
+        shutdown() came first, with the attempt inserted, open and not started when it came during the insert. Either
+        way the job stays allocated for the next start's reconciliation, which closes the attempt. A shutdown() after
+        the registry's insert abandons the supervisor before its thread starts, and the thread then ends at once. A
+        database error (a fourth attempt, a second open one) raises with nothing started. Whatever happens to the
+        attempt later, the supervisor ends it."""
         assert_outside_tx("e1.dispatch")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"job {job_id}: E1 is shut down")
         attempt_id, attempt_no = retrying(partial(_insert_attempt, job_id))
         supervisor = Supervisor(self._ctx, job_id, attempt_id, attempt_no, limits, file_ref)
         with self._lock:
+            if self._closed:  # shutdown() came while the attempt was inserted: it starts no supervisor
+                raise RuntimeError(f"job {job_id}: E1 is shut down")
             self._supervisors[job_id] = supervisor
         try:
             supervisor.start()
@@ -85,6 +96,32 @@ class E1Service:
         """The jobs whose supervisor still runs: each attempt's entry goes when its supervisor ends (D-157)."""
         with self._lock:
             return sorted(self._supervisors)
+
+    def shutdown(self, timeout_s: float) -> bool:
+        """Plan 12.1, at the server's stop, once admission and recovery have stopped: dispatch() refuses from now on,
+        and every supervisor is abandoned as stop() abandons one (no sandbox started and no worker launched after
+        this, its worker killed, nothing written); then the supervisors' threads and their workers are waited for,
+        timeout_s real seconds in all. No sandbox is stopped and no attempt closed: containers keep running, and the
+        next start's reconciliation (plan 10.7) stops them and recovers their jobs. A child process ends at its kill;
+        a thread worker beside FakeRunner ends only once its sandbox stops, so it can outlast the wait. The registry
+        is empty afterwards (D-157). The bound covers the abandons too: one waits for a sandbox start in progress only
+        within it (Supervisor.abandon()). True when every thread and worker ended in time; otherwise one WARNING line,
+        e1_shutdown_timeout, names the jobs: still starting when the bound passed, threads not ended, workers not
+        ended."""
+        deadline = _REAL.monotonic() + timeout_s
+        with self._lock:
+            self._closed = True
+            supervisors = list(self._supervisors.values())
+            self._supervisors.clear()
+        starting = [s.job_id for s in supervisors if not s.abandon(max(0.0, deadline - _REAL.monotonic()))]
+        threads = [s.job_id for s in supervisors if not s.join(max(0.0, deadline - _REAL.monotonic()))]
+        workers = [s.job_id for s in supervisors if not s.join_worker(max(0.0, deadline - _REAL.monotonic()))]
+        if starting or threads or workers:
+            log.warning("e1_shutdown_timeout", engine="E1", timeout_s=timeout_s, starting=starting, supervisors=threads,
+                        workers=workers)
+            return False
+        log.info("e1_shutdown", engine="E1", abandoned=[s.job_id for s in supervisors])
+        return True
 
     def _forget(self, supervisor: Supervisor) -> None:
         with self._lock:
