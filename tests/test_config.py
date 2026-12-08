@@ -50,6 +50,11 @@ TABLE_3_3 = {
     "EXEC_ALLOWANCE_S": 0.5,
     "RUN_MAX_INPUTS": 5,
     "STDIN_MAX_BYTES": 1048576,
+    # E1-3's design 13 (D-272): the capacity of a Docker machine, less these headrooms
+    "ENGINE_HEADROOM_MILLICORES": 1000,
+    "ENGINE_HEADROOM_MIB": 1024,
+    "HOST_HEADROOM_MILLICORES": 1000,
+    "HOST_HEADROOM_MIB": 2048,
 }
 
 
@@ -132,11 +137,22 @@ def test_config_is_frozen():
         ("ML_PROFILE_GPU", "2000,8192,-1,1800"),
         ("JUDGE_CPU_MILLICORES", "0"),
         ("RUN_MAX_INPUTS", "0"),
+        ("HOST_HEADROOM_MIB", "-1"),
+        ("ENGINE_HEADROOM_MILLICORES", "1.5"),
     ],
 )
 def test_bad_value_is_rejected_naming_the_variable(name, raw):
     with pytest.raises(ValueError, match=name):
         Config.from_env({name: raw})
+
+
+def test_a_headroom_may_be_zero():
+    """A machine that runs nothing else may give the jobs everything (E1-3's design 13): 0 is a headroom, where every
+    other number must be above 0."""
+    config = Config.from_env({name: "0" for name in ("ENGINE_HEADROOM_MILLICORES", "ENGINE_HEADROOM_MIB",
+                                                     "HOST_HEADROOM_MILLICORES", "HOST_HEADROOM_MIB")})
+    assert (config.engine_headroom_millicores, config.engine_headroom_mib, config.host_headroom_millicores,
+            config.host_headroom_mib) == (0, 0, 0, 0)
 
 
 def test_the_repr_holds_no_database_password():

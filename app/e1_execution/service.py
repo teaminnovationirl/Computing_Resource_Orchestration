@@ -4,6 +4,7 @@ SubprocessLauncher.
 """
 from __future__ import annotations
 
+import re
 import threading
 from functools import partial
 from typing import Final
@@ -20,6 +21,7 @@ from app.e1_execution.sandbox import SandboxRunner
 from app.e1_execution.supervisor import WORKER_JOIN_S, Context, StartBreaker, Supervisor, stop_and_confirm
 
 SUPERVISOR_JOIN_S: Final = 5.0  # real seconds: an abandoned supervisor's thread ends at its next look
+_SANDBOX_NAME: Final = re.compile(r"job-([0-9]{1,18})-a[0-9]{1,3}")  # Supervisor.name: the job's id, then the attempt
 _REAL: Final = RealClock()  # shutdown()'s wait bounds threads and processes, in real time whatever the clock
 
 
@@ -69,7 +71,9 @@ class E1Service:
         (plan 10.6). The job's supervisor, if one runs, is abandoned and its worker killed; every sandbox of the job
         is stopped and removed, and StopNotConfirmed is raised, with nothing written, unless none is left. Then the
         open attempt closes as worker_lost (not_started when it never started), and its folder goes after that
-        COMMIT: a lost attempt has no result. The payload stays: the job may be requeued (D-199)."""
+        COMMIT: a lost attempt has no result. The payload stays: the job may be requeued (D-199). Since no result is
+        kept, the sandboxes are killed at once, with no grace (E1-3's design 6, D-251 item 5, D-252 c); a supervisor's
+        own stop at a deadline keeps STOP_GRACE_S."""
         assert_outside_tx("e1.stop")
         with self._lock:
             supervisor = self._supervisors.pop(job_id, None)
@@ -77,14 +81,38 @@ class E1Service:
             supervisor.abandon()
             if not supervisor.join(SUPERVISOR_JOIN_S):
                 log.warning("supervisor_not_ended", engine="E1", job_id=job_id)
-        config = self._ctx.config
-        stop_and_confirm(self._ctx.runner, self._clock, job_id, config.stop_grace_s, config.stop_confirm_timeout_s)
+        stop_and_confirm(self._ctx.runner, self._clock, job_id, 0.0, self._ctx.config.stop_confirm_timeout_s)
         if supervisor is not None and not supervisor.join_worker(WORKER_JOIN_S):
             log.warning("worker_not_joined", engine="E1", job_id=job_id)
         closed = retrying(partial(_close_open_attempts, job_id))
         for attempt_no, attempt_id in closed:
             self._ctx.files.remove_run(job_id, attempt_no, attempt_id)
         log.info("stop", engine="E1", job_id=job_id, closed=[attempt_no for attempt_no, _ in closed])
+
+    def remove_leftovers(self) -> list[str]:
+        """Plan 10.7's container row (D-244), E1-3's design 7: at startup, after the reconciliation and before E2's
+        rebuild, every sandbox of this server whose job is not allocated or running is stopped at once and removed,
+        and sandboxes_removed names them; returns them. The reconciliation's recover() has already stopped the
+        sandboxes of the jobs it recovered, and those it could not finish stay allocated or running: theirs to stop.
+        A name that is not job-<job_id>-a<attempt_no> was not made here: it is left, and sandbox_unknown names it.
+        SandboxError when the runner cannot list, stop or remove: main refuses the start."""
+        assert_outside_tx("e1.remove_leftovers")
+        runner = self._ctx.runner
+        names = runner.list_sandboxes()
+        owners = {name: int(found[1]) for name in names if (found := _SANDBOX_NAME.fullmatch(name))}
+        unknown = [name for name in names if name not in owners]
+        if unknown:
+            log.warning("sandbox_unknown", engine="E1", names=unknown)
+        if not owners:
+            return []
+        live = set(retrying(partial(_live_jobs, sorted(set(owners.values())))))
+        leftovers = [name for name, job_id in owners.items() if job_id not in live]
+        for name in leftovers:
+            runner.stop(name, 0.0)
+            runner.remove(name)
+        if leftovers:
+            log.info("sandboxes_removed", engine="E1", names=leftovers)
+        return leftovers
 
     def cancel(self, job_id: int, by: str) -> None:
         """FR-10, built by X-1 (PRODUCT_SPEC section 9 row 15). Until then a job that has left the queue cannot be
@@ -139,6 +167,14 @@ def _insert_attempt(job_id: int) -> tuple[int, int]:
             raise RuntimeError(f"job {job_id}: the attempt was not inserted")
         attempt_id: int = inserted[0]
     return attempt_id, attempt_no
+
+
+def _live_jobs(job_ids: list[int]) -> list[int]:
+    """The jobs among job_ids that are allocated or running."""
+    with tx("E1") as t:
+        rows = t.execute("SELECT job_id FROM jobs WHERE job_id = ANY(%s) AND state IN ('allocated', 'running')",
+                         (job_ids,)).fetchall()
+    return [job_id for (job_id,) in rows]
 
 
 def _close_open_attempts(job_id: int) -> list[tuple[int, int]]:

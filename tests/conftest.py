@@ -26,6 +26,8 @@ from app.common import ports
 from app.common.db import close_pool, init_pool
 from app.common.logging import configure
 from app.config import Config
+from app.e1_execution.docker_runner import DockerRunner
+from app.e1_execution.sandbox import SandboxError
 from tests.helpers import TempDb, reset_logging
 from tests.stubs import install_stubs
 
@@ -189,6 +191,16 @@ def owner_tx(urls: Urls) -> Iterator[OpenTx]:
 def app_tx(urls: Urls) -> Iterator[OpenTx]:
     """A transaction as orch_app, rolled back after the test; switch engines with tx.role()."""
     yield from _open_tx(urls.app)
+
+
+@pytest.fixture(scope="session")
+def docker_ready(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Docker answers with cgroup v2 and judge-c:1 is built; else every docker test fails, never skips, with the fix.
+    For the docker-marked tests of tests/e1 and tests/system (E1-3a)."""
+    try:
+        DockerRunner(Config(data_dir=tmp_path_factory.mktemp("docker-check"))).check()
+    except SandboxError as error:
+        pytest.fail(f"the docker tests need Docker and the judge image: {error}", pytrace=False)
 
 
 @pytest.fixture

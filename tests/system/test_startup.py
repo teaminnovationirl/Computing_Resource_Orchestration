@@ -16,7 +16,10 @@ import pytest
 
 import app.main as main_module
 from app.common import db as db_module
+from app.common.clock import Clock
 from app.config import Config
+from app.e1_execution.fake_runner import FakeRunner
+from app.e1_execution.service import E1Service
 from app.e2_scheduling.loop import AdmissionLoop
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring import recovery as recovery_module
@@ -30,7 +33,9 @@ from tests.system.support import (SLEEP_C, STUDENT, STUDENT_PASSWORD, Served, St
 pytestmark = pytest.mark.system
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
 STARTED = ["data_dir", "data_dir_lock", "logging", "open_files", "pool", "schema", "instance_lock", "runner", "liveness",
-           "engines", "hub", "reconcile", "rebuild", "loops"]
+           "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops"]
+# On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
+STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
 STOPPED = ["admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool", "data_dir_lock"]
 
 Serve = Callable[..., Served]
@@ -145,13 +150,60 @@ def test_a_second_server_on_one_data_dir_is_refused(serve: Serve, sysdb: SysDb, 
     settled_invariants(sysdb.app_url)
 
 
-def test_docker_is_refused_until_e1_3(serve: Serve, config: Config, sysdb: SysDb, data_dir: Path):
+def test_a_docker_that_cannot_run_the_sandboxes_is_refused(serve: Serve, config: Config, sysdb: SysDb, data_dir: Path):
+    """E1-3's design 7: the runner step refuses the start, naming the fix, before anything of E1 runs."""
     with pytest.raises(StartFailed):
-        serve(dataclasses.replace(config, sandbox_backend="docker"))
+        serve(dataclasses.replace(config, sandbox_backend="docker", sandbox_image="Not An Image"))
     [refused] = logged(server_log(data_dir), "sandbox_unavailable")
-    assert "E1-3" in refused["reason"]
+    assert refused["step"] == "runner" and "'Not An Image' is no image name" in refused["reason"]
     assert undone(data_dir) == ["instance_lock", "pool", "data_dir_lock"]
     assert lock_free(sysdb.app_url) and db_module._pool is None
+    settled_invariants(sysdb.app_url)
+
+
+class Docked(FakeRunner):
+    """DockerRunner as main builds it, on FakeRunner: Docker answers, and docker info describes 8 CPUs and 16 GiB."""
+    info: dict[str, Any] = {"NCPU": 8, "MemTotal": 16 << 30, "CgroupVersion": "2"}
+
+    def __init__(self, config: Config, clock: Clock) -> None:
+        super().__init__(clock)
+
+    def check(self) -> dict[str, Any]:
+        return dict(self.info)
+
+
+def test_on_docker_the_capacity_is_set_after_the_sandboxes_and_before_the_rebuild(serve: Serve, config: Config,
+                                                                                   sysdb: SysDb, data_dir: Path,
+                                                                                   monkeypatch: pytest.MonkeyPatch):
+    """Design 13: the seed's S0 becomes docker info's machine less the headrooms, after the reconciliation and the
+    sandboxes step and before E2's rebuild and the loops, in one capacity_applied line; the GPUs go with GPU_MODE none.
+    8 CPUs: 8,000 less 2,000. 16 GiB: 16,384 MiB less 1,024, and less 2,048 more if Docker shared this OS."""
+    monkeypatch.setattr(main_module, "DockerRunner", Docked)
+    served = serve(dataclasses.replace(config, sandbox_backend="docker"))
+    log = server_log(data_dir)
+    [started] = logged(log, "server_started")
+    assert list(started["steps"]) == STARTED_DOCKER
+    [applied] = logged(log, "capacity_applied")
+    ram = 16384 - 1024 - (2048 if applied["shared"] else 0)
+    assert [(row["kind"], row["total"]) for row in applied["rows"]] == [("cpu", 6000), ("ram", ram)]
+    served.stop()
+    settled_invariants(sysdb.app_url)
+
+
+def test_a_docker_machine_too_small_for_one_judge_job_is_refused(serve: Serve, config: Config, sysdb: SysDb,
+                                                                 data_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    """Design 13: a total of 0 or less refuses the start at the capacity step, which then undoes every step before it;
+    the seed's capacity stays as it was."""
+    monkeypatch.setattr(main_module, "DockerRunner", Docked)
+    monkeypatch.setattr(Docked, "info", {"NCPU": 2, "MemTotal": 16 << 30, "CgroupVersion": "2"})
+    with pytest.raises(StartFailed):
+        serve(dataclasses.replace(config, sandbox_backend="docker"))
+    [refused] = logged(server_log(data_dir), "capacity_refused")
+    assert refused["step"] == "capacity" and refused["reason"].startswith("cpu total 0 millicores")
+    assert undone(data_dir) == ["recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool", "data_dir_lock"]
+    with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
+        assert conn.execute("SELECT kind, total FROM resources ORDER BY resource_id").fetchall() == [
+            ("cpu", 32000), ("ram", 131072), ("gpu", 16384), ("gpu", 16384)]
     settled_invariants(sysdb.app_url)
 
 
@@ -194,8 +246,9 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
                             ("liveness_pool", "open_liveness_pool"), ("install", "install")):
         monkeypatch.setattr(main_module, attribute, record(name, getattr(main_module, attribute)))
     monkeypatch.setattr(main_module, "reconcile", held_reconcile)
-    for name, owner in (("hub", Hub), ("rebuild", E2Service), ("admission", AdmissionLoop), ("sweep", LivenessSweep)):
-        attribute = "rebuild" if owner is E2Service else "start"
+    for name, owner, attribute in (("hub", Hub, "start"), ("sandboxes", E1Service, "remove_leftovers"),
+                                   ("rebuild", E2Service, "rebuild"), ("admission", AdmissionLoop, "start"),
+                                   ("sweep", LivenessSweep, "start")):
         monkeypatch.setattr(owner, attribute, record(name, getattr(owner, attribute)))
     port = free_port()
     served = serve(start=False, port=port)
@@ -206,8 +259,8 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     release.set()
     wait_for(lambda: served.server.started, 60, "the end of the startup")
     socket.create_connection(("127.0.0.1", port), timeout=10).close()
-    assert calls == ["pool", "schema", "instance_lock", "liveness_pool", "install", "hub", "reconcile", "rebuild",
-                     "admission", "sweep"]
+    assert calls == ["pool", "schema", "instance_lock", "liveness_pool", "install", "hub", "reconcile", "sandboxes",
+                     "rebuild", "admission", "sweep"]
     [started] = logged(server_log(data_dir), "server_started")
     assert list(started["steps"]) == STARTED
     unchecked = logged(server_log(data_dir), "data_dir_owner_unchecked")

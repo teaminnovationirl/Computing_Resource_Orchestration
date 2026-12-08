@@ -37,6 +37,12 @@ class ExecResult:
 
 
 class SandboxRunner(Protocol):
+    @property
+    def runs_ml(self) -> bool:
+        """Whether a python_ml job can run here (design 9 of E1-3's plan, D-268): FakeRunner's True; DockerRunner's
+        False until slice E1-3b builds the ML image, and the supervisor ends such a job before start."""
+        ...
+
     def start(self, spec: SandboxSpec) -> None:
         """Sandbox up, limits applied, idle. SandboxError when the name is taken or a folder is missing."""
         ...
@@ -52,9 +58,11 @@ class SandboxRunner(Protocol):
         caller's own; a file that cannot be read is its OSError.
 
         SandboxError when the sandbox is not running, or when stop() or remove() ended the command: what we cut
-        has no result, so it can never become a verdict. A sandbox that ends during the command without either
-        is the program's doing (it may kill every process of its user), and that is its result, a non-zero exit
-        code: a program must not be able to turn its verdict into a failure of the server."""
+        has no result, so it can never become a verdict. On FakeRunner a sandbox that ends during the command
+        without either is the program's doing (it may kill every process of its user), and that is its result, a
+        non-zero exit code: a program must not be able to turn its verdict into a failure of the server. On
+        DockerRunner a program cannot end its sandbox (the idle processes are another user's), so a container that
+        ends during the command was ended by Docker itself: SandboxError (E1-3's design 4)."""
         ...
 
     def stop(self, name: str, grace_s: float) -> None:

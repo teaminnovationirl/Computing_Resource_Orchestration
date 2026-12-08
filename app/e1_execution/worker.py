@@ -29,6 +29,7 @@ from typing import BinaryIO, Final, Literal, TypeGuard, cast, get_args
 
 from app.common.clock import Clock, RealClock
 from app.config import Config
+from app.e1_execution.docker_runner import DockerRunner
 from app.e1_execution.files import RunFolder
 from app.e1_execution.judge import OutOfMemory, Program
 from app.e1_execution.sandbox import ExecResult, SandboxError, SandboxRunner
@@ -248,10 +249,10 @@ def stream_emit(out: BinaryIO) -> Emit:
 
 
 def make_runner(config: Config) -> SandboxRunner:
-    """The runner of a worker that runs as a child process: E1-3's DockerRunner. FakeRunner keeps its sandboxes in
-    the server's process, where SANDBOX_BACKEND=fake runs the worker as a thread instead."""
-    raise SandboxError(f"SANDBOX_BACKEND={config.sandbox_backend}: a worker child process needs the Docker runner "
-                       "of E1-3; with fake the worker runs as a thread of the server")
+    """The runner of a worker that runs as a child process: DockerRunner, on the DATA_DIR and SANDBOX_IMAGE the server
+    handed it (worker_env(), design 7). FakeRunner keeps its sandboxes in the server's process, where
+    SANDBOX_BACKEND=fake runs the worker as a thread instead."""
+    return DockerRunner(config)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

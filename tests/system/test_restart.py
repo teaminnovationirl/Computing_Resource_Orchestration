@@ -12,7 +12,6 @@ rows of the table."""
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -30,14 +29,13 @@ from app.e1_execution.fake_runner import FakeRunner
 from app.e4_monitoring.state import transition
 from tests.e4.support import make_accounts, session_for
 from tests.helpers import ROOT, logged
-from tests.system.support import (ECHO_C, SLEEP_C, Served, SysDb, finished, pool_on, settled_invariants, state_of,
-                                  submit, submitted, wait_for)
+from tests.system.support import (ECHO_C, SLEEP_C, Served, SysDb, advisory_locks, finished, pool_on, served_port,
+                                  settled_invariants, state_of, submit, submitted, wait_for)
 
 pytestmark = [pytest.mark.system, pytest.mark.slow]
 LOST_AT_RESTART: Final = [("failed", "E4", "worker lost at restart"), ("released", "E3", "release committed"),
                           ("queued", "E2", "requeue 1 of 2")]
 PLANTED: Final = "test: the crash came before E3's allocation"
-RUNNING: Final = re.compile(r"Uvicorn running on http://127\.0\.0\.1:(\d+)")
 
 
 def cut_cpu(owner_url: str) -> None:
@@ -148,30 +146,6 @@ def test_a_graceful_stop_then_a_restart_reconciles_each_job_and_restores_the_que
         assert moves(jobs[3])[1:3] == [("admitted", "E2", PLANTED), ("queued", "E4", "reconcile: restart")]
     assert logged(log, "reconcile_done")[-1]["admitted"] == 1
     check_the_restart(sysdb, log, jobs, restarted_at)
-
-
-def served_port(log: Path, child: subprocess.Popen[bytes]) -> int:
-    """The port the child server bound, from uvicorn's line in server.log."""
-    found: list[int] = []
-
-    def up() -> bool:
-        assert child.poll() is None, f"the server exited with {child.returncode}"
-        match = RUNNING.search(log.read_text(encoding="utf-8")) if log.is_file() else None
-        if match is not None:
-            found.append(int(match.group(1)))
-        return bool(found)
-
-    wait_for(up, 60, "the child server's startup")
-    return found[0]
-
-
-def advisory_locks(sysdb: SysDb) -> int:
-    with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
-        row = conn.execute("SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
-                           "WHERE l.locktype = 'advisory' AND d.datname = %s", (sysdb.name,)).fetchone()
-    assert row is not None
-    count: int = row[0]
-    return count
 
 
 def test_a_killed_server_restarted_on_its_database_reconciles_each_job_and_restores_the_queue(

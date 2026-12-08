@@ -9,7 +9,7 @@ pythonpath = ["."]
 # the sandbox tests, because a -m on the command line replaces this one.
 addopts = ["--strict-markers", "-m", "not docker", "--tb=short"]
 markers = [
-    "docker: needs Docker Engine on Linux with cgroup v2",
+    "docker: needs a Docker engine with cgroup v2 and the judge image (Docker Desktop's WSL2 engine on Windows, or Linux)",
     "slow: real waits over 5 s",
     "system: end-to-end tests in tests/system",
 ]

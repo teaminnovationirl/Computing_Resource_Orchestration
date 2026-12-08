@@ -59,7 +59,8 @@ BREAKER_WINDOW_S: Final = 60.0
 SANDBOX_FAILING: Final = "sandbox failing"
 START_FAILED: Final = "sandbox failed to start"  # D-06
 PREPARE_FAILED: Final = "the job's files could not be prepared"
-ARCHIVE_LATER: Final = "python_ml archives run from E1-3 on"  # the owner's move of payload.zip to E1-3
+ARCHIVE_LATER: Final = "python_ml archives run from E1-3b on"  # the owner's move of payload.zip to E1-3 (D-262)
+ML_LATER: Final = "python_ml jobs run from slice E1-3b on, in the ML image"  # a runner without ML (D-268)
 SERVER_FAILED: Final = "the server failed to run the job"  # a fault that is no database error (D-219, D-223)
 RELEASE_TRIES: Final = 3
 RELEASE_RETRY_S: Final = 1.0
@@ -244,8 +245,12 @@ class _Outcome:
     rows: tuple[CaseResult, ...] = ()
 
 
-class _ArchiveLater(Exception):
-    """A python_ml payload.zip, which runs from E1-3 on."""
+class _Later(Exception):
+    """A python_ml job that runs from slice E1-3b on (D-262, D-268): it ends before start with reason, uncounted."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class Supervisor:
@@ -443,8 +448,8 @@ class Supervisor:
             return
         try:
             self._prepare(self._job, self._run)
-        except _ArchiveLater:
-            self._not_run(ARCHIVE_LATER, None, counted=False)
+        except _Later as later:
+            self._not_run(later.reason, None, counted=False)
             return
         except (OSError, ValueError) as exc:  # BadPayload, UnsafePath, a case file missing, the disk
             self._not_run(PREPARE_FAILED, exc, counted=systemic(exc))
@@ -494,7 +499,9 @@ class Supervisor:
         payload = ctx.files.payload(self.file_ref, with_inputs=job.type_code == CODE_RUN)
         self._payload = payload
         if payload.source == ARCHIVE:
-            raise _ArchiveLater
+            raise _Later(ARCHIVE_LATER)
+        if job.type_code == PYTHON_ML and not ctx.runner.runs_ml:
+            raise _Later(ML_LATER)
         steps: tuple[Step, ...] = ()
         if job.type_code == CODE_EVAL:
             if job.time_limit_ms is None or not job.cases:

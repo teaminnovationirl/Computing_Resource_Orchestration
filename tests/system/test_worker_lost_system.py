@@ -14,7 +14,6 @@ from __future__ import annotations
 import dataclasses
 import threading
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 from typing import Final
 
@@ -30,8 +29,8 @@ from app.e4_monitoring.recovery import REASON_LOST
 from tests.e4.workers import end_backend
 from tests.helpers import logged
 from tests.system.support import (LIFECYCLE, OTHER_STUDENT, SLEEP_C, STUDENT, STUDENT_PASSWORD, Kept, Served, SysDb,
-                                  finished, history, login, pool_on, settled_invariants, state_of, submit, submitted,
-                                  wait_for)
+                                  ended_by_losses, finished, history, kill, login, moves, pool_on, settled_invariants,
+                                  started, submit, submitted, wait_for)
 
 pytestmark = [pytest.mark.system, pytest.mark.slow]
 FR_12_MS: Final = (6000, 7000)  # a lost worker is marked after 6 to 7 s of silence
@@ -44,47 +43,6 @@ RUN: Final = [("queued", "E2"), ("admitted", "E2"), ("allocated", "E3"), ("runni
 LOST: Final = [("failed", "E4"), ("released", "E3")]
 NAP_4_C: Final = b"// fake: sleep 4\nint main(void) { return 0; }\n"  # within a Run's 5 s for each input
 KEPT_INPUTS: Final = [b"1\n"] * 4  # 16 s of runs: the worker outlives its four failed beats
-
-
-def started(launcher: Kept, job_id: int, attempt_no: int) -> int:
-    """Waits until attempt attempt_no of the job runs: its worker launched, the job running and the attempt's liveness
-    row alive. Returns the attempt's id."""
-
-    def alive() -> bool:
-        if (job_id, attempt_no) not in launcher.workers or state_of(job_id) != "running":
-            return False
-        with tx("E4") as t:
-            row = t.execute("SELECT w.status::text FROM attempts a JOIN worker_liveness w ON w.attempt_id = a.attempt_id "
-                            "WHERE a.job_id = %s AND a.attempt_no = %s", (job_id, attempt_no)).fetchone()
-        return row is not None and row[0] == "alive"
-
-    wait_for(alive, STARTED_S, f"attempt {attempt_no} of job {job_id} running")
-    with tx("E4") as t:
-        row = t.execute("SELECT attempt_id FROM attempts WHERE job_id = %s AND attempt_no = %s",
-                        (job_id, attempt_no)).fetchone()
-    assert row is not None
-    attempt_id: int = row[0]
-    return attempt_id
-
-
-def kill(launcher: Kept, job_id: int, attempt_no: int) -> int:
-    """Kills attempt attempt_no's worker once it runs; returns the attempt's id."""
-    attempt_id = started(launcher, job_id, attempt_no)
-    launcher.workers[job_id, attempt_no].kill()
-    return attempt_id
-
-
-def moves(job_id: int) -> list[tuple[str, str, str, datetime]]:
-    """(to_state, actor, reason, at) of each move of the job."""
-    with tx("E4") as t:
-        rows = t.execute("SELECT to_state::text, actor, reason, at FROM job_state_history WHERE job_id = %s "
-                         "ORDER BY event_id", (job_id,)).fetchall()
-    return [(state, actor, reason, at) for state, actor, reason, at in rows]
-
-
-def ended_by_losses(job_id: int, losses: int) -> bool:
-    states = [state for state, *_ in moves(job_id)]
-    return states.count("failed") == losses and states[-1] == "released"
 
 
 def silence(attempt_id: int) -> tuple[str, float]:

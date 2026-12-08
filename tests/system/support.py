@@ -8,16 +8,20 @@ answers pings and keeps every job_state event it receives.
 from __future__ import annotations
 
 import json
+import re
 import secrets
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
 import httpx
+import psycopg
 import uvicorn
 from websockets.sync.client import ClientConnection, connect
 
@@ -35,11 +39,38 @@ OTHER_STUDENT: Final = "01FE24BCS902"
 STUDENT_PASSWORD: Final = "demo-student"  # noqa: S105 (db/seed.sql's documented demo password)
 ADMIN: Final = "ADM001"
 ADMIN_PASSWORD: Final = "demo-admin"  # noqa: S105 (db/seed.sql's documented demo password)
+RUNNING: Final = re.compile(r"Uvicorn running on http://127\.0\.0\.1:(\d+)")  # uvicorn's line once a server is up
 # FakeRunner programs (its markers): every case's expected output, so Accepted 10/10; the input echoed; a long sleep.
 ACCEPTED_C: Final = b"// fake: print-expected\nint main(void) { return 0; }\n"
 ECHO_C: Final = b"// fake: echo\nint main(void) { return 0; }\n"
 SLEEP_C: Final = b"// fake: sleep 100\nint main(void) { return 0; }\n"
 NAP_C: Final = b"// fake: sleep 3\nint main(void) { return 0; }\n"
+# Real programs for SANDBOX_BACKEND=docker (E1-3a), by the source name a page uploads: problem 12 (the sum of n
+# integers, 64 bits), Accepted 10/10, and an echo of stdin for a Run.
+SUM: Final = {
+    "prog.c": b'#include <stdio.h>\nint main(void) {\n    long long n, x, sum = 0;\n'
+              b'    if (scanf("%lld", &n) != 1) return 1;\n'
+              b'    for (long long i = 0; i < n; i++) { if (scanf("%lld", &x) != 1) return 1; sum += x; }\n'
+              b'    printf("%lld\\n", sum);\n    return 0;\n}\n',
+    "prog.cpp": b"#include <iostream>\nint main() {\n    long long n, x, sum = 0;\n    std::cin >> n;\n"
+                b"    for (long long i = 0; i < n; i++) { std::cin >> x; sum += x; }\n"
+                b'    std::cout << sum << "\\n";\n    return 0;\n}\n',
+    "Main.java": b"import java.util.Scanner;\npublic class Main {\n    public static void main(String[] args) {\n"
+                 b"        Scanner in = new Scanner(System.in);\n        int n = in.nextInt();\n        long sum = 0;\n"
+                 b"        for (int i = 0; i < n; i++) sum += in.nextLong();\n        System.out.println(sum);\n"
+                 b"    }\n}\n",
+    "prog.py": b"import sys\ndata = sys.stdin.read().split()\nn = int(data[0])\n"
+               b"print(sum(int(x) for x in data[1:1 + n]))\n",
+}
+ECHO: Final = {
+    "prog.c": b"#include <stdio.h>\nint main(void) { int c; while ((c = getchar()) != EOF) putchar(c); return 0; }\n",
+    "prog.cpp": b"#include <iostream>\nint main() { char c; while (std::cin.get(c)) std::cout.put(c); return 0; }\n",
+    "Main.java": b"public class Main {\n    public static void main(String[] args) throws Exception {\n"
+                 b"        System.out.write(System.in.readAllBytes());\n        System.out.flush();\n    }\n}\n",
+    "prog.py": b"import sys\nsys.stdout.write(sys.stdin.read())\n",
+}
+# A Run that outlives its input's limit, 5 s for C: the job is still running a while after it starts.
+SLEEPER_C: Final = b"#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n"
 
 
 @dataclass(frozen=True)
@@ -237,6 +268,73 @@ class Kept:
         worker = self._inner.launch(spec)
         self.workers[int(spec.parent.parent.name), int(spec.parent.name.removeprefix("a"))] = worker
         return worker
+
+
+def started(launcher: Kept, job_id: int, attempt_no: int, seconds: float = 30.0) -> int:
+    """Waits until attempt attempt_no of the job runs: its worker launched, the job running and the attempt's liveness
+    row alive. Returns the attempt's id. seconds bounds a failing test; it is never a pause."""
+
+    def alive() -> bool:
+        if (job_id, attempt_no) not in launcher.workers or state_of(job_id) != "running":
+            return False
+        with tx("E4") as t:
+            row = t.execute("SELECT w.status::text FROM attempts a JOIN worker_liveness w ON w.attempt_id = a.attempt_id "
+                            "WHERE a.job_id = %s AND a.attempt_no = %s", (job_id, attempt_no)).fetchone()
+        return row is not None and row[0] == "alive"
+
+    wait_for(alive, seconds, f"attempt {attempt_no} of job {job_id} running")
+    with tx("E4") as t:
+        row = t.execute("SELECT attempt_id FROM attempts WHERE job_id = %s AND attempt_no = %s",
+                        (job_id, attempt_no)).fetchone()
+    assert row is not None
+    attempt_id: int = row[0]
+    return attempt_id
+
+
+def kill(launcher: Kept, job_id: int, attempt_no: int) -> int:
+    """Kills attempt attempt_no's worker once it runs, as a crash would; returns the attempt's id."""
+    attempt_id = started(launcher, job_id, attempt_no)
+    launcher.workers[job_id, attempt_no].kill()
+    return attempt_id
+
+
+def moves(job_id: int) -> list[tuple[str, str, str, datetime]]:
+    """(to_state, actor, reason, at) of each move of the job."""
+    with tx("E4") as t:
+        rows = t.execute("SELECT to_state::text, actor, reason, at FROM job_state_history WHERE job_id = %s "
+                         "ORDER BY event_id", (job_id,)).fetchall()
+    return [(state, actor, reason, at) for state, actor, reason, at in rows]
+
+
+def ended_by_losses(job_id: int, losses: int) -> bool:
+    """The job released after its losses-th failure: its end once its retries are used up."""
+    states = [state for state, *_ in moves(job_id)]
+    return states.count("failed") == losses and states[-1] == "released"
+
+
+def served_port(log: Path, child: subprocess.Popen[bytes]) -> int:
+    """The port a child server (`python -m app.main --port 0`) bound, from uvicorn's line in server.log."""
+    found: list[int] = []
+
+    def up() -> bool:
+        assert child.poll() is None, f"the server exited with {child.returncode}"
+        match = RUNNING.search(log.read_text(encoding="utf-8")) if log.is_file() else None
+        if match is not None:
+            found.append(int(match.group(1)))
+        return bool(found)
+
+    wait_for(up, 60, "the child server's startup")
+    return found[0]
+
+
+def advisory_locks(sysdb: SysDb) -> int:
+    """The advisory locks held on sysdb's database: the instance lock of a server that runs on it."""
+    with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
+        row = conn.execute("SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+                           "WHERE l.locktype = 'advisory' AND d.datname = %s", (sysdb.name,)).fetchone()
+    assert row is not None
+    count: int = row[0]
+    return count
 
 
 def fresh_user_id() -> str:

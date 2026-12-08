@@ -23,6 +23,9 @@ CHOICES: dict[str, tuple[str, ...]] = {
 # At most 2 retries (FR-14, invariant 8): jobs.retry_count holds 0 to 2, so a larger MAX_RETRIES would
 # make every third requeue fail on the CHECK (D-131).
 RETRIES_MAX = 2
+# The numbers that may be 0, every other one must be above it: the retries, and the headrooms of design 13 (D-272).
+ZERO_ALLOWED = frozenset({"max_retries", "engine_headroom_millicores", "engine_headroom_mib",
+                          "host_headroom_millicores", "host_headroom_mib"})
 # The resource profiles of PRODUCT_SPEC section 12 (D-165, D-192), whole numbers separated by commas: a Run's
 # "cpu_millicores,ram_mib", python_ml's "cpu_millicores,ram_mib,vram_mib,time_limit_s". Only vram_mib may be 0.
 PROFILES: dict[str, int] = {"run_profile_c": 2, "run_profile_cpp": 2, "run_profile_java": 2, "run_profile_py": 2,
@@ -85,6 +88,13 @@ class Config:
     # A Run's inputs (section 7, D-163): at most this many, each at most this many bytes (D-96).
     run_max_inputs: int = 5
     stdin_max_bytes: int = 1048576
+    # The capacity of a Docker machine (E1-3's design 13, D-272): docker info's NCPU and MemTotal less what Docker and
+    # the database need, always, and what the OS and the server need: its CPU always, its memory only when Docker
+    # shares the server's OS (a VM's memory is its own). 0 is allowed: a machine that runs nothing else.
+    engine_headroom_millicores: int = 1000
+    engine_headroom_mib: int = 1024
+    host_headroom_millicores: int = 1000
+    host_headroom_mib: int = 2048
 
     def __post_init__(self) -> None:
         for f in fields(self):
@@ -94,9 +104,10 @@ class Config:
                 raise ValueError(f"{name} must be one of {', '.join(allowed)}, got {value!r}")
             if f.type in (int, float):
                 retries = f.name == "max_retries"
-                if (not math.isfinite(value) or value < 0 or (value == 0 and not retries)
+                zero_ok = f.name in ZERO_ALLOWED
+                if (not math.isfinite(value) or value < 0 or (value == 0 and not zero_ok)
                         or (retries and value > RETRIES_MAX)):
-                    rule = f"0 to {RETRIES_MAX}" if retries else "more than 0"
+                    rule = f"0 to {RETRIES_MAX}" if retries else "0 or more" if zero_ok else "more than 0"
                     raise ValueError(f"{name} must be {rule}, got {value!r}")
         _ = self._profiles  # parsed once here, so a bad profile fails at start-up
 

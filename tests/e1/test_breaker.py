@@ -278,12 +278,23 @@ def test_a_pause_that_cannot_be_made_is_alerted_as_such_and_tried_again(rig: Rig
     assert logged(json_log, "admission_pause_failed")[0]["level"] == "ERROR"
 
 
-def test_archives_waiting_for_e1_3_are_no_start_failures(rig: Rig):
+def test_archives_waiting_for_e1_3b_are_no_start_failures(rig: Rig):
     """The payload.zip move: three such jobs end before start, and admission stays open."""
     for _ in range(3):
         job = rig.job("python_ml", "payload.zip")
         rig.run(job)
-        assert rig.reasons(job)[-2][2] == "python_ml archives run from E1-3 on"
+        assert rig.reasons(job)[-2][2] == "python_ml archives run from E1-3b on"
+    assert rig.calls("e2.pause_admission") == []
+
+
+def test_ml_jobs_on_a_runner_without_ml_are_no_start_failures(rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    """Design 9 (D-268): three python_ml jobs on a runner with runs_ml False end before start, and admission stays
+    open."""
+    monkeypatch.setattr(rig.runner, "runs_ml", False)
+    for _ in range(3):
+        job = rig.job("python_ml", "prog.py", text("prog.py", "print 1"))
+        rig.run(job)
+        assert rig.reasons(job)[-2][2] == "python_ml jobs run from slice E1-3b on, in the ML image"
     assert rig.calls("e2.pause_admission") == []
 
 

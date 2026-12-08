@@ -17,12 +17,14 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.routing import Mount
 
+import app.main as main_module
 from app.config import Config
 from app.e1_execution.fake_runner import FakeRunner
-from app.e1_execution.launcher import ThreadLauncher
-from app.common.clock import RealClock
-from app.main import (FOLDERS, NOFILE_NEEDED, STATIC_PATH_MAX, TABLES, DataDirLock, StartRefused, _Steps, _stop,
-                      check_data_dir, check_dsn, create_app, folder_refusal, main, raise_open_files)
+from app.e1_execution.launcher import SubprocessLauncher, ThreadLauncher
+from app.e1_execution.sandbox import SandboxError
+from app.common.clock import Clock, RealClock
+from app.main import (FOLDERS, NOFILE_NEEDED, STATIC_PATH_MAX, TABLES, DataDirLock, StartRefused, _sandbox, _Seams,
+                      _Steps, _stop, check_data_dir, check_dsn, create_app, folder_refusal, main, raise_open_files)
 from tests.helpers import ROOT, logged
 
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
@@ -179,6 +181,53 @@ def test_a_launcher_comes_with_its_runner(tmp_path: Path):
         create_app(Config(data_dir=tmp_path), launcher=ThreadLauncher(FakeRunner(clock), clock))
 
 
+class Answering:
+    """DockerRunner as main builds it, whose check() gives this docker info."""
+
+    def __init__(self, config: Config, clock: Clock) -> None:
+        self.config = config
+
+    def check(self) -> dict[str, Any]:
+        return {"NCPU": 4, "MemTotal": 8 << 30, "CgroupVersion": "2"}
+
+
+class Silent(Answering):
+    def check(self) -> dict[str, Any]:
+        raise SandboxError("Docker does not answer: start Docker Desktop, or the Docker service on Linux")
+
+
+def test_docker_comes_checked_with_its_info_and_the_subprocess_launcher(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """E1-3's design 7: on docker the runner is checked, its docker info kept for the capacity step (design 13), and
+    every worker child handed the server's own DATA_DIR and SANDBOX_IMAGE (worker_env), even for a Config built in
+    code. fake keeps FakeRunner with the thread launcher, and no docker info."""
+    monkeypatch.setattr(main_module, "DockerRunner", Answering)
+    config = Config(data_dir=tmp_path, sandbox_image="judge-c:2")
+    docker = _sandbox(_Seams(config, RealClock(), None, None))
+    assert isinstance(docker.runner, Answering) and docker.runner.config is config
+    assert docker.info == {"NCPU": 4, "MemTotal": 8 << 30, "CgroupVersion": "2"}
+    assert isinstance(docker.launcher, SubprocessLauncher) and docker.launcher._env is not None
+    assert {name: docker.launcher._env[name] for name in ("DATA_DIR", "SANDBOX_IMAGE")} == {
+        "DATA_DIR": str(tmp_path.resolve()), "SANDBOX_IMAGE": "judge-c:2"}
+    fake = _sandbox(_Seams(Config(data_dir=tmp_path, sandbox_backend="fake"), RealClock(), None, None))
+    assert isinstance(fake.runner, FakeRunner) and isinstance(fake.launcher, ThreadLauncher) and fake.info is None
+
+
+def test_a_docker_that_cannot_run_the_sandboxes_refuses_the_start_naming_the_fix(tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch):
+    """Design 7: a setting DockerRunner refuses, and any refusal of its check() (Docker silent, cgroup version 1, the
+    image not built, GPU_MODE=nvidia: test_docker_runner.py covers each), end the start as sandbox_unavailable with
+    the runner's own words, which name the fix."""
+    with pytest.raises(StartRefused) as refused:
+        _sandbox(_Seams(Config(data_dir=tmp_path, sandbox_image="Not An Image"), RealClock(), None, None))
+    assert refused.value.event == "sandbox_unavailable" and "'Not An Image' is no image name" in refused.value.reason
+    monkeypatch.setattr(main_module, "DockerRunner", Silent)
+    with pytest.raises(StartRefused) as refused:
+        _sandbox(_Seams(Config(data_dir=tmp_path), RealClock(), None, None))
+    assert refused.value.event == "sandbox_unavailable"
+    assert refused.value.reason.startswith("Docker does not answer: start Docker Desktop")
+
+
 def test_a_long_static_path_is_refused_before_its_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Catches the static lookup run on a path of any length (C-1b's security review, finding 1): Starlette resolves
     each path with os.path.realpath, which lstats every prefix, so a 64 KiB path costs about 32,000 lstats and 1 GiB
@@ -243,7 +292,7 @@ EVERY_ADDRESS = "0.0.0.0"  # noqa: S104 (only handed to main(), whose Server.run
 @pytest.mark.parametrize(("backend", "host", "refused"), [
     ("fake", EVERY_ADDRESS, True), ("fake", "192.168.1.10", True), ("fake", "::", True), ("fake", "lab-pc", True),
     ("fake", "127.0.0.1", False), ("fake", "127.0.0.2", False), ("fake", "::1", False), ("fake", "localhost", False),
-    ("docker", EVERY_ADDRESS, False),  # main() lets it by; the lifespan refuses docker until E1-3
+    ("docker", EVERY_ADDRESS, False),  # main() lets it by; the lifespan checks Docker (E1-3's design 7)
 ])
 def test_fake_serves_loopback_only(backend: str, host: str, refused: bool, monkeypatch: pytest.MonkeyPatch,
                                    capsys: pytest.CaptureFixture[str]):

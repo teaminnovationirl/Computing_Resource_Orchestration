@@ -7,6 +7,7 @@ approved plan), FR-09 (every case runs after a failed one) and D-142 (the worker
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -16,10 +17,13 @@ import pytest
 
 from app.common.clock import FakeClock
 from app.common.types import Limits
+from app.config import Config
+from app.e1_execution import docker_runner
+from app.e1_execution.docker_runner import DockerRunner, instance_of
 from app.e1_execution.fake_runner import FakeRunner
 from app.e1_execution.files import Files
 from app.e1_execution.sandbox import ExecResult, SandboxSpec
-from app.e1_execution.worker import LINE_MAX_BYTES, BadLine, Line, Plan, Spec, Step, parse_line, run
+from app.e1_execution.worker import LINE_MAX_BYTES, BadLine, Line, Plan, Spec, Step, make_runner, parse_line, run
 from tests.e1.rig import text
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -159,16 +163,26 @@ def test_a_beat_every_heartbeat_s_from_its_own_thread(tmp_path: Path, clock: Fak
     assert [line.t for line in attempt.lines] == ["compiled", "beat", "beat", "ran", "done"]
 
 
-def test_the_child_process_reports_an_error_and_never_loads_the_database(tmp_path: Path):
-    """`python -m app.e1_execution.worker <spec>` as the subprocess launcher starts it: with no Docker runner yet it
-    prints one error line and exits 1; importing the worker loads no psycopg, so a child stays small."""
+def test_make_runner_builds_the_docker_runner_of_the_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Design 8 (D-213 ends): the worker child runs its commands through DockerRunner, on the DATA_DIR and image the
+    server hands it (SubprocessLauncher's env, worker_env())."""
+    monkeypatch.setattr(docker_runner, "find_docker", lambda: "docker")
+    runner = make_runner(Config(data_dir=tmp_path))
+    assert isinstance(runner, DockerRunner)
+    assert runner.instance == instance_of(tmp_path) and not runner.runs_ml
+
+
+def test_the_child_process_reports_a_refused_setting_and_never_loads_the_database(tmp_path: Path):
+    """`python -m app.e1_execution.worker <spec>` as the subprocess launcher starts it: a runner its settings cannot
+    build prints one error line and exits 1; importing the worker loads no psycopg, so a child stays small."""
     spec = tmp_path / "spec.json"
     spec.write_bytes(spec_for(tmp_path, plan="once").encode())
+    env = {**os.environ, "DATA_DIR": str(tmp_path), "SANDBOX_IMAGE": "Not An Image"}
     done = subprocess.run([sys.executable, "-m", "app.e1_execution.worker", str(spec)], capture_output=True,
-                          cwd=ROOT, check=False, timeout=60)
+                          cwd=ROOT, env=env, check=False, timeout=60)
     assert done.returncode == 1
     line = parse_line(done.stdout)
-    assert line.t == "error" and "E1-3" in line.text
+    assert line.t == "error" and "Not An Image" in line.text
     probe = subprocess.run([sys.executable, "-c", "import sys, app.e1_execution.worker; print('psycopg' in sys.modules)"],
                            capture_output=True, cwd=ROOT, check=False, timeout=60)
     assert probe.stdout.strip() == b"False"

@@ -1,10 +1,11 @@
 """Fixtures of the system tests (plan 12.3, slice C-1b): a fresh database copied from orch_template with db/seed.sql
 loaded, a DATA_DIR with its five folders and seed_data's problems, and serve(), which starts the real server on them and
-stops it afterwards. No stub is installed and no pool is opened here: the server's lifespan installs the real engines and
-opens the process's pool itself.
+stops it afterwards; docker_serve() does the same on SANDBOX_BACKEND=docker (E1-3a). No stub is installed and no pool is
+opened here: the server's lifespan installs the real engines and opens the process's pool itself.
 """
 from __future__ import annotations
 
+import dataclasses
 import secrets
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -19,6 +20,7 @@ from app.common import ports
 from app.common.db import close_pool
 from app.config import Config
 from app.main import FOLDERS
+from tests.e1.boxes import Boxes
 from tests.helpers import ROOT, reset_logging
 from tests.system.support import Served, SysDb, copy_problems
 
@@ -79,3 +81,20 @@ def serve(config: Config) -> Iterator[Callable[..., Served]]:
             if served.thread.is_alive():
                 served.stop()
         reset_logging()
+
+
+@pytest.fixture
+def docker_config(docker_ready: None, config: Config, data_dir: Path) -> Iterator[Config]:
+    """The fixture's config on docker (E1-3a): the server builds and checks its DockerRunner and sets the capacity from
+    docker info. Afterwards every container of the test's DATA_DIR, its instance, is removed."""
+    yield dataclasses.replace(config, sandbox_backend="docker")
+    Boxes(data_dir).clean()
+
+
+@pytest.fixture
+def docker_serve(docker_config: Config, serve: Callable[..., Served]) -> Callable[..., Served]:
+    """serve() on docker_config. It sets up after docker_config, so its servers stop before the containers go."""
+    def start(given: Config | None = None, **kwargs: Any) -> Served:
+        return serve(given if given is not None else docker_config, **kwargs)
+
+    return start

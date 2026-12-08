@@ -88,7 +88,8 @@ another engine's internal modules.
 - Real PostgreSQL 16 built from db/schema.sql for anything touching locks,
   triggers or constraints. Never SQLite or mocks for the database.
 - pytest -q runs everything that needs no Docker. pytest -q -m docker needs
-  Linux with cgroup v2 (stat -fc %T /sys/fs/cgroup prints cgroup2fs).
+  a Docker engine with cgroup v2 and the judge image: Docker Desktop's WSL2
+  engine on Windows, or Linux (docker info shows Cgroup Version: 2).
 - Concurrency tests: real threads, separate connections, a Barrier, 100
   repetitions. A flaky test is a race: fix the race, never add a sleep.
 - Every system test ends with assert_invariants() from tests/helpers.py.
@@ -97,8 +98,9 @@ another engine's internal modules.
 docker compose up -d db          # PostgreSQL 16 for development
 ./scripts/reset_db.sh            # roles, schema, seed
 pytest -q                        # unit and integration tests
-pytest -q -m docker              # sandbox tests (Linux only)
-$env:SANDBOX_BACKEND = "fake"    # until E1-3; fake serves loopback only
+pytest -q -m docker              # sandbox tests: Docker running, cgroup v2, the judge image
+docker build -t judge-c:1 sandbox/   # docker, the default backend, needs Docker running and this image
+$env:SANDBOX_BACKEND = "fake"    # FakeRunner, runs no program, loopback only
 python -m app.main --host 127.0.0.1 --port 8000   # one process; the lab PC passes --host 0.0.0.0
 
 ## A slice is done when

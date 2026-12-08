@@ -11,6 +11,8 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 from app.common.clock import FakeClock
 from app.common.types import Limits
 from app.e1_execution import launcher as launcher_module
@@ -69,6 +71,28 @@ def test_the_channel_holds_256_lines_then_makes_the_worker_wait():
 
 def stand_in(tmp_path: Path, *args: str) -> SubprocessLauncher:
     return SubprocessLauncher([sys.executable, "-c", CHILD, *args])
+
+
+# A stand-in worker that says, in one line of the protocol, what three variables of its environment hold.
+ENV_CHILD = """\
+import json, os, sys
+seen = "|".join(os.environ.get(name, "-") for name in ("DATA_DIR", "SANDBOX_IMAGE", "ORCH_PROBE"))
+sys.stdout.write(json.dumps({"t": "error", "detail": seen}) + "\\n")
+"""
+
+
+def test_a_child_gets_the_given_variables_over_the_servers_environment(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """Design 7: the server hands its workers the DATA_DIR and SANDBOX_IMAGE it runs with (worker_env()), even when it
+    was built from a Config in code; everything else of its environment (PATH, for docker) stays."""
+    monkeypatch.setenv("ORCH_PROBE", "kept")
+    monkeypatch.setenv("SANDBOX_IMAGE", "from-the-shell")
+    spec = tmp_path / "a1" / "spec.json"
+    spec.parent.mkdir()
+    launcher = SubprocessLauncher([sys.executable, "-c", ENV_CHILD], env={"DATA_DIR": "x", "SANDBOX_IMAGE": "y"})
+    worker = launcher.launch(spec)
+    assert drain(worker.channel) == [Line("error", text="x|y|kept"), Eof()]
+    assert worker.join(10)
 
 
 def test_a_child_process_hands_its_lines_over_then_eof(tmp_path: Path):
