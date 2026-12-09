@@ -305,8 +305,8 @@ STDERR_CHILD = ("import sys, time\n"
 def test_a_lost_workers_stderr_reaches_the_log_before_its_folder_goes(db: TempDb, tmp_path: Path, clock: FakeClock,
                                                                      json_log: Path):
     """The owner's decision of 2026-12-01, with a lost worker: before stop() removes the lost attempt's folder, its
-    non-empty worker.txt goes into the server log as one ERROR line with the job and attempt ids and its last 4 KiB,
-    escaped: the student's text in it forges no line of the log."""
+    non-empty worker.txt goes into the server log as one line with the job and attempt ids and its last 4 KiB, escaped:
+    the student's text in it forges no line of the log. A WARNING, as it holds no traceback (D-288)."""
     rig = Rig(db, tmp_path / "data", clock,
               launcher=lambda runner: SubprocessLauncher([sys.executable, "-c", STDERR_CHILD]))
     db.stubs.e4.alive = False  # E4 has declared the worker lost: its beat says so
@@ -318,7 +318,7 @@ def test_a_lost_workers_stderr_reaches_the_log_before_its_folder_goes(db: TempDb
     assert not rig.folder(job).exists()
     line, = logged(json_log, "worker_stderr")
     assert (line["level"], line["engine"], line["job_id"], line["attempt_id"], line["bytes"]) == (
-        "ERROR", "E1", job.job_id, attempt_id, len(HOSTILE))
+        "WARNING", "E1", job.job_id, attempt_id, len(HOSTILE))
     assert line["tail"] == HOSTILE[-4096:].decode("utf-8", "backslashreplace") and "\\xff\\xfe" in line["tail"]
     assert logged(json_log, "forged") == []  # every line of the log parsed, and none is the student's
 
@@ -369,6 +369,35 @@ def test_an_ended_attempts_stderr_reaches_the_log_reading_only_its_tail(db: Temp
         assert reads == [4096]
     else:
         assert lines == [] and reads == []
+
+
+RAISED = (b'Traceback (most recent call last):\n  File "/app/app/e1_execution/worker.py", line 273, in <module>\n'
+          b"    raise SystemExit(main())\nValueError: boom\n")
+DEEP = (b"Traceback (most recent call last):\n" + b'  File "/app/app/e1_execution/judge.py", line 9, in f\n    f()\n' * 200
+        + b"RecursionError: maximum recursion depth exceeded\n")  # its first line falls outside the 4 KiB tail
+WARNED = json.dumps({"ts": "2026-12-09T10:00:00.000+00:00", "level": "WARNING", "event": "sandbox_rescued",
+                     "engine": "E1", "sandbox": "job-1-a1"}).encode() + b"\n"
+LOGGED_ERROR = json.dumps({"ts": "2026-12-09T10:00:00.000+00:00", "level": "ERROR", "event": "result_cleanup_failed",
+                           "error": "OSError: busy", "traceback": RAISED.decode()}).encode() + b"\n"
+QUOTED = json.dumps({"ts": "2026-12-09T10:00:00.000+00:00", "level": "WARNING", "event": "docker_said",
+                     "said": 'x\nTraceback (most recent call last):\n  File "a"'}).encode() + b"\n"
+
+
+@pytest.mark.parametrize(("data", "level"), [
+    (WARNED * 3, "WARNING"), (QUOTED, "WARNING"),
+    (RAISED, "ERROR"), (WARNED + RAISED, "ERROR"), (DEEP, "ERROR"), (WARNED + LOGGED_ERROR, "ERROR"),
+], ids=["warnings", "a-quoted-traceback", "a-crash", "warnings-then-a-crash", "a-deep-crash", "a-logged-exception"])
+def test_worker_stderr_is_an_error_only_when_it_holds_a_traceback(db: TempDb, tmp_path: Path, clock: FakeClock,
+                                                                  json_log: Path, data: bytes, level: str):
+    """The owner's decision of 2026-12-09 (E13-SR-4, D-288): a student can make the runner warn at will (a flood, a
+    rescue), so worker.txt's line is a WARNING, and an ERROR only when its tail holds a Python traceback, which a
+    worker child that crashed leaves: raw on stderr, or in a JSON line's traceback field. Text quoted inside a JSON
+    value is never one."""
+    rig = Rig(db, tmp_path / "data", clock, launcher=lambda runner: WithStderr(ThreadLauncher(runner, clock), data))
+    job = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    rig.run(job)
+    line, = logged(json_log, "worker_stderr")
+    assert line["level"] == level
 
 
 def test_a_failed_start_keeps_no_folder(rig: Rig):

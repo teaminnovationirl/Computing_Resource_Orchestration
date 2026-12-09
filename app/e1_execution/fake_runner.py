@@ -98,6 +98,8 @@ class _Box:
 class FakeRunner:
     """The one instance of a process; its methods may be called from any thread."""
 
+    runs_ml = True  # it runs no code, a python_ml job's included (design 9 of E1-3's plan, D-268)
+
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._lock = threading.Lock()

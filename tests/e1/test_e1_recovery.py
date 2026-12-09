@@ -102,6 +102,24 @@ def test_e1s_own_failures_never_requeue(rig: Rig, clock: FakeClock, ending: str)
     assert_invariants(settled=True)
 
 
+def test_the_recoverys_stop_has_no_grace_and_the_supervisors_keeps_its_own(rig: Rig, clock: FakeClock):
+    """E1-3's design 6 (D-251 item 5, D-252 c): what E4 stops is a lost or silent attempt, whose result is never kept,
+    so its sandbox is killed at once; the supervisor's own stop at a deadline keeps STOP_GRACE_S, 2 s (baseline)."""
+    lost_job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=20)
+    rig.start(lost_job)
+    clock.wait_for_waiters(3)
+    rig.e1.stop(lost_job.job_id)
+    rig.settle(lost_job)
+    late_job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=2)
+    rig.start(late_job)
+    clock.wait_for_waiters(3)
+    clock.advance(2.0)
+    rig.settle(late_job)
+    assert rig.runner.stops == [(f"job-{lost_job.job_id}-a1", 0.0), (f"job-{late_job.job_id}-a1", 2.0)]
+    assert rig.reasons(late_job)[-2][0] == "failed"
+    assert_invariants(settled=True)
+
+
 def test_stop_of_a_job_whose_supervisor_still_runs_abandons_it(rig: Rig, clock: FakeClock):
     """stop() takes over a running attempt (E4's sweep found it silent while its supervisor waits): the supervisor
     ends without writing anything, the sandbox is gone, the attempt closes as worker_lost, its folder goes, and the

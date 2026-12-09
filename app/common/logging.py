@@ -42,6 +42,7 @@ LOG_BACKUPS: Final = 5
 # lines and ERRORs pass.
 _HANDSHAKE: Final = '%s - "WebSocket '
 PEER_WARNING_S: Final = 60.0
+_STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
 
 
 class _JsonLines(logging.Formatter):
@@ -121,6 +122,20 @@ class PeerLines(logging.Filter):
         if last is not None and last[1]:
             record.__dict__["fields"] = {"held_back": last[1]}
         return True
+
+
+def to_stderr() -> None:
+    """For a worker child (app/e1_execution/worker.py), whose stdout is its protocol and whose stderr is its attempt's
+    worker.txt: LOGGER's records at WARNING and above go to stderr as the same JSON lines as server.log's, every field
+    kept (E13-SR-4, D-288); with no handler they reached it through logging's lastResort as bare event names. Calling it
+    again replaces the handler; the logger's level and propagation stay as they are."""
+    for old in [handler for handler in LOGGER.handlers if handler.get_name() == _STDERR]:
+        LOGGER.removeHandler(old)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.set_name(_STDERR)
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(_JsonLines())
+    LOGGER.addHandler(handler)
 
 
 def configure(data_dir: Path, clock: Clock | None = None) -> None:

@@ -620,17 +620,31 @@ def test_a_folder_that_new_run_half_made_is_removed(rig: Rig, monkeypatch: pytes
     assert not rig.folder(job).exists() and rig.attempts(job)[0][3] == "crash"
 
 
-def test_a_python_ml_archive_waits_for_e1_3(rig: Rig):
-    """The owner's move of payload.zip to E1-3: until then the job ends before start, cancelled with its reason,
-    released, and its archive removed."""
+def test_a_python_ml_archive_waits_for_e1_3b(rig: Rig):
+    """The owner's move of payload.zip to E1-3, which E1-3b builds (D-262): until then the job ends before start,
+    cancelled with its reason, released, and its archive removed."""
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as made:
         made.writestr("main.py", "print(1)\n")
     job = rig.job("python_ml", "payload.zip")
     (rig.payload(job) / "payload.zip").write_bytes(archive.getvalue())
     rig.run(job)
-    assert rig.reasons(job)[-2:] == [("cancelled", "E1", "python_ml archives run from E1-3 on"),
+    assert rig.reasons(job)[-2:] == [("cancelled", "E1", "python_ml archives run from E1-3b on"),
                                      ("released", "E3", "release committed")]
     assert rig.attempts(job) == [(1, None, False, "not_started", None)]
     assert not (rig.payload(job) / "payload.zip").exists() and rig.runner.specs == []
+    assert_invariants(settled=True)
+
+
+def test_a_python_ml_job_on_a_runner_without_ml_ends_before_any_sandbox(rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    """Design 9 (D-268): DockerRunner says runs_ml False until E1-3b's ML image, and a python_ml job then ends before
+    any sandbox, cancelled with ML_LATER, released, its payload removed (uncounted: test_breaker.py); on a runner that
+    runs ML it runs (test_a_one_run_job_runs_once_and_exits)."""
+    monkeypatch.setattr(rig.runner, "runs_ml", False)
+    job = rig.job("python_ml", "prog.py", text("prog.py", "print hi"))
+    rig.run(job)
+    assert rig.reasons(job)[-2:] == [("cancelled", "E1", "python_ml jobs run from slice E1-3b on, in the ML image"),
+                                     ("released", "E3", "release committed")]
+    assert rig.attempts(job) == [(1, None, False, "not_started", None)]
+    assert rig.runner.specs == [] and not (rig.payload(job) / "prog.py").exists()
     assert_invariants(settled=True)

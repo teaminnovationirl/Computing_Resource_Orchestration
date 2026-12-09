@@ -1,7 +1,8 @@
 """The E1-2 harness: the real E1Service on a fresh database (the db fixture), on FakeRunner with the thread launcher
 and a FakeClock, beside the real E3 and the stub E2 and E4 (or a real E2 where a test asks for one). Jobs are
 written as E2 writes them, their payload under DATA_DIR and their row by insert_job(), then admitted and allocated
-through the real E3, whose COMMIT dispatches them to E1. Import this module as tests.e1.rig only.
+through the real E3, whose COMMIT dispatches them to E1. E1-3's docker tests run it on a DockerRunner and a RealClock
+(the docker_rig fixture). Import this module as tests.e1.rig only.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from app.common.ports import E2Port, E4Port, Engines, install
 from app.common.types import Limits, SubmitRequest, Vector
 from app.config import Config
 from app.e1_execution.launcher import Channel, Launcher, Received, ThreadLauncher, Worker
-from app.e1_execution.sandbox import SandboxSpec
+from app.e1_execution.sandbox import SandboxRunner, SandboxSpec
 from app.e1_execution.service import E1Service
 from app.e1_execution.worker import Line
 from app.e2_scheduling.service import insert_job
@@ -55,16 +56,20 @@ class Job:
 
 
 class Runner(Recorder):
-    """FakeRunner recording every exec (tests.e1.support.Recorder), whose start() a test can make fail, and whose
-    stop a test can make impossible to confirm (stuck: list_sandboxes keeps naming every sandbox it started)."""
+    """FakeRunner recording every exec (tests.e1.support.Recorder), whose start() a test can make fail, whose stop a
+    test can make impossible to confirm (stuck: list_sandboxes keeps naming every sandbox it started), and whose stop()
+    or remove() of a given sandbox a test can make fail, as Docker's can."""
 
     def __init__(self, clock: Clock) -> None:
         super().__init__(clock)
         self.start_error: Exception | None = None
         self.list_error: Exception | None = None  # raised by list_sandboxes(), as a runner that cannot tell
+        self.stop_errors: dict[str, Exception] = {}  # raised by stop(name) after it is recorded; the box runs on
+        self.remove_errors: dict[str, Exception] = {}  # raised by remove(name); the box stays
         self.stuck = False
         self.specs: list[SandboxSpec] = []
         self.removed = threading.Event()  # set by every remove(): a stop is being confirmed
+        self.stops: list[tuple[str, float]] = []  # (name, grace_s) of every stop()
 
     def start(self, spec: SandboxSpec) -> None:
         if self.start_error is not None:
@@ -72,7 +77,15 @@ class Runner(Recorder):
         super().start(spec)
         self.specs.append(spec)
 
+    def stop(self, name: str, grace_s: float) -> None:
+        self.stops.append((name, grace_s))
+        if name in self.stop_errors:
+            raise self.stop_errors[name]
+        super().stop(name, grace_s)
+
     def remove(self, name: str) -> None:
+        if name in self.remove_errors:
+            raise self.remove_errors[name]
         super().remove(name)
         self.removed.set()
 
@@ -177,18 +190,24 @@ def fail_saves(drop: DropTheDatabase, clock: FakeClock, saves: int) -> None:
 
 class Rig:
     def __init__(self, db: TempDb, data: Path, clock: Clock, *, e2: E2Port | None = None, e4: E4Port | None = None,
-                 launcher: Callable[[Runner], Launcher] | None = None, config: Config | None = None) -> None:
+                 launcher: Callable[[Runner], Launcher] | None = None, config: Config | None = None,
+                 sandbox: SandboxRunner | None = None, settle_s: float = SETTLE_S) -> None:
         """launcher builds the launcher from the rig's runner; the thread launcher when not given. e2 and e4 replace
-        the stubs (E4-5+6+7's end-to-end tests run the real E4)."""
+        the stubs (E4-5+6+7's end-to-end tests run the real E4). sandbox replaces the recording FakeRunner (rig.runner
+        then serves no job) by a real runner, with the thread launcher; settle_s bounds settle() in real seconds."""
+        if sandbox is not None and launcher is not None:
+            raise ValueError("a launcher is built from the rig's FakeRunner: give it or a sandbox, not both")
         self.db = db
         self.data = data
         self.clock = clock
+        self.settle_s = settle_s
         for name in ("payloads", "problems", "runs"):
             (data / name).mkdir(parents=True, exist_ok=True)
         self.config = config if config is not None else Config(data_dir=data)
         self.runner = Runner(clock)
-        self.launcher = launcher(self.runner) if launcher is not None else ThreadLauncher(self.runner, clock)
-        self.e1 = E1Service(self.config, self.runner, self.launcher, clock)
+        self.sandbox: SandboxRunner = sandbox if sandbox is not None else self.runner
+        self.launcher = launcher(self.runner) if launcher is not None else ThreadLauncher(self.sandbox, clock)
+        self.e1 = E1Service(self.config, self.sandbox, self.launcher, clock)
         self.e2: E2Port = e2 if e2 is not None else db.stubs.e2
         self._threads: list[threading.Thread] = []
         install(Engines(e1=self.e1, e2=self.e2, e3=e3, e4=e4 if e4 is not None else db.stubs.e4))
@@ -282,7 +301,7 @@ class Rig:
         """Join the job's supervisor threads that this rig started; real seconds bound only a failing test."""
         for thread in self._threads:
             if thread.name.startswith(f"e1-supervisor-{job.job_id}-"):
-                thread.join(SETTLE_S)
+                thread.join(self.settle_s)
                 assert not thread.is_alive(), f"{thread.name} still runs"
 
     def run(self, job: Job) -> None:

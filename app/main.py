@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequen
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 import anyio
 import psycopg
@@ -38,10 +38,12 @@ from app.common.db import CONNECT_TIMEOUT_S, close_pool, init_pool, tx
 from app.common.logging import configure, log
 from app.common.ports import Engines, install
 from app.config import Config
+from app.e1_execution.docker_runner import DockerRunner, worker_env
 from app.e1_execution.fake_runner import FakeRunner
-from app.e1_execution.launcher import Launcher, ThreadLauncher
-from app.e1_execution.sandbox import SandboxRunner
+from app.e1_execution.launcher import Launcher, SubprocessLauncher, ThreadLauncher
+from app.e1_execution.sandbox import SandboxError, SandboxRunner
 from app.e1_execution.service import E1Service
+from app.e3_allocation.capacity import CapacityError, load_docker
 from app.e2_scheduling.loop import AdmissionLoop
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring.api import install as install_api
@@ -388,14 +390,14 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             lock = take_instance_lock(cfg.database_url)
             stack.push_async_callback(_stop, stops, "instance_lock", lock.close)
         with steps.step("runner"):
-            runner, launcher = _sandbox(seams)
+            sandbox = _sandbox(seams)
         with steps.step("liveness"):
             lpool: Pool = open_liveness_pool(cfg.database_url)
             stack.push_async_callback(_stop, stops, "liveness_pool", lpool.close)
             liveness = Liveness(lpool, clock, cfg.lost_after_s)
         with steps.step("engines"):
             hub = cast(Hub, app.state.hub)
-            e1 = E1Service(cfg, runner, launcher, clock)
+            e1 = E1Service(cfg, sandbox.runner, sandbox.launcher, clock)
             e2 = E2Service(cfg, clock)
             e4 = E4Service(liveness, hub.publish)  # the one Liveness: the sweep below gets it too (D-242)
             install(Engines(e1=e1, e2=e2, e3=e3, e4=e4))
@@ -409,6 +411,11 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             running = Running(e1, e2, e4, hub, liveness, recovery)
             app.state.running = running
             await anyio.to_thread.run_sync(reconcile, recovery, cfg)
+        with steps.step("sandboxes"):  # after the reconciliation's recoveries, which stop their own (invariant 4)
+            await anyio.to_thread.run_sync(_remove_leftovers, e1)
+        if sandbox.info is not None:
+            with steps.step("capacity"):  # before admission: no allocation can open meanwhile
+                await anyio.to_thread.run_sync(_capacity, sandbox.info, cfg)
         with steps.step("rebuild"):
             await anyio.to_thread.run_sync(e2.rebuild)  # after the reconciliation's requeues (plan 12.1)
         with steps.step("loops"):
@@ -430,16 +437,49 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
              policy=cfg.default_policy, pid=os.getpid())
 
 
-def _sandbox(seams: _Seams) -> tuple[SandboxRunner, Launcher]:
+@dataclass(frozen=True)
+class _Sandbox:
+    runner: SandboxRunner
+    launcher: Launcher
+    info: dict[str, Any] | None  # docker info, when this server built its DockerRunner: the capacity step reads it
+
+
+def _sandbox(seams: _Seams) -> _Sandbox:
     """The tests' runner and launcher, else SANDBOX_BACKEND's: fake is FakeRunner with the thread launcher; docker is
-    refused until E1-3 builds its runner and the subprocess launcher."""
+    DockerRunner, checked (Docker answers, on cgroup version 2, the image is built, GPU_MODE asks for nothing E1-3a
+    runs), with the subprocess launcher, which hands every worker the server's own DATA_DIR and SANDBOX_IMAGE
+    (E1-3's design 7). StartRefused sandbox_unavailable, in the runner's words that name the fix, otherwise."""
     if seams.runner is not None:
-        return seams.runner, seams.launcher if seams.launcher is not None else ThreadLauncher(seams.runner, seams.clock)
-    if seams.config.sandbox_backend != "fake":
-        raise StartRefused("sandbox_unavailable", "SANDBOX_BACKEND=docker is built by slice E1-3; until then set "
-                                                  "SANDBOX_BACKEND=fake")
-    runner = FakeRunner(seams.clock)
-    return runner, ThreadLauncher(runner, seams.clock)
+        launcher = seams.launcher if seams.launcher is not None else ThreadLauncher(seams.runner, seams.clock)
+        return _Sandbox(seams.runner, launcher, None)
+    cfg = seams.config
+    if cfg.sandbox_backend == "fake":
+        runner = FakeRunner(seams.clock)
+        return _Sandbox(runner, ThreadLauncher(runner, seams.clock), None)
+    try:
+        docker = DockerRunner(cfg, seams.clock)
+        info = docker.check()
+    except SandboxError as exc:
+        raise StartRefused("sandbox_unavailable", str(exc)) from None
+    return _Sandbox(docker, SubprocessLauncher(env=worker_env(cfg)), info)
+
+
+def _remove_leftovers(e1: E1Service) -> None:
+    """The sandboxes step (design 7, plan 10.7's container row): the sandboxes a stopped server left behind. Only a
+    runner that cannot list them refuses the start; one it cannot stop or remove is named and alerted (E13-CR-4a)."""
+    try:
+        e1.remove_leftovers()
+    except SandboxError as exc:
+        raise StartRefused("sandbox_unavailable", f"the sandboxes of the last run cannot be listed: {exc}") from None
+
+
+def _capacity(info: dict[str, Any], cfg: Config) -> None:
+    """The capacity step on docker (design 13): this machine, less the headrooms, written over the last one when a
+    number changed; an unchanged machine is left as it is, even under an open allocation (E13-CR-4b)."""
+    try:
+        load_docker(info, cfg)
+    except CapacityError as exc:
+        raise StartRefused("capacity_refused", str(exc)) from None
 
 
 async def _stop(stops: _Steps, name: str, stop: Callable[[], object]) -> None:

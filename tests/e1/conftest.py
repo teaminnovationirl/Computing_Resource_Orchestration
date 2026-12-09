@@ -1,20 +1,42 @@
-"""Fixtures of the E1 tests (plan 9.9), on any OS and without Docker. E1-1's tests need no database; E1-2's use rig,
-the real E1Service on a fresh database (the db fixture of tests/conftest.py)."""
+"""Fixtures of the E1 tests (plan 9.9). E1-1's tests need no database; E1-2's use rig, the real E1Service on a fresh
+database (the db fixture of tests/conftest.py). The docker-marked tests (E1-3) use boxes and docker_rig, on real
+containers of judge-c:1 (tests/e1/boxes.py), after tests/conftest.py's docker_ready; every other fixture runs on any OS
+without Docker."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from typing import Any
+from typing import Any, Final
 
 import pytest
 
 from pathlib import Path
 
-from app.common.clock import FakeClock
+from app.common.clock import FakeClock, RealClock
 from app.e1_execution.fake_runner import FakeRunner
+from tests.e1.boxes import Boxes
 from tests.e1.rig import Rig
 from tests.helpers import TempDb
+
+DOCKER_SETTLE_S: Final = 90.0  # real seconds: a bound on a failing docker test, never a pause
+
+
+@pytest.fixture
+def boxes(docker_ready: None, tmp_path: Path) -> Iterator[Boxes]:
+    """A DockerRunner on DATA_DIR tmp_path/data, the test's own instance; its containers are removed afterwards."""
+    found = Boxes(tmp_path / "data")
+    yield found
+    found.clean()
+
+
+@pytest.fixture
+def docker_rig(docker_ready: None, db: TempDb, tmp_path: Path) -> Iterator[Rig]:
+    """E1-2's harness on real containers: the real E1Service with the thread launcher on a DockerRunner and a
+    RealClock; its containers are removed afterwards."""
+    found = Boxes(tmp_path / "data")
+    yield Rig(db, found.data, RealClock(), sandbox=found.runner, config=found.config, settle_s=DOCKER_SETTLE_S)
+    found.clean()
 
 
 @pytest.fixture

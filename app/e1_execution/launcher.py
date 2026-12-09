@@ -5,11 +5,12 @@ else (the worker's own error), then Eof once its output has ended.
 """
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,22 +102,26 @@ class Launcher(Protocol):
 class SubprocessLauncher:
     """`python -m app.e1_execution.worker <spec>` as a child process, an argument list and never a shell, started in
     the repository; a thread of its own reads its stdout, its stderr goes to worker.txt beside the spec. command
-    replaces the interpreter and the module (tests run a stand-in)."""
+    replaces the interpreter and the module (tests run a stand-in). env, when given, is laid over the server's own
+    environment for every child: main.py hands it DockerRunner's worker_env(), the DATA_DIR and SANDBOX_IMAGE the
+    server runs with, so a server built from a Config in code still has its workers name its own boxes (design 7)."""
 
-    def __init__(self, command: Sequence[str] | None = None) -> None:
+    def __init__(self, command: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None) -> None:
         self._command = list(command) if command is not None else [sys.executable, "-m", "app.e1_execution.worker"]
+        self._env = None if env is None else {**os.environ, **env}
 
     def launch(self, spec: Path) -> Worker:
-        return _ChildWorker(self._command, spec)
+        return _ChildWorker(self._command, spec, self._env)
 
 
 class _ChildWorker:
-    def __init__(self, command: Sequence[str], spec: Path) -> None:
+    def __init__(self, command: Sequence[str], spec: Path, env: Mapping[str, str] | None = None) -> None:
         self.channel = Channel()
         self._spec = spec
         with open(spec.parent / "worker.txt", "xb") as errors:  # the child holds its own copy of the handle
             self._process = subprocess.Popen([*command, str(spec)], stdin=subprocess.DEVNULL,
-                                             stdout=subprocess.PIPE, stderr=errors, cwd=_ROOT, close_fds=True)
+                                             stdout=subprocess.PIPE, stderr=errors, cwd=_ROOT, close_fds=True,
+                                             env=env)
         stdout = self._process.stdout
         if stdout is None:  # stdout=PIPE always makes one
             raise RuntimeError("the worker's stdout is not a pipe")
