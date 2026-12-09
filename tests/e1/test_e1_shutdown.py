@@ -1,7 +1,9 @@
 """E1Service.shutdown() (plan 12.1's e1.shutdown(), slice C-1b): at the server's stop every supervisor is abandoned and
 nothing is written (the job stays running, its attempt open, for the next start's reconciliation, plan 10.7), the
 registry empties, dispatch() refuses from then on, and the wait is bounded: a thread worker beside FakeRunner ends only
-once its sandbox stops, and the shutdown says so instead of waiting for it."""
+once its sandbox stops, and the shutdown says so instead of waiting for it. Since E13-CR-6 (the owner's answer of
+2026-12-08, which replaces plan 12.1's "containers keep running") every sandbox of this server is killed at once and
+removed within the same bound, so the next start's reconciliation finds none to stop."""
 from __future__ import annotations
 
 import threading
@@ -13,7 +15,7 @@ import pytest
 import app.e1_execution.service as service_module
 from app.common.clock import FakeClock
 from app.common.types import Limits
-from app.e1_execution.sandbox import SandboxSpec
+from app.e1_execution.sandbox import SandboxError, SandboxSpec
 from app.e1_execution.supervisor import Supervisor
 from tests.e1.rig import SETTLE_S, Rig, Scripted, text
 from tests.helpers import assert_invariants, logged
@@ -21,30 +23,111 @@ from tests.helpers import assert_invariants, logged
 LIMITS = Limits(1000, 256, None, 28)
 
 
-def test_a_running_attempt_is_abandoned_and_left_for_the_reconciliation(rig: Rig, clock: FakeClock,
-                                                                       json_log: Path):
-    """Catches a shutdown that writes an end (the supervisor saving a verdict, a release, a requeue), one that leaves
-    the registry full, and one that waits without bound for a worker that cannot end yet."""
+def leftover(rig: Rig, job_id: int) -> str:
+    """A sandbox of this server that no supervisor runs, as a recovery that could not finish leaves one."""
+    name = f"job-{job_id}-a1"
+    folder, out = rig.data / "payloads" / name, rig.data / "runs" / name
+    folder.mkdir(parents=True)
+    out.mkdir(parents=True)
+    rig.runner.start(SandboxSpec(name, LIMITS, folder, out, {"orch.job_id": str(job_id), "orch.attempt_id": "1"}))
+    return name
+
+
+def new_workers(before: set[threading.Thread]) -> list[threading.Thread]:
+    return [thread for thread in threading.enumerate() if thread not in before and thread.name.startswith("e1-worker-")]
+
+
+def test_a_running_attempt_is_abandoned_its_sandbox_killed_and_nothing_written(rig: Rig, clock: FakeClock,
+                                                                             json_log: Path):
+    """E13-CR-6, the owner's answer of 2026-12-08: within its bound the shutdown kills at once (grace 0) and removes
+    every sandbox of this server, the supervised ones and the others (here one a recovery left), and writes nothing:
+    the job stays running, its attempt open, for the next start's reconciliation. The thread worker ends with its
+    sandbox. Catches a shutdown that leaves a sandbox running (a spinning Run kept its CPU until the next start), one
+    that gives a grace, one that writes an end (the supervisor saving a verdict, a release, a requeue), and one that
+    leaves the registry full."""
     job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=3)
     before = set(threading.enumerate())
     rig.start(job)
     clock.wait_for_waiters(3)  # running: the worker sleeps in its sandbox, the supervisor waits for its lines
     assert rig.e1.supervised() == [job.job_id] and rig.attempts(job)[0][2] is True
+    names = [f"job-{job.job_id}-a1", leftover(rig, job.job_id + 1)]
     started = time.monotonic()
-    assert rig.e1.shutdown(0.5) is False  # the worker sleeps in its sandbox until the sandbox stops
+    assert rig.e1.shutdown(5) is True
     assert time.monotonic() - started < 5
     rig.settle(job)  # the supervisor's thread has ended
-    assert rig.e1.supervised() == []
+    assert rig.e1.supervised() == [] and rig.runner.list_sandboxes() == []
+    assert rig.runner.stops == [(name, 0.0) for name in names]
     assert rig.state(job) == "running" and [row[3] for row in rig.attempts(job)] == [None]
-    [late] = logged(json_log, "e1_shutdown_timeout")
-    assert (late["supervisors"], late["workers"]) == ([], [job.job_id])
+    [shut] = logged(json_log, "e1_shutdown")
+    assert (shut["abandoned"], shut["removed"]) == ([job.job_id], names)
+    assert logged(json_log, "e1_shutdown_timeout") == [] and logged(json_log, "sandboxes_left") == []
+    assert new_workers(before) == []  # it ended with its sandbox
     assert_invariants()
-    workers = [thread for thread in threading.enumerate()
-               if thread not in before and thread.name.startswith("e1-worker-")]
-    assert len(workers) == 1 and workers[0].is_alive()
-    rig.runner.stop(f"job-{job.job_id}-a1", 0)  # as the next start's reconciliation stops it
-    workers[0].join(10)
-    assert not workers[0].is_alive()
+
+
+def test_a_sandbox_the_runner_cannot_stop_is_named_and_the_shutdown_keeps_its_bound(rig: Rig, clock: FakeClock,
+                                                                                   json_log: Path):
+    """E13-CR-6: a sandbox whose stop fails is left for the next start and named with the runner's error, and the
+    others still go; its thread worker, which ends only with its sandbox, cannot end, and the shutdown says so within
+    its bound instead of waiting for it. Catches a kill that ends at the first failure, one that hides a failure, and
+    a shutdown that waits without bound for a worker that cannot end yet."""
+    job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=3)
+    before = set(threading.enumerate())
+    rig.start(job)
+    clock.wait_for_waiters(3)
+    stuck = f"job-{job.job_id}-a1"
+    other = leftover(rig, job.job_id + 1)
+    rig.runner.stop_errors[stuck] = SandboxError(f"{stuck} could not be killed: Cannot kill container")
+    started = time.monotonic()
+    assert rig.e1.shutdown(0.5) is False
+    assert time.monotonic() - started < 5
+    rig.settle(job)
+    assert rig.runner.list_sandboxes() == [stuck]
+    [left] = logged(json_log, "sandboxes_left")
+    assert left["level"] == "WARNING" and left["names"] == [stuck]
+    assert left["errors"] == [f"{stuck} could not be killed: Cannot kill container"]
+    [late] = logged(json_log, "e1_shutdown_timeout")
+    assert (late["supervisors"], late["workers"], late["removed"]) == ([], [job.job_id], [other])
+    assert rig.state(job) == "running" and [row[3] for row in rig.attempts(job)] == [None]
+    assert_invariants()
+    [worker] = new_workers(before)
+    assert worker.is_alive()
+    del rig.runner.stop_errors[stuck]
+    rig.runner.stop(stuck, 0)  # as the next start's reconciliation stops it
+    worker.join(SETTLE_S)
+    assert not worker.is_alive()
+
+
+def test_a_kill_that_hangs_does_not_stretch_the_shutdown(rig: Rig, json_log: Path, monkeypatch: pytest.MonkeyPatch):
+    """E13-CR-6: the kill is done within the shutdown's existing bound (E1_STOP_S at the server's stop). Catches a kill
+    made on the shutdown's own thread, where a runner call that hangs (a docker CLI waits until its DOCKER_CALL_S)
+    would hold the server's stop as long: the shutdown gives up on it within its bound and names what is left."""
+    entered, release = threading.Event(), threading.Event()
+    stop = rig.runner.stop
+
+    def hung_stop(name: str, grace_s: float) -> None:
+        entered.set()
+        release.wait(SETTLE_S)  # real seconds: a bound on a failing test
+        stop(name, grace_s)
+
+    monkeypatch.setattr(rig.runner, "stop", hung_stop)
+    name = leftover(rig, 7)
+    began = time.monotonic()
+    assert rig.e1.shutdown(0.2) is False
+    took = time.monotonic() - began
+    release.set()
+    assert entered.is_set() and took < SETTLE_S / 2, took
+    [left] = logged(json_log, "sandboxes_left")
+    assert (left["names"], left["errors"]) == ([name], [])
+
+
+def test_a_runner_that_cannot_list_its_sandboxes_is_named(rig: Rig, json_log: Path):
+    """E13-CR-6: when the runner cannot list them, which sandboxes are left is unknown (null), and its error is named;
+    the next start's sandboxes step lists them again."""
+    rig.runner.list_error = SandboxError("docker cannot list the boxes: Cannot connect to the Docker daemon")
+    assert rig.e1.shutdown(1) is False
+    [left] = logged(json_log, "sandboxes_left")
+    assert (left["names"], left["errors"]) == (None, ["docker cannot list the boxes: Cannot connect to the Docker daemon"])
 
 
 def test_a_shutdown_whose_workers_end_says_so(db, tmp_path: Path, clock, json_log: Path):

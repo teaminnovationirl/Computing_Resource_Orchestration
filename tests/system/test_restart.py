@@ -4,8 +4,9 @@ a request, E2's rebuild restores the queue in arrival order (a requeued job keep
 job then completes, and both invariant queries are clean, with one release audit row for each allocation.
 
 Two stops (Must 2 of the plan's review): a graceful one, through the lifespan, with one FakeRunner shared by both
-servers as Docker's containers outlive the server; and a hard kill of `python -m app.main` run as a child process (F2's
-rehearsal), whose sandboxes die with it. The CPU row is cut to one job's worth, so one job runs and the others wait. A
+servers as one Docker serves both, whose stop kills and removes the running job's sandbox (E13-CR-6, the owner's answer
+of 2026-12-08); and a hard kill of `python -m app.main` run as a child process (F2's rehearsal), whose sandboxes die
+with it. The CPU row is cut to one job's worth, so one job runs and the others wait. A
 graceful stop leaves no job admitted or allocated (admission stops first), so one job is set admitted while the server
 is down, as a crash between E2's admission and E3's allocation leaves it. tests/e4/test_reconcile.py covers the other
 rows of the table."""
@@ -117,20 +118,21 @@ def check_the_restart(sysdb: SysDb, log: Path, jobs: list[int], restarted_at: da
 
 def test_a_graceful_stop_then_a_restart_reconciles_each_job_and_restores_the_queue(serve: Callable[..., Served],
                                                                                    sysdb: SysDb, data_dir: Path):
-    """Catches a stop that writes an end for an abandoned job, a restart that admits before its reconciliation (the
-    admitted job would be allocated twice or stay admitted), a leftover sandbox not stopped before the release
-    (invariant 4), and a rebuild that loses the requeued job's place."""
+    """Catches a stop that writes an end for an abandoned job or leaves its sandbox running (E13-CR-6), a restart that
+    admits before its reconciliation (the admitted job would be allocated twice or stay admitted), and a rebuild that
+    loses the requeued job's place. tests/e4/test_reconcile.py covers a leftover sandbox stopped before the release
+    (invariant 4), which a graceful stop no longer leaves."""
     cut_cpu(sysdb.owner_url)
-    runner = FakeRunner(RealClock())  # the sandboxes outlive the server, as Docker's containers do
+    runner = FakeRunner(RealClock())  # one runner for both servers, as one Docker serves both
     first = serve(runner=runner)
     tokens = students(4)
     with first.client() as client:
         jobs = first_then_waiting(client, tokens)
     first.stop()
     log = data_dir / "logs" / "server.log"
-    assert [line["abandoned"] for line in logged(log, "e1_shutdown")] == [[jobs[0]]]
     sandbox = f"job-{jobs[0]}-a1"
-    assert sandbox in runner.list_sandboxes()
+    assert [(line["abandoned"], line["removed"]) for line in logged(log, "e1_shutdown")] == [([jobs[0]], [sandbox])]
+    assert sandbox not in runner.list_sandboxes()
     with pool_on(sysdb.app_url):
         assert [state_of(job) for job in jobs] == ["running", "queued", "queued", "queued"]
         assert attempts(jobs[0]) == [(1, True, "alive")]

@@ -126,10 +126,35 @@ def test_load_docker_writes_the_rows_and_logs_them(s0: TempDb, tmp_path: Path, j
 
 
 def test_load_docker_refuses_while_an_allocation_is_open(s0: TempDb):
-    """A recovery that the reconciliation could not finish still holds its allocation: the start is refused."""
+    """A recovery that the reconciliation could not finish still holds its allocation: a start that would change the
+    capacity (here S0 to this machine) is refused."""
     make_job("running")
     with pytest.raises(CapacityError, match="still open after the reconciliation"):
         load_docker(INFO, Config(), platform="win32")
+    assert_invariants()
+
+
+VERSIONS = "SELECT resource_id, xmin::text FROM resources ORDER BY resource_id"  # a write makes a new row version
+
+
+def test_an_unchanged_machine_is_left_as_it_is_while_an_allocation_is_open(s0: TempDb, json_log: Path):
+    """E13-CR-4b, the owner's answer of 2026-12-08: a recovery the reconciliation could not finish (a box Docker cannot
+    remove) keeps its allocation open, and the next start on the same machine is no longer refused: the rows already
+    hold the numbers computed, so nothing is written and capacity_applied says so. A real change is still refused while
+    the allocation is open (here one CPU less: the same rows, another total). Catches the refusal of an unchanged
+    machine, a skip that writes anyway, and a skip that compares the rows but not their numbers."""
+    load_docker(INFO, Config(), platform="win32")  # the first start on this machine: S0 becomes it
+    make_job("running")  # 1,000 millicores and 512 MiB, its allocation open
+    with tx("E3") as t:
+        before = t.execute(VERSIONS).fetchall()
+    free = load_docker(INFO, Config(), platform="win32")
+    assert [tuple(row) for row in free] == [(1, "cpu", None, 14000, 1400, 11600),
+                                            (2, "ram", None, 14926, 1493, 12921)]
+    with tx("E3") as t:
+        assert t.execute(VERSIONS).fetchall() == before
+    assert [line["changed"] for line in logged(json_log, "capacity_applied")] == [True, False]
+    with pytest.raises(CapacityError, match="still open after the reconciliation"):
+        load_docker({**INFO, "NCPU": 15}, Config(), platform="win32")
     assert_invariants()
 
 

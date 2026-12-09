@@ -465,15 +465,17 @@ def _sandbox(seams: _Seams) -> _Sandbox:
 
 
 def _remove_leftovers(e1: E1Service) -> None:
-    """The sandboxes step (design 7, plan 10.7's container row): the sandboxes a stopped server left behind."""
+    """The sandboxes step (design 7, plan 10.7's container row): the sandboxes a stopped server left behind. Only a
+    runner that cannot list them refuses the start; one it cannot stop or remove is named and alerted (E13-CR-4a)."""
     try:
         e1.remove_leftovers()
     except SandboxError as exc:
-        raise StartRefused("sandbox_unavailable", f"the sandboxes of the last run cannot be removed: {exc}") from None
+        raise StartRefused("sandbox_unavailable", f"the sandboxes of the last run cannot be listed: {exc}") from None
 
 
 def _capacity(info: dict[str, Any], cfg: Config) -> None:
-    """The capacity step on docker (design 13): this machine, less the headrooms, written over the last one."""
+    """The capacity step on docker (design 13): this machine, less the headrooms, written over the last one when a
+    number changed; an unchanged machine is left as it is, even under an open allocation (E13-CR-4b)."""
     try:
         load_docker(info, cfg)
     except CapacityError as exc:

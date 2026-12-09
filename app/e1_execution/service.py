@@ -13,11 +13,12 @@ from app.common.clock import Clock, RealClock
 from app.common.db import assert_outside_tx, retrying, tx
 from app.common.errors import ApiError
 from app.common.logging import log
+from app.common.ports import engines
 from app.common.types import Limits
 from app.config import Config
 from app.e1_execution.files import Files
 from app.e1_execution.launcher import Launcher
-from app.e1_execution.sandbox import SandboxRunner
+from app.e1_execution.sandbox import SandboxError, SandboxRunner
 from app.e1_execution.supervisor import WORKER_JOIN_S, Context, StartBreaker, Supervisor, stop_and_confirm
 
 SUPERVISOR_JOIN_S: Final = 5.0  # real seconds: an abandoned supervisor's thread ends at its next look
@@ -95,7 +96,9 @@ class E1Service:
         and sandboxes_removed names them; returns them. The reconciliation's recover() has already stopped the
         sandboxes of the jobs it recovered, and those it could not finish stay allocated or running: theirs to stop.
         A name that is not job-<job_id>-a<attempt_no> was not made here: it is left, and sandbox_unknown names it.
-        SandboxError when the runner cannot list, stop or remove: main refuses the start."""
+        A sandbox the runner cannot stop or remove is left too: one ERROR line sandbox_not_removed names each with its
+        error, staff get one alert a job, and the start goes on; the next start tries it again (E13-CR-4a, revising
+        ruling 19). SandboxError only when the runner cannot list them: main refuses the start."""
         assert_outside_tx("e1.remove_leftovers")
         runner = self._ctx.runner
         names = runner.list_sandboxes()
@@ -106,13 +109,23 @@ class E1Service:
         if not owners:
             return []
         live = set(retrying(partial(_live_jobs, sorted(set(owners.values())))))
-        leftovers = [name for name, job_id in owners.items() if job_id not in live]
-        for name in leftovers:
-            runner.stop(name, 0.0)
-            runner.remove(name)
-        if leftovers:
-            log.info("sandboxes_removed", engine="E1", names=leftovers)
-        return leftovers
+        removed: list[str] = []
+        failed: dict[str, str] = {}  # name: the runner's error
+        for name in (name for name, job_id in owners.items() if job_id not in live):
+            try:
+                runner.stop(name, 0.0)
+                runner.remove(name)
+            except SandboxError as exc:
+                failed[name] = str(exc)
+            else:
+                removed.append(name)
+        if removed:
+            log.info("sandboxes_removed", engine="E1", names=removed)
+        if failed:
+            log.error("sandbox_not_removed", engine="E1", names=list(failed), errors=list(failed.values()))
+            for job_id in sorted({owners[name] for name in failed}):
+                _alert("sandbox_not_removed", job_id)
+        return removed
 
     def cancel(self, job_id: int, by: str) -> None:
         """FR-10, built by X-1 (PRODUCT_SPEC section 9 row 15). Until then a job that has left the queue cannot be
@@ -128,14 +141,18 @@ class E1Service:
     def shutdown(self, timeout_s: float) -> bool:
         """Plan 12.1, at the server's stop, once admission and recovery have stopped: dispatch() refuses from now on,
         and every supervisor is abandoned as stop() abandons one (no sandbox started and no worker launched after
-        this, its worker killed, nothing written); then the supervisors' threads and their workers are waited for,
-        timeout_s real seconds in all. No sandbox is stopped and no attempt closed: containers keep running, and the
-        next start's reconciliation (plan 10.7) stops them and recovers their jobs. A child process ends at its kill;
-        a thread worker beside FakeRunner ends only once its sandbox stops, so it can outlast the wait. The registry
-        is empty afterwards (D-157). The bound covers the abandons too: one waits for a sandbox start in progress only
-        within it (Supervisor.abandon()). True when every thread and worker ended in time; otherwise one WARNING line,
-        e1_shutdown_timeout, names the jobs: still starting when the bound passed, threads not ended, workers not
-        ended."""
+        this, its worker killed, nothing written); then the supervisors' threads are waited for, every sandbox of this
+        server is killed at once and removed, and the workers are waited for, timeout_s real seconds in all. The kill
+        is E13-CR-6, the owner's answer of 2026-12-08, which replaces plan 12.1's "containers keep running" (a spinning
+        Run kept its CPU until the next start). Nothing is written and no attempt closed: each job stays as it is for
+        the next start's reconciliation (plan 10.7), which then finds no sandbox to stop. A child process ends at its
+        kill; a thread worker beside FakeRunner ends once its sandbox stops. The registry is empty afterwards (D-157).
+        The bound covers the abandons too: one waits for a sandbox start in progress only within it
+        (Supervisor.abandon()); and the kill runs on a thread of its own (_Kill), so a runner call that hangs cannot
+        hold the stop past it. True when every thread and worker ended in time and every sandbox went. Otherwise
+        WARNING lines say what is left: sandboxes_left names the sandboxes not removed (null when the runner did not
+        list them) with the runner's errors; e1_shutdown_timeout names the jobs still starting when the bound passed,
+        threads not ended and workers not ended."""
         deadline = _REAL.monotonic() + timeout_s
         with self._lock:
             self._closed = True
@@ -143,18 +160,73 @@ class E1Service:
             self._supervisors.clear()
         starting = [s.job_id for s in supervisors if not s.abandon(max(0.0, deadline - _REAL.monotonic()))]
         threads = [s.job_id for s in supervisors if not s.join(max(0.0, deadline - _REAL.monotonic()))]
+        removed, left, errors = _Kill(self._ctx.runner).run(max(0.0, deadline - _REAL.monotonic()))
         workers = [s.job_id for s in supervisors if not s.join_worker(max(0.0, deadline - _REAL.monotonic()))]
+        if left != []:
+            log.warning("sandboxes_left", engine="E1", names=left, errors=errors)
         if starting or threads or workers:
             log.warning("e1_shutdown_timeout", engine="E1", timeout_s=timeout_s, starting=starting, supervisors=threads,
-                        workers=workers)
+                        workers=workers, removed=removed)
             return False
-        log.info("e1_shutdown", engine="E1", abandoned=[s.job_id for s in supervisors])
-        return True
+        log.info("e1_shutdown", engine="E1", abandoned=[s.job_id for s in supervisors], removed=removed)
+        return left == []
 
     def _forget(self, supervisor: Supervisor) -> None:
         with self._lock:
             if self._supervisors.get(supervisor.job_id) is supervisor:
                 del self._supervisors[supervisor.job_id]
+
+
+class _Kill:
+    """The shutdown's kill (E13-CR-6): every sandbox of this server is stopped at once and removed on a daemon thread,
+    so that a runner call that hangs (a docker CLI waits until DOCKER_CALL_S) cannot hold the shutdown past its bound.
+    Past it the thread runs on, writing nothing, until the process ends; what it has not removed is the next start's.
+    A name that is not job-<job_id>-a<attempt_no> was not made here and is left, as remove_leftovers() leaves it."""
+
+    def __init__(self, runner: SandboxRunner) -> None:
+        self._runner = runner
+        self._lock = threading.Lock()  # guards the three below: the thread writes them, run() reads them
+        self._listed: list[str] | None = None  # None until the runner has listed them
+        self._removed: list[str] = []
+        self._errors: list[str] = []
+
+    def run(self, timeout_s: float) -> tuple[list[str], list[str] | None, list[str]]:
+        """(removed, left, errors) once the thread has ended or timeout_s real seconds have passed: left is every name
+        listed and not removed, None when the runner has not listed them."""
+        thread = threading.Thread(target=self._main, daemon=True, name="e1-shutdown-kill")
+        thread.start()
+        thread.join(timeout_s)
+        with self._lock:
+            left = None if self._listed is None else [name for name in self._listed if name not in self._removed]
+            return list(self._removed), left, list(self._errors)
+
+    def _main(self) -> None:
+        try:
+            names = [name for name in self._runner.list_sandboxes() if _SANDBOX_NAME.fullmatch(name)]
+        except Exception as exc:  # noqa: BLE001 (whatever the runner raises is named by the shutdown, never lost)
+            with self._lock:
+                self._errors.append(str(exc))
+            return
+        with self._lock:
+            self._listed = names
+        for name in names:
+            try:
+                self._runner.stop(name, 0.0)
+                self._runner.remove(name)
+            except Exception as exc:  # noqa: BLE001 (named by the shutdown; the next sandbox is still tried)
+                with self._lock:
+                    self._errors.append(str(exc))
+            else:
+                with self._lock:
+                    self._removed.append(name)
+
+
+def _alert(kind: str, job_id: int) -> None:
+    """An alert event for staff (section 20), shaped as plan 10.6's; outside every transaction. Never raises."""
+    try:
+        engines().e4.publish({"type": "alert", "kind": kind, "job_id": job_id})
+    except Exception:  # noqa: BLE001 (a hub that is down must not refuse the start)
+        log.exception("alert_failed", engine="E1", job_id=job_id, kind=kind)
 
 
 def _insert_attempt(job_id: int) -> tuple[int, int]:

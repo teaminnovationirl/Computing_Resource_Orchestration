@@ -170,7 +170,8 @@ class _Streams:
         self.ended = threading.Event()    # both streams at their end
         self.flooded = threading.Event()
         self.drain = threading.Event()
-        self.wake = threading.Event()     # for the watcher: an end of the output, or a flood
+        self.wake = threading.Event()     # for the watcher: an end of the output, a flood, or a failed write
+        self.failed: OSError | None = None  # the first write to a file that failed: the command has no result
         if process.stderr is None or process.stdout is None:
             raise RuntimeError("the CLI's output is not piped")
         pipes = cast(io.BufferedReader, process.stderr), cast(io.BufferedReader, process.stdout)  # Popen's default
@@ -227,7 +228,15 @@ class _Streams:
     def _take(self, sink: _Sink, chunk: bytes) -> None:
         if self.drain.is_set():
             return
-        if sink.take(chunk):
+        try:
+            flood = sink.take(chunk)
+        except OSError as exc:  # the server's file (a full disk), never the pipe: not an end of the output (E13-CR-2)
+            with self._lock:
+                self.failed = self.failed or exc
+            self.wake.set()
+            self.drain.wait()
+            return
+        if flood:
             self.flooded.set()
             self.wake.set()
             self.drain.wait()  # no more is read until the kill: the program cannot write on meanwhile
@@ -366,15 +375,16 @@ class DockerRunner:
         timed_out = False
         while True:
             streams.wake.clear()
-            if streams.ended.is_set() or streams.flooded.is_set():
+            if streams.ended.is_set() or streams.flooded.is_set() or streams.failed is not None:
                 break
             left = deadline - self._clock.monotonic()
             if left <= 0:
                 timed_out = True
                 break
             self._clock.wait(streams.wake, left)
+        ended_at = self._clock.monotonic()  # the command's time ends here: the kill's time is not its (E13-CR-7)
         flooded = streams.flooded.is_set() and not streams.ended.is_set()
-        if timed_out or flooded:
+        if timed_out or flooded or streams.failed is not None:
             # The CLI goes first: Docker ends a box's commands one after another, and a command whose output is left
             # unread (as a flood's is, its reader waiting) never ends there, so a kill in the box would wait behind
             # it; and nothing more is read. What it ran goes on in the box until the kill (D-277, ruling 7).
@@ -383,18 +393,20 @@ class DockerRunner:
         streams.drain.set()
         if not streams.ended.wait(EXEC_END_S):
             raise SandboxError(f"{box}: the command's output did not end within {EXEC_END_S:g} s")
-        ended_at = self._clock.monotonic()
         try:
             code = process.wait(EXEC_END_S)
         except subprocess.TimeoutExpired:
             raise SandboxError(f"{box}: the docker CLI did not end within {EXEC_END_S:g} s") from None
+        if streams.failed is not None:
+            raise streams.failed
         return _Ran(code, round((ended_at - streams.marker_at) * 1000), timed_out, flooded or streams.flooded.is_set(),
                     streams.oom_before)
 
     def _control(self, box: str, name: str) -> tuple[int, int | None]:
         """oom_kill after the command, and its peak in KiB (None when GNU time wrote none, or what is there is no
-        number): one exec as IDLE_USER, and once more after the helper when it could not start."""
-        said = self._call(["exec", "--user", IDLE_USER, box, "/bin/sh", "-c", CONTROL], DOCKER_CALL_S)
+        number): one exec as IDLE_USER, and once more after the helper when it could not start or was not answered in
+        time (D-285)."""
+        said = self._in_box(box, IDLE_USER, CONTROL)
         if not said.ran:
             self._rescue(box, name)
             said = self._call(["exec", "--user", IDLE_USER, box, "/bin/sh", "-c", CONTROL], DOCKER_CALL_S)
@@ -409,22 +421,46 @@ class DockerRunner:
         return oom, int(peak) if _KIB.fullmatch(peak) else None
 
     def _kill_jobs(self, box: str) -> None:
-        """SIGKILL to every job process of the box, from the helper when no exec can start there."""
-        if not self._call(["exec", "--user", JOB_USER, box, "/bin/sh", "-c", _kill(9)], DOCKER_CALL_S).ran:
+        """SIGKILL to every job process of the box, from the helper when no exec can start there or Docker does not
+        answer the kill in time (D-285)."""
+        if not self._in_box(box, JOB_USER, _kill(9)).ran:
             self._rescue(box, box)
 
+    def _in_box(self, box: str, user: str, script: str) -> _Said:
+        """A kill or a control read in the box, which the box's own job processes can starve of the box's CPU (an exec
+        under a fork bomb took 8.3 s at 1,000 millicores and 18 to 21 s at 250, D-285). One that Docker does not answer
+        within DOCKER_CALL_S printed no END, so it is taken as not run, for the helper, as one that cannot start; a
+        docker that cannot be run at all fails the rescue's first call."""
+        try:
+            return self._call(["exec", "--user", user, box, "/bin/sh", "-c", script], DOCKER_CALL_S)
+        except SandboxError as exc:
+            log.warning("exec_unanswered", engine="E1", sandbox=box, error=str(exc))
+            return _Said(-1, "", str(exc))
+
     def _rescue(self, box: str, name: str) -> None:
-        """An exec that could not start: when the box runs, every pid is taken, and a helper container in the box's
-        PID namespace kills every job process. SandboxError when the box is not running or the helper fails."""
+        """An exec that could not start, or a kill that did not run: when the box runs, every pid is taken or a job
+        process kills each process of the job's user that starts (a loop of kill(-1), E13-CR-1). So the box is paused
+        (its cgroup frozen: no job process runs, forks or kills) while a helper container in its PID namespace kills
+        every job process, which SIGKILL still ends when frozen (cgroup v2), then unpaused, whatever the helper did.
+        SandboxError when the box is not running, cannot be paused or unpaused, or the helper fails."""
         if not self._running(box):
             raise SandboxError(f"{name} is not running")
-        said = self._call([
-            "run", "--rm", "--pull", "never", "--pid", f"container:{box}", "--user", JOB_USER, "--network", "none",
-            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(HELPER_PIDS),
-            "--memory", f"{HELPER_MEMORY_MIB}m", "--memory-swap", f"{HELPER_MEMORY_MIB}m", "--log-driver", "none",
-            "--label", f"orch.helper={self.instance}", self._image, "/bin/sh", "-c", _kill(9)], DOCKER_RUN_S)
+        paused = self._call(["pause", box], DOCKER_CALL_S)
+        if paused.code != 0:
+            raise SandboxError(f"{name} could not be paused: {paused.short()}")
+        try:
+            said = self._call([
+                "run", "--rm", "--pull", "never", "--pid", f"container:{box}", "--user", JOB_USER, "--network", "none",
+                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit",
+                str(HELPER_PIDS), "--memory", f"{HELPER_MEMORY_MIB}m", "--memory-swap", f"{HELPER_MEMORY_MIB}m",
+                "--log-driver", "none", "--label", f"orch.helper={self.instance}", self._image, "/bin/sh", "-c",
+                _kill(9)], DOCKER_RUN_S)
+        finally:
+            unpaused = self._call(["unpause", box], DOCKER_CALL_S)
         if not said.ran:
             raise SandboxError(f"{name}: the helper could not kill in the box: {said.short()}")
+        if unpaused.code != 0:
+            raise SandboxError(f"{name} could not be unpaused: {unpaused.short()}")
         log.warning("sandbox_rescued", engine="E1", sandbox=name)
 
     def _running(self, box: str) -> bool:
@@ -446,11 +482,22 @@ class DockerRunner:
         box = self._box(name)
         with self._lock:
             self._stopping.add(name)
+        try:
+            self._stop(box, name, grace_s)
+        except BaseException:
+            with self._lock:
+                self._stopping.discard(name)  # a stop that failed is not one in progress (E13-CR-8, D-157)
+            raise
+
+    def _stop(self, box: str, name: str, grace_s: float) -> None:
         deadline = self._clock.monotonic() + grace_s
-        if grace_s > 0 and self._call(["exec", "--user", JOB_USER, box, "/bin/sh", "-c", _kill(15)],
-                                      DOCKER_CALL_S).ran:
-            while (left := deadline - self._clock.monotonic()) > 0 and self._jobs_left(box):
-                self._clock.wait(threading.Event(), min(STOP_POLL_S, left))
+        if grace_s > 0:
+            try:
+                if self._call(["exec", "--user", JOB_USER, box, "/bin/sh", "-c", _kill(15)], DOCKER_CALL_S).ran:
+                    while (left := deadline - self._clock.monotonic()) > 0 and self._jobs_left(box):
+                        self._clock.wait(threading.Event(), min(STOP_POLL_S, left))
+            except SandboxError as exc:  # Docker did not answer the TERM or a look in time: the kill (E13-CR-3)
+                log.warning("stop_term_failed", engine="E1", sandbox=name, error=str(exc))
         said = self._call(["kill", box], DOCKER_CALL_S)
         if said.code != 0 and not said.no_such and "is not running" not in said.err:
             raise SandboxError(f"{name} could not be killed: {said.short()}")

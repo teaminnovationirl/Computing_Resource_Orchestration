@@ -5,13 +5,16 @@ plan 10.7's container row) removes the boxes of jobs that are not allocated or r
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 
 from app.common.clock import RealClock
+from app.e1_execution.docker_runner import JOB_USER
 from app.e1_execution.launcher import ThreadLauncher
 from app.e1_execution.service import E1Service
+from app.main import E1_STOP_S
 from tests.e1.boxes import Boxes, docker
 from tests.helpers import TempDb, assert_invariants, make_job
 
@@ -65,3 +68,23 @@ def test_remove_leftovers_keeps_the_boxes_of_allocated_and_running_jobs(boxes: B
     assert not any(boxes.runner.exists(name) for name in removed)
     assert started["running"].sh("echo kept").out == b"kept\n"
     assert_invariants()
+
+
+def test_a_shutdown_kills_and_removes_this_instances_boxes_within_its_bound(boxes: Boxes, tmp_path: Path) -> None:
+    """E13-CR-6 (the owner's answer of 2026-12-08) on Docker: a normal stop kills at once and removes every box of
+    this instance, one with a spinning job process among them, within E1_STOP_S, and leaves another instance's box
+    alone (test_e1_shutdown.py covers the rest on FakeRunner)."""
+    other = Boxes(tmp_path / "other" / "data")
+    try:
+        spinning, idle, theirs = boxes.start("job-1-a1"), boxes.start("job-2-a1"), other.start("job-1-a1")
+        docker("exec", "-d", "--user", JOB_USER, spinning.container, "/bin/sh", "-c", "while :; do :; done")
+        e1 = E1Service(boxes.config, boxes.runner, ThreadLauncher(boxes.runner, RealClock()))
+        began = time.monotonic()
+        assert e1.shutdown(E1_STOP_S) is True
+        assert time.monotonic() - began < E1_STOP_S
+        assert boxes.runner.list_sandboxes() == []
+        assert not boxes.runner.exists(spinning.name) and not boxes.runner.exists(idle.name)
+        assert other.runner.list_sandboxes() == ["job-1-a1"]
+        assert theirs.sh("echo still").out == b"still\n"
+    finally:
+        other.clean()

@@ -56,13 +56,16 @@ class Job:
 
 
 class Runner(Recorder):
-    """FakeRunner recording every exec (tests.e1.support.Recorder), whose start() a test can make fail, and whose
-    stop a test can make impossible to confirm (stuck: list_sandboxes keeps naming every sandbox it started)."""
+    """FakeRunner recording every exec (tests.e1.support.Recorder), whose start() a test can make fail, whose stop a
+    test can make impossible to confirm (stuck: list_sandboxes keeps naming every sandbox it started), and whose stop()
+    or remove() of a given sandbox a test can make fail, as Docker's can."""
 
     def __init__(self, clock: Clock) -> None:
         super().__init__(clock)
         self.start_error: Exception | None = None
         self.list_error: Exception | None = None  # raised by list_sandboxes(), as a runner that cannot tell
+        self.stop_errors: dict[str, Exception] = {}  # raised by stop(name) after it is recorded; the box runs on
+        self.remove_errors: dict[str, Exception] = {}  # raised by remove(name); the box stays
         self.stuck = False
         self.specs: list[SandboxSpec] = []
         self.removed = threading.Event()  # set by every remove(): a stop is being confirmed
@@ -76,9 +79,13 @@ class Runner(Recorder):
 
     def stop(self, name: str, grace_s: float) -> None:
         self.stops.append((name, grace_s))
+        if name in self.stop_errors:
+            raise self.stop_errors[name]
         super().stop(name, grace_s)
 
     def remove(self, name: str) -> None:
+        if name in self.remove_errors:
+            raise self.remove_errors[name]
         super().remove(name)
         self.removed.set()
 

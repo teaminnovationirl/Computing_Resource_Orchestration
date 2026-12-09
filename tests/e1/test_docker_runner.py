@@ -2,6 +2,7 @@
 the docker-marked files of tests/e1."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import itertools
 import json
@@ -20,7 +21,7 @@ from app.common.types import Limits
 from app.config import Config
 from app.e1_execution import docker_runner
 from app.e1_execution.docker_runner import FLOOD_BYTES, PROLOGUE, START, DockerRunner, instance_of, worker_env
-from app.e1_execution.sandbox import ExecResult, SandboxError, SandboxSpec
+from app.e1_execution.sandbox import CappedFile, ExecResult, SandboxError, SandboxSpec
 from app.e1_execution.supervisor import SAVE_RETRY_S
 from app.e4_monitoring.recovery import GRACE_S
 
@@ -268,6 +269,26 @@ def test_a_flood_on_a_dropped_stderr_ends_the_same_way(docker: DockerRunner, sta
     assert int((box(state, docker) / "written").read_text()) <= FLOOD_BYTES + (1 << 20)
 
 
+def test_an_output_file_that_cannot_be_written_ends_the_command_and_is_its_error(
+        docker: DockerRunner, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """E13-CR-2: a write the server cannot make (a full disk) is no result. The readers swallowed it, so a short output
+    came back as the whole one, and a program still writing waited for its timeout; exec() raises it, as FakeRunner's
+    does, once the command is ended."""
+    docker.start(spec(tmp_path))
+
+    def full(self: CappedFile, data: bytes) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(CappedFile, "write", full)
+    with pytest.raises(OSError, match="No space left"):
+        run(docker, tmp_path, "print", "x")
+    before, began = len(calls(state)), time.monotonic()
+    with pytest.raises(OSError, match="No space left"):
+        run(docker, tmp_path, "bytes", str(4 << 20), timeout_s=30.0)
+    assert time.monotonic() - began < 10  # ended at the error, not at its timeout
+    assert any(call[0] == "exec" and "kill -9 -1" in call[-1] for call in calls(state)[before:])
+
+
 def test_at_a_timeout_the_commands_cli_ends_before_the_kill_in_its_box(docker: DockerRunner, state: Path,
                                                                        tmp_path: Path,
                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
@@ -303,8 +324,9 @@ def test_at_pids_max_a_helper_kills_and_the_command_runs_once_more(docker: Docke
     result, out, _ = run(docker, tmp_path, "print", "ran")
     assert out.read_bytes() == b"ran\n"  # the CLI's OCI text on its stdout was never captured
     made = calls(state)[before:]
-    assert [call[0] for call in made] == ["exec", "container", "run", "exec", "exec"]
-    helper = made[2]
+    assert [call[0] for call in made] == ["exec", "container", "pause", "run", "unpause", "exec", "exec"]
+    assert made[2][-1] == made[4][-1] == container(docker)
+    helper = made[3]
     pairs = set(zip(helper, helper[1:], strict=False))
     for pair in [("--pid", f"container:{container(docker)}"), ("--user", "65534:65534"), ("--network", "none"),
                  ("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"), ("--pids-limit", "8"),
@@ -321,7 +343,8 @@ def test_a_program_that_takes_every_pid_still_gets_its_control_read(docker: Dock
     before = len(calls(state))
     result, out, _ = run(docker, tmp_path, "hold", "print", "done")
     assert (result.exit_code, out.read_bytes()) == (0, b"done\n")
-    assert [call[0] for call in calls(state)[before:]] == ["exec", "exec", "container", "run", "exec"]
+    assert [call[0] for call in calls(state)[before:]] == ["exec", "exec", "container", "pause", "run", "unpause",
+                                                           "exec"]
 
 
 def test_a_command_that_never_starts_is_sandbox_error_after_one_rescue(docker: DockerRunner, state: Path,
@@ -333,7 +356,68 @@ def test_a_command_that_never_starts_is_sandbox_error_after_one_rescue(docker: D
     before = len(calls(state))
     with pytest.raises(SandboxError, match="did not start"):
         run(docker, tmp_path, "print", "never")
-    assert [call[0] for call in calls(state)[before:]] == ["exec", "container", "run", "exec"]
+    assert [call[0] for call in calls(state)[before:]] == ["exec", "container", "pause", "run", "unpause", "exec"]
+
+
+def test_a_killer_in_the_box_is_frozen_while_the_helper_kills_it(docker: DockerRunner, state: Path,
+                                                                 tmp_path: Path) -> None:
+    """E13-CR-1: a job process that loops kill(-1) kills every exec and helper of the job's user before it acts; the
+    rescue pauses the box, so the helper kills it, then unpauses the box, and the command runs."""
+    docker.start(spec(tmp_path))
+    (box(state, docker) / "killer").write_text("")
+    before = len(calls(state))
+    result, out, _ = run(docker, tmp_path, "print", "ran")
+    assert (result.exit_code, out.read_bytes()) == (0, b"ran\n")
+    assert [call[0] for call in calls(state)[before:]] == ["exec", "container", "pause", "run", "unpause", "exec",
+                                                           "exec"]
+    assert not (box(state, docker) / "paused").exists()
+
+
+def test_the_box_is_unpaused_when_the_helper_fails(docker: DockerRunner, state: Path, tmp_path: Path) -> None:
+    docker.start(spec(tmp_path))
+    folder = box(state, docker)
+    (folder / "hold").write_text("")
+    (folder / "helper_fails").write_text("")
+    with pytest.raises(SandboxError, match="the helper could not kill"):
+        run(docker, tmp_path, "print", "never")
+    assert calls(state)[-1][0] == "unpause"
+    assert not (folder / "paused").exists()
+
+
+RESCUED = ["exec", "exec", "container", "pause", "run", "unpause", "exec"]  # the command, the late call, the rescue, the read
+
+
+def test_a_kill_that_docker_does_not_answer_in_time_goes_to_the_helper(docker: DockerRunner, state: Path,
+                                                                       tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-285, found by the docker suite at review 1's close: a fork bomb starves every exec into its box of the box's
+    CPU (8.3 s at 1,000 millicores, 18 to 21 s at 250, measured), so the kill at its timeout can pass DOCKER_CALL_S; it
+    raised SandboxError, and the case was a sandbox error instead of TLE. A kill that Docker does not answer in time
+    printed no END: like one that cannot start, it goes to the helper (ruling 3, D-278), which kills every job process."""
+    monkeypatch.setattr(docker_runner, "DOCKER_CALL_S", 0.5)
+    docker.start(spec(tmp_path))
+    (box(state, docker) / "starve").write_text("2")
+    before = len(calls(state))
+    result, _, _ = run(docker, tmp_path, "sleep", "30", timeout_s=0.5)
+    assert result.timed_out
+    assert [call[0] for call in calls(state)[before:]] == RESCUED
+    assert not list((box(state, docker) / "jobs").glob("*")) and not (box(state, docker) / "paused").exists()
+
+
+def test_a_control_read_that_docker_does_not_answer_in_time_goes_to_the_helper(docker: DockerRunner, state: Path,
+                                                                               tmp_path: Path,
+                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-285: job processes a program leaves running after its end (a fork's children) starve the control read the
+    same way; it raised SandboxError, and the case was a sandbox error. It goes to the helper, which ends them, and the
+    read is made again."""
+    monkeypatch.setattr(docker_runner, "DOCKER_CALL_S", 0.5)
+    docker.start(spec(tmp_path))
+    (box(state, docker) / "starve").write_text("2")
+    before = len(calls(state))
+    result, out, _ = run(docker, tmp_path, "orphan", "print", "done")
+    assert (result.exit_code, out.read_bytes()) == (0, b"done\n")
+    assert [call[0] for call in calls(state)[before:]] == RESCUED
+    assert not list((box(state, docker) / "jobs").glob("*")) and not (box(state, docker) / "paused").exists()
 
 
 def test_a_command_in_a_box_that_is_not_running_is_sandbox_error(docker: DockerRunner, state: Path,
@@ -420,6 +504,43 @@ def test_the_grace_counts_from_the_term_being_sent_not_from_dockers_answer(docke
     assert 1.0 <= took < 2.2  # the late answer's 1.5 s and the grace's 1.0 s overlap
     assert (box(state, docker) / "status").read_text() == "exited"
     assert isinstance(outcome.get("error"), SandboxError)
+
+
+def test_a_timed_out_commands_time_ends_at_its_timeout_not_after_the_kill(docker: DockerRunner, state: Path,
+                                                                         tmp_path: Path) -> None:
+    """E13-CR-7: the time was read after the CLI's end and the kill in the box, so a TLE row showed the limit plus the
+    kill's time (0.2 to over 1 s on Docker); here the kill answers 1.5 s late."""
+    docker.start(spec(tmp_path))
+    (box(state, docker) / "slow_kill").write_text("1.5")
+    result, _, _ = run(docker, tmp_path, "sleep", "30", timeout_s=0.5)
+    assert result.timed_out
+    assert 500 <= result.wall_ms < 900
+
+
+def test_a_term_that_docker_does_not_answer_in_time_goes_straight_to_the_kill(docker: DockerRunner, state: Path,
+                                                                              tmp_path: Path,
+                                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """E13-CR-3: a TERM exec past DOCKER_CALL_S raised SandboxError before docker kill, so the box ran on and the stop
+    was not confirmed; like a TERM that cannot be delivered, it goes to the kill (design 5, ruling 12)."""
+    monkeypatch.setattr(docker_runner, "DOCKER_CALL_S", 0.5)
+    docker.start(spec(tmp_path))
+    (box(state, docker) / "slow_kill").write_text("2")
+    docker.stop(NAME, 1.0)
+    assert (box(state, docker) / "status").read_text() == "exited"
+
+
+def test_a_stop_that_fails_keeps_nothing_of_its_box(docker: DockerRunner, state: Path, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """E13-CR-8 (D-157): a stop() that raised kept its name among the boxes being stopped for the life of the process,
+    so a later command there read as stopped."""
+    monkeypatch.setattr(docker_runner, "DOCKER_CALL_S", 0.5)
+    docker.start(spec(tmp_path))
+    (state / "hang").write_text("")
+    with pytest.raises(SandboxError, match="did not answer"):
+        docker.stop(NAME, 0)
+    (state / "hang").unlink()
+    result, out, _ = run(docker, tmp_path, "print", "x")
+    assert (result.exit_code, out.read_bytes()) == (0, b"x\n")
 
 
 def test_stop_with_no_grace_kills_at_once_and_sends_no_term(docker: DockerRunner, state: Path,

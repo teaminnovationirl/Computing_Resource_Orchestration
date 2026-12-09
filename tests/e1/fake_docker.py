@@ -6,7 +6,7 @@ line, in <state>/calls.jsonl. It imports nothing from app: it finds the runner's
 A command run through the prologue is a script of words, each alone or with one argument:
 
     print TEXT, stderr TEXT, bytes N, errbytes N, slow SECONDS, sleep SECONDS, exit CODE, peak KIB, cat, oom, trap,
-    ignore-term, hold, marker
+    ignore-term, hold, orphan (a job process left running in the box after the command, as a fork's child), marker
 
 Docker ends a box's commands one after another, and a command whose CLI leaves its output unread never ends there,
 so a kill run in the box waits behind it until that CLI goes (E1-3a step 4, D-277). The fake keeps that: while bytes,
@@ -16,8 +16,12 @@ it ends, and a kill exec waits until no CLI holds it (read or not; the helper ne
 Files a test may write: <state>/hang (every call hangs), <state>/info.json and <state>/info_fail (docker info),
 <state>/images/<name, : as _> (an image that exists); in a box's folder: hold (no exec can start, as at pids.max, until
 a helper kills), hang_exec (a command never reaches its marker), slow_kill (seconds: a kill exec signals at once and
-answers that much later, as Docker does while a killed command's orphans hold its output). A box's folder also holds
-status (running or exited),
+answers that much later, as Docker does while a killed command's orphans hold its output), killer (a job process that
+loops kill(-1): every exec and helper of the job's user dies before it acts, unless the box is paused, E13-CR-1),
+starve (seconds: while a job process is left in the box, a kill or a control read waits that long before it acts and
+answers, as the box's own job processes starve every exec into it of the box's CPU, D-285; a CLI killed meanwhile never
+acts) and helper_fails (the helper cannot start). A box's folder also holds paused (docker pause until docker unpause), status
+(running or exited),
 labels.json, kills (one signal a line: every kill -1 and each prologue's), oom (the oom_kill count), peak (the peak
 file, which each prologue removes), written (the bytes the last flood wrote, after each chunk), attached (the lock)
 and jobs/ (a file per command running; a kill -9 empties it).
@@ -168,13 +172,29 @@ def kill_signal(script: str) -> str:
     return found.group(1) if found else "?"
 
 
+def starved(folder: Path) -> None:
+    """While a job process is left in the box, the box's CPU is theirs: an exec into it waits before it acts."""
+    jobs = folder / "jobs"
+    if (folder / "starve").exists() and jobs.exists() and any(jobs.iterdir()):
+        time.sleep(float((folder / "starve").read_text()))
+
+
+def killed_at_once(folder: Path, user: str) -> bool:
+    """A process of the job's user that starts while a killer runs unfrozen in the box dies before it acts."""
+    return user == "65534:65534" and (folder / "killer").exists() and not (folder / "paused").exists()
+
+
 def run(state: Path, args: list[str]) -> int:
     options, rest = parse(args)
     if "--pid" in options:  # the helper: kill -1 in the box's PID namespace, every pid there free again
         target = box(state, options["--pid"][0].removeprefix("container:"))
         if not running(target):
             return fail("docker: Error response from daemon: cannot join PID of a non running container\n", 125)
+        if (target / "helper_fails").exists() or killed_at_once(target, options["--user"][0]):
+            return fail("docker: Error response from daemon: bind-mount /proc/64971/ns/net -> "
+                        "/var/run/docker/netns/22836b2cd2b6: no such file or directory\n", 125)
         (target / "hold").unlink(missing_ok=True)
+        (target / "killer").unlink(missing_ok=True)
         killed(target, kill_signal(rest[-1]))
         return say(end_of(rest[-1]) + "\n", 0)
     name, image = options["--name"][0], rest[0]
@@ -193,18 +213,24 @@ def run(state: Path, args: list[str]) -> int:
 
 
 def exec_(state: Path, args: list[str]) -> int:
-    _, rest = parse(args)
+    options, rest = parse(args)
     name, command = rest[0], rest[1:]
     folder = box(state, name)
     if not folder.exists():
         return fail(f"Error response from daemon: No such container: {name}\n", 1)
     if not running(folder):
         return fail("Error response from daemon: container 0123abcd is not running\n", 1)
+    if (folder / "paused").exists():
+        return fail("Error response from daemon: Container 0123abcd is paused, unpause the container first\n", 1)
     if (folder / "hold").exists():
         return say(OCI, 128)
+    if killed_at_once(folder, options["--user"][0]):
+        return 137  # killed before its marker or its end marker: nothing said
     script = command[2]
     if "@@orch-start" in script:
         return prologue(folder, script, command[4:])
+    if "memory.events" in script or script.startswith("kill"):
+        starved(folder)
     if "memory.events" in script:
         peak = (folder / "peak").read_text() if (folder / "peak").exists() else ""
         oom = count(folder / "oom")
@@ -312,6 +338,8 @@ def program(folder: Path, argv: list[str], marker: str, base: int) -> int:
             ignore = True
         elif word == "hold":
             (folder / "hold").write_text("")
+        elif word == "orphan":
+            (folder / "jobs" / "orphan").write_text("")  # outlives the command, until a kill -9 empties jobs/
         elif word == "marker":
             err.write(f"{marker} 0\n".encode())
             err.flush()
@@ -327,7 +355,32 @@ def kill(state: Path, args: list[str]) -> int:
         return fail(f"Error response from daemon: cannot kill container: {name}: No such container: {name}\n", 1)
     if not running(folder):
         return fail(f"Error response from daemon: cannot kill container: {name}: container 0123abcd is not running\n", 1)
-    (folder / "status").write_text("exited")
+    (folder / "status").write_text("exited")  # a paused box too: Docker resumes it for the SIGKILL
+    (folder / "paused").unlink(missing_ok=True)
+    return say(name + "\n", 0)
+
+
+def pause(state: Path, args: list[str]) -> int:
+    name = args[-1]
+    folder = box(state, name)
+    if not folder.exists():
+        return fail(f"Error response from daemon: No such container: {name}\n", 1)
+    if not running(folder):
+        return fail(f"Error response from daemon: container {name} is not running\n", 1)
+    if (folder / "paused").exists():
+        return fail(f"Error response from daemon: container {name} is already paused\n", 1)
+    (folder / "paused").write_text("")
+    return say(name + "\n", 0)
+
+
+def unpause(state: Path, args: list[str]) -> int:
+    name = args[-1]
+    folder = box(state, name)
+    if not folder.exists():
+        return fail(f"Error response from daemon: No such container: {name}\n", 1)
+    if not (folder / "paused").exists():
+        return fail(f"Error response from daemon: container {name} is not paused\n", 1)
+    (folder / "paused").unlink()
     return say(name + "\n", 0)
 
 
@@ -388,7 +441,7 @@ def main(argv: list[str]) -> int:
     if (state / "hang").exists():
         time.sleep(3600)
     commands = {"run": run, "exec": exec_, "kill": kill, "rm": rm, "container": container, "ps": ps, "info": info,
-                "image": image}
+                "image": image, "pause": pause, "unpause": unpause}
     command = commands.get(args[0])
     if command is None:
         return fail(f"fake docker: no command {args[0]!r}\n", 2)

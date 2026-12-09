@@ -16,6 +16,7 @@ pytestmark = pytest.mark.docker
 
 TRAPPER = "trap 'echo got-term; exit 0' TERM; sleep 30 & wait"
 IGNORER = "trap '' TERM; sleep 30"
+KILLER = "while :; do kill -9 -1; done"  # every process of its user, again and again (dash's builtin: no fork)
 
 
 def running(box: Box, script: str, out: Path, pool: ThreadPoolExecutor) -> Future[Said]:
@@ -74,6 +75,26 @@ def test_a_programs_kill_of_every_process_it_may_signal_leaves_its_sandbox_worki
     said = box.sh("kill -9 -1; echo after")
     assert said.result.exit_code != 0  # GNU time, the command's first process, was killed with the rest
     assert box.sh("echo alive").out == b"alive\n"
+
+
+def test_a_program_that_kills_again_and_again_times_out_and_leaves_no_killer(boxes: Boxes) -> None:
+    """E13-CR-1: every killer in the box is the job's user (the timeout's kill, the helper), so a program that loops
+    kill(-1, SIGKILL) ends each before it acts, and its TLE became a SandboxError, a failure of the server."""
+    box = boxes.start()
+    said = box.run("/bin/sh", "-c", KILLER, timeout_s=1.0)
+    assert said.result.timed_out
+    assert "kill -9 -1" not in docker("top", box.container)  # from the host: an exec would meet the killer
+    assert box.sh("echo next").out == b"next\n"
+
+
+def test_a_killer_that_outlives_its_command_does_not_fail_the_next_one(boxes: Boxes) -> None:
+    """E13-CR-1: the killer ends GNU time at once, so its command ends (137) after Docker's 2 s output wait while the
+    killer goes on; the next command's prologue, the job's user, is killed before its marker, then the rescue's."""
+    box = boxes.start()
+    said = box.run("/bin/sh", "-c", KILLER, timeout_s=10.0)
+    assert (said.result.exit_code, said.result.timed_out) == (137, False)
+    assert box.sh("echo next").out == b"next\n"
+    assert "kill -9 -1" not in docker("top", box.container)
 
 
 def test_remove_is_idempotent_and_the_box_is_gone_after(boxes: Boxes) -> None:

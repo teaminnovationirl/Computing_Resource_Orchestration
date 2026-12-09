@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.common.clock import FakeClock
 from app.common.types import Limits
 from app.config import Config
 from app.e1_execution.launcher import ThreadLauncher
-from app.e1_execution.sandbox import SandboxSpec
+from app.e1_execution.sandbox import SandboxError, SandboxSpec
 from app.e1_execution.service import E1Service
 from tests.e1.rig import Runner
 from tests.helpers import TempDb, assert_invariants, logged, make_job
@@ -50,6 +52,35 @@ def test_only_allocated_and_running_jobs_keep_their_sandboxes(db: TempDb, tmp_pa
     assert sorted(removed) == sorted({f"job-{job_id}-a1" for job_id in jobs.values()} - kept | {f"job-{gone}-a2"})
     assert runner.stops == [(name, 0.0) for name in removed]
     assert [record["names"] for record in logged(json_log, "sandboxes_removed")] == [removed]
+    assert_invariants()
+
+
+@pytest.mark.parametrize("call", ["stop", "remove"])
+def test_a_sandbox_the_runner_cannot_stop_or_remove_is_named_and_the_others_still_go(
+        db: TempDb, tmp_path: Path, clock: FakeClock, json_log: Path, call: str):
+    """E13-CR-4a (review 1 of E1-3a; ruling 19 revised): one sandbox whose stop or remove fails no longer refuses the
+    start. Catches a remove_leftovers that raises at the first failure (the leftovers after it stay, the start is
+    refused) and one that passes over it unseen: every other leftover is still stopped and removed, one ERROR line
+    sandbox_not_removed names each failed sandbox with its error, and staff get one alert a job, not one a sandbox."""
+    data = tmp_path / "data"
+    runner = Runner(clock)
+    e1 = E1Service(Config(data_dir=data), runner, ThreadLauncher(runner, clock), clock)
+    done, stuck = make_job("completed"), make_job("failed")
+    names = [f"job-{stuck}-a1", f"job-{done}-a1", f"job-{stuck}-a2"]  # a failure first: nothing after it is skipped
+    for name, job_id in zip(names, (stuck, done, stuck), strict=True):
+        sandbox(runner, data, name, job_id)
+    failing = runner.stop_errors if call == "stop" else runner.remove_errors
+    for name in (names[0], names[2]):
+        failing[name] = SandboxError(f"docker {call} {name}: device or resource busy")
+    assert e1.remove_leftovers() == [names[1]]
+    assert runner.list_sandboxes() == [names[0], names[2]]
+    assert runner.stops == [(name, 0.0) for name in names]
+    [error] = logged(json_log, "sandbox_not_removed")
+    assert error["level"] == "ERROR" and error["names"] == [names[0], names[2]]
+    assert error["errors"] == [f"docker {call} {name}: device or resource busy" for name in (names[0], names[2])]
+    assert [line["names"] for line in logged(json_log, "sandboxes_removed")] == [[names[1]]]
+    assert [event for event in db.stubs.hub.events if event.get("type") == "alert"] == [
+        {"type": "alert", "kind": "sandbox_not_removed", "job_id": stuck}]
     assert_invariants()
 
 

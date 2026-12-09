@@ -4,8 +4,8 @@ the rows, their reserve and their write live here, for scripts/capacity.py's CLI
 s0 is the S0 benchmark machine: 32,000 millicores, 131,072 MiB of RAM and two GPUs of 16,384 MiB. host reads this
 machine: os.cpu_count(), MemTotal from /proc/meminfo, and the GPUs that GPU_MODE names (none; two simulated GPUs of
 16,384 MiB; or nvidia-smi). docker reads the Docker machine from docker info, less the headrooms (docker_rows()); the
-server applies it at every start on SANDBOX_BACKEND=docker (load_docker()). Every row gets reserved = ceil(10% of
-total), as resources_reserve_ck requires.
+server applies it at every start on SANDBOX_BACKEND=docker, writing only when a number changed (load_docker()). Every
+row gets reserved = ceil(10% of total), as resources_reserve_ck requires.
 
 apply() refuses while any allocation is open, and never removes a GPU row that allocation history still names.
 """
@@ -41,6 +41,7 @@ ML_PROFILES: Final = ("ml_profile_cpu", "ml_profile_gpu")
 LOCK_ALL = "SELECT resource_id FROM resources ORDER BY resource_id FOR UPDATE"
 ANY_OPEN = "SELECT EXISTS (SELECT 1 FROM allocations WHERE status = 'open')"
 CURRENT = "SELECT resource_id, kind, gpu_index FROM resources"
+HELD = "SELECT kind, gpu_index, total, reserved FROM resources"
 USED = ("SELECT DISTINCT r.gpu_index FROM resources r JOIN allocation_items i USING (resource_id) "
         "WHERE r.resource_id = ANY(%s) ORDER BY r.gpu_index")
 UPDATE = "UPDATE resources SET total = %s, reserved = %s WHERE resource_id = %s"
@@ -271,14 +272,16 @@ def apply(conn: psycopg.Connection[Any] | Tx, rows: list[Row]) -> list[Free]:
 def load_docker(info: Mapping[str, Any], config: Config, *, meminfo_path: Path = MEMINFO,
                 platform: str = sys.platform) -> list[Free]:
     """The server's capacity step on SANDBOX_BACKEND=docker (design 13): docker_rows(), then apply() in one
-    tx("E3") on the server's pool, after the reconciliation and before admission; one INFO line capacity_applied (what
-    docker info said, whether Docker shares the server's OS, each headroom as applied, each row), and one WARNING
-    ml_profile_unfit naming the ML profiles that cannot run here. CapacityError, nothing written, when the machine
-    cannot hold one judge job, when an allocation is still open (a recovery the reconciliation could not finish), or
-    when allocation history names a GPU that GPU_MODE leaves out."""
+    tx("E3") on the server's pool, after the reconciliation and before admission, unless the rows already hold
+    exactly these numbers: then nothing is written (the owner's answer of 2026-12-08, E13-CR-4b). One INFO line
+    capacity_applied (what docker info said, whether Docker shares the server's OS, each headroom as applied, each row,
+    and changed: whether the rows were written), and one WARNING ml_profile_unfit naming the ML profiles that cannot
+    run here. CapacityError, nothing written, when the machine cannot hold one judge job, when the capacity would change
+    while an allocation is still open (a recovery the reconciliation could not finish), or when allocation history
+    names a GPU that GPU_MODE leaves out."""
     machine = docker_rows(info, config, meminfo_path=meminfo_path, platform=platform)
     try:
-        free = retrying(partial(_write, machine.rows))
+        free, changed = retrying(partial(_write, machine.rows))
     except AllocationOpen as exc:
         raise CapacityError("an allocation is still open after the reconciliation, so the capacity cannot change: a "
                             "recovery did not finish in time (the reconcile lines name it); start the server "
@@ -290,12 +293,19 @@ def load_docker(info: Mapping[str, Any], config: Config, *, meminfo_path: Path =
              shared=machine.shared, engine_headroom_millicores=config.engine_headroom_millicores,
              engine_headroom_mib=config.engine_headroom_mib, host_headroom_millicores=config.host_headroom_millicores,
              host_headroom_mib=config.host_headroom_mib if machine.shared else 0,
-             rows=[row._asdict() for row in free])
+             rows=[row._asdict() for row in free], changed=changed)
     if machine.unfit:
         log.warning("ml_profile_unfit", engine="E3", profiles=list(machine.unfit))
     return free
 
 
-def _write(rows: list[Row]) -> list[Free]:
+def _write(rows: list[Row]) -> tuple[list[Free], bool]:
+    """apply() in one tx("E3"), and True; or, when every row already holds the numbers wanted (no row to add, update
+    or delete), the rows as they are and False: nothing is written, so an open allocation refuses nothing. The check
+    runs under apply()'s lock, so no other write comes between it and its answer."""
     with tx("E3") as t:
-        return apply(t, rows)
+        t.execute(LOCK_ALL)
+        held = {(kind, gpu_index): (total, reserved) for kind, gpu_index, total, reserved in t.execute(HELD)}
+        if held == {(row.kind, row.gpu_index): (row.total, row.reserved) for row in rows}:
+            return [Free(*row) for row in t.execute(FREE)], False
+        return apply(t, rows), True
