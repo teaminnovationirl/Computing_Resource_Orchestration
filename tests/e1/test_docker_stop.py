@@ -1,6 +1,7 @@
 """Stopping on real containers (E1-3a, plan "Tests"; design 5): SIGTERM to every job process, then the container's
-kill after the grace; no SIGTERM without a grace; a program's kill(-1, SIGKILL) cannot end its sandbox; remove() is
-idempotent and exists() is False after it."""
+kill after the grace; no SIGTERM without a grace; a program's kill(-1, SIGKILL) cannot end its sandbox; a job process
+that outlives its command is gone when exec() returns (E13-SR-1, D-286); remove() is idempotent and exists() is False
+after it."""
 from __future__ import annotations
 
 import time
@@ -17,6 +18,7 @@ pytestmark = pytest.mark.docker
 TRAPPER = "trap 'echo got-term; exit 0' TERM; sleep 30 & wait"
 IGNORER = "trap '' TERM; sleep 30"
 KILLER = "while :; do kill -9 -1; done"  # every process of its user, again and again (dash's builtin: no fork)
+LEFTOVER = "(trap '' TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo left"  # holds no output: the command ends
 
 
 def running(box: Box, script: str, out: Path, pool: ThreadPoolExecutor) -> Future[Said]:
@@ -95,6 +97,18 @@ def test_a_killer_that_outlives_its_command_does_not_fail_the_next_one(boxes: Bo
     assert (said.result.exit_code, said.result.timed_out) == (137, False)
     assert box.sh("echo next").out == b"next\n"
     assert "kill -9 -1" not in docker("top", box.container)
+
+
+def test_a_job_process_that_outlives_its_command_is_gone_when_exec_returns(boxes: Boxes) -> None:
+    """E13-SR-1: only a timeout, a flood or a failed write killed after a command, so a job process that a command
+    ending by itself left (its output closed, TERM ignored) ran on until the next prologue's kill -9 -1, which is its
+    user's: it could stop that prologue before the kill and work while no timer ran. The control read finds it, and the
+    helper kills it with the box paused (the owner's decision, D-286), before exec() returns."""
+    box = boxes.start()
+    said = box.sh(LEFTOVER)
+    assert (said.result.exit_code, said.out) == (0, b"left\n")
+    assert "sleep 30" not in docker("top", box.container)  # from the host: an exec's prologue would kill it
+    assert box.sh("echo next").out == b"next\n"
 
 
 def test_remove_is_idempotent_and_the_box_is_gone_after(boxes: Boxes) -> None:

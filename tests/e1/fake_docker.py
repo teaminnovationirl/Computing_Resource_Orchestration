@@ -6,7 +6,8 @@ line, in <state>/calls.jsonl. It imports nothing from app: it finds the runner's
 A command run through the prologue is a script of words, each alone or with one argument:
 
     print TEXT, stderr TEXT, bytes N, errbytes N, slow SECONDS, sleep SECONDS, exit CODE, peak KIB, cat, oom, trap,
-    ignore-term, hold, orphan (a job process left running in the box after the command, as a fork's child), marker
+    ignore-term, hold, orphan (a job process left running in the box after the command, as a fork's child), marker,
+    fill (the box's memory held full by what the program leaves behind: files, IPC, E13-SR-3)
 
 Docker ends a box's commands one after another, and a command whose CLI leaves its output unread never ends there,
 so a kill run in the box waits behind it until that CLI goes (E1-3a step 4, D-277). The fake keeps that: while bytes,
@@ -20,8 +21,11 @@ answers that much later, as Docker does while a killed command's orphans hold it
 loops kill(-1): every exec and helper of the job's user dies before it acts, unless the box is paused, E13-CR-1),
 starve (seconds: while a job process is left in the box, a kill or a control read waits that long before it acts and
 answers, as the box's own job processes starve every exec into it of the box's CPU, D-285; a CLI killed meanwhile never
-acts) and helper_fails (the helper cannot start). A box's folder also holds paused (docker pause until docker unpause), status
-(running or exited),
+acts), helper_fails (the helper cannot start), full (every exec fails before its marker or its end, as when what a
+program left holds the box's memory; a helper does not change that) and loud ("out N" or "err N": a kill exec prints N
+bytes there before it acts, as a shell a job process attached to with ptrace could, writing loud_written after each
+chunk, E13-SR-2). A control read that asks (pgrep) is told whether a job process is left. A box's folder also holds
+paused (docker pause until docker unpause), status (running or exited),
 labels.json, kills (one signal a line: every kill -1 and each prologue's), oom (the oom_kill count), peak (the peak
 file, which each prologue removes), written (the bytes the last flood wrote, after each chunk), attached (the lock)
 and jobs/ (a file per command running; a kill -9 empties it).
@@ -45,9 +49,11 @@ HOLD_S = 60.0  # how long a kill waits behind an attached CLI: longer than any o
 OCI = ("OCI runtime exec failed: exec failed: unable to start container process: error executing setns process: "
        "exit status 1; runc init error(s): nsexec-0[13010]: unable to spawn stage-1: Resource temporarily "
        "unavailable\n")
+FULL = ("OCI runtime exec failed: exec failed: unable to start container process: procReady not received (possibly "
+        "OOM-killed)\n")
 VALUED = frozenset({"--name", "--label", "--cpus", "--memory", "--memory-swap", "--pids-limit", "--network",
                     "--cap-drop", "--security-opt", "--ulimit", "--log-driver", "-w", "--user", "--mount", "--tmpfs",
-                    "--pid", "--cgroupns", "--pull", "--filter", "--format"})
+                    "--pid", "--cgroupns", "--pull", "--filter", "--format", "--shm-size", "--sysctl"})
 
 
 def say(text: str, code: int, stream: BinaryIO | None = None) -> int:
@@ -172,11 +178,29 @@ def kill_signal(script: str) -> str:
     return found.group(1) if found else "?"
 
 
+def jobs_left(folder: Path) -> bool:
+    jobs = folder / "jobs"
+    return jobs.exists() and any(jobs.iterdir())
+
+
 def starved(folder: Path) -> None:
     """While a job process is left in the box, the box's CPU is theirs: an exec into it waits before it acts."""
-    jobs = folder / "jobs"
-    if (folder / "starve").exists() and jobs.exists() and any(jobs.iterdir()):
+    if (folder / "starve").exists() and jobs_left(folder):
         time.sleep(float((folder / "starve").read_text()))
+
+
+def loud(folder: Path) -> None:
+    """A kill exec's shell made to print first, without end for the runner: in chunks, loud_written after each."""
+    if not (folder / "loud").exists():
+        return
+    where, size = (folder / "loud").read_text().split()
+    stream, left, written = (sys.stdout.buffer if where == "out" else sys.stderr.buffer), int(size), 0
+    while left > 0:
+        chunk = min(CHUNK, left)
+        stream.write(b"y" * chunk)
+        stream.flush()
+        left, written = left - chunk, written + chunk
+        (folder / "loud_written").write_text(str(written))
 
 
 def killed_at_once(folder: Path, user: str) -> bool:
@@ -222,6 +246,8 @@ def exec_(state: Path, args: list[str]) -> int:
         return fail("Error response from daemon: container 0123abcd is not running\n", 1)
     if (folder / "paused").exists():
         return fail("Error response from daemon: Container 0123abcd is paused, unpause the container first\n", 1)
+    if (folder / "full").exists():
+        return say(FULL, 128)
     if (folder / "hold").exists():
         return say(OCI, 128)
     if killed_at_once(folder, options["--user"][0]):
@@ -234,18 +260,20 @@ def exec_(state: Path, args: list[str]) -> int:
     if "memory.events" in script:
         peak = (folder / "peak").read_text() if (folder / "peak").exists() else ""
         oom = count(folder / "oom")
-        return say(f"low 0\nhigh 0\nmax 0\noom {oom}\noom_kill {oom}\noom_group_kill 0\n--\n{peak}\n{end_of(script)}\n", 0)
+        left = f"{0 if jobs_left(folder) else 1}\n--\n" if "pgrep" in script else ""  # pgrep's exit status
+        return say(f"low 0\nhigh 0\nmax 0\noom {oom}\noom_kill {oom}\noom_group_kill 0\n--\n{left}{peak}\n"
+                   f"{end_of(script)}\n", 0)
     if script.startswith("kill"):
         until = time.monotonic() + HOLD_S
         while not detached(folder) and time.monotonic() < until:
             time.sleep(STEP_S)
+        loud(folder)
         killed(folder, kill_signal(script))
         if (folder / "slow_kill").exists():  # signalled at once, answered late (D-279)
             time.sleep(float((folder / "slow_kill").read_text()))
         return say(end_of(script) + "\n", 0)
     if "pgrep" in script:
-        left = (folder / "jobs").exists() and any((folder / "jobs").iterdir())
-        return say(f"{0 if left else 1}\n{end_of(script)}\n", 0)
+        return say(f"{0 if jobs_left(folder) else 1}\n{end_of(script)}\n", 0)
     return fail(f"fake docker: no script {script!r}\n", 2)
 
 
@@ -340,6 +368,8 @@ def program(folder: Path, argv: list[str], marker: str, base: int) -> int:
             (folder / "hold").write_text("")
         elif word == "orphan":
             (folder / "jobs" / "orphan").write_text("")  # outlives the command, until a kill -9 empties jobs/
+        elif word == "fill":
+            (folder / "full").write_text("")
         elif word == "marker":
             err.write(f"{marker} 0\n".encode())
             err.flush()

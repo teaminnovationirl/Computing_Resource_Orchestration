@@ -41,6 +41,10 @@ ENDED_JOB_FILES: Final[Mapping[str, tuple[str, ...]]] = {
 _PAYLOAD_REF: Final = re.compile(r"payloads/[0-9a-f]{32}")  # jobs.payload_path (D-80)
 WORKER_LOG: Final = "worker.txt"  # the worker child's stderr, beside its spec (launcher.py)
 WORKER_LOG_TAIL_BYTES: Final = 4096  # what of it reaches the server log (the owner's decision of 2026-12-01)
+# What makes that line an ERROR (D-288): a traceback's first line or a frame's, or a JSON line's traceback field.
+_TRACEBACK: Final = b"Traceback (most recent call last):"
+_FRAME: Final = b'  File "'
+_LOGGED_TRACEBACK: Final = b'"traceback": "' + _TRACEBACK
 RUN_FOLDER_MODE: Final = 0o700
 OUT_MODE: Final = 0o777  # user 65534 of the sandbox writes there (plan 9.1); RUN_FOLDER_MODE keeps others out
 # An unpacked archive, as E2's payload folder: read by the sandbox user through a read-only mount, never written.
@@ -407,12 +411,21 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _holds_traceback(tail: bytes) -> bool:
+    """Whether worker.txt's tail holds a Python traceback (D-288): a line of one, written raw by a child that crashed,
+    or the traceback field of one of its JSON lines (app/common/logging.py to_stderr). JSON escapes every value's
+    newlines and quotes, so text quoted inside a value starts no line and forges no field."""
+    return _LOGGED_TRACEBACK in tail or any(line.startswith((_TRACEBACK, _FRAME)) for line in tail.split(b"\n"))
+
+
 def report_worker_log(folder: Path, job_id: int, attempt_id: int) -> None:
     """Before an attempt's files go (the owner's decision of 2026-12-01): a non-empty worker.txt, the worker child's
     stderr, which can carry text the student controls (an exception's message quoting a compiler's output), goes into
-    the server log as one ERROR line, worker_stderr, with the job and attempt ids and its last WORKER_LOG_TAIL_BYTES
-    decoded with backslash escapes; the JSON log escapes the rest, so no text of it can forge a line. Only that tail is
-    read, whatever the file's size; a file that is no plain file is not opened. Never raises."""
+    the server log as one line, worker_stderr, with the job and attempt ids and its last WORKER_LOG_TAIL_BYTES
+    decoded with backslash escapes; the JSON log escapes the rest, so no text of it can forge a line. The line is a
+    WARNING, as a student can make the runner warn at will, and an ERROR when that tail holds a traceback (the owner's
+    decision of 2026-12-09, E13-SR-4, D-288). Only that tail is read, whatever the file's size; a file that is no
+    plain file is not opened. Never raises."""
     path = folder / WORKER_LOG
     try:
         found = _lstat(path)
@@ -421,8 +434,9 @@ def report_worker_log(folder: Path, job_id: int, attempt_id: int) -> None:
         with open(path, "rb") as file:
             file.seek(max(0, found.st_size - WORKER_LOG_TAIL_BYTES))
             tail = file.read(WORKER_LOG_TAIL_BYTES)
-        log.error("worker_stderr", engine="E1", job_id=job_id, attempt_id=attempt_id, bytes=found.st_size,
-                  tail=tail.decode("utf-8", "backslashreplace"))
+        (log.error if _holds_traceback(tail) else log.warning)(
+            "worker_stderr", engine="E1", job_id=job_id, attempt_id=attempt_id, bytes=found.st_size,
+            tail=tail.decode("utf-8", "backslashreplace"))
     except OSError:
         log.exception("worker_stderr_unread", engine="E1", job_id=job_id, attempt_id=attempt_id)
 

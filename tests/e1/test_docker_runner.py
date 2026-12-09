@@ -114,6 +114,8 @@ def test_start_runs_one_box_with_every_flag_of_design_3(docker: DockerRunner, st
                  ("--mount", f"type=bind,source={given.job_dir.resolve()},target=/job,readonly"),
                  ("--tmpfs", "/out:rw,exec,nosuid,nodev,size=32m,mode=1777"),
                  ("--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"),  # noqa: S108 (the box's /tmp)
+                 ("--shm-size", "4m"), ("--sysctl", "kernel.shm_rmid_forced=1"), ("--sysctl", "kernel.msgmni=4"),
+                 ("--sysctl", "kernel.sem=250 1000 32 16"),  # E13-SR-3 (D-287)
                  ("--label", f"orch.instance={docker.instance}"), ("--label", "orch.job_id=1042"),
                  ("--label", "orch.attempt_id=77")]:
         assert pair in pairs, pair
@@ -418,6 +420,48 @@ def test_a_control_read_that_docker_does_not_answer_in_time_goes_to_the_helper(d
     assert (result.exit_code, out.read_bytes()) == (0, b"done\n")
     assert [call[0] for call in calls(state)[before:]] == RESCUED
     assert not list((box(state, docker) / "jobs").glob("*")) and not (box(state, docker) / "paused").exists()
+
+
+def test_a_job_process_left_after_its_command_is_killed_with_the_box_paused(docker: DockerRunner, state: Path,
+                                                                           tmp_path: Path) -> None:
+    """E13-SR-1 (D-286): a command that ended by itself was followed by no kill, so a job process it left ran on until
+    the next prologue, its own user's, which it could stop before the kill. The control read, as the idle user, tells
+    that one is left, and the helper kills it with the box paused before exec() returns."""
+    docker.start(spec(tmp_path))
+    before = len(calls(state))
+    result, out, _ = run(docker, tmp_path, "orphan", "print", "done")
+    assert (result.exit_code, out.read_bytes()) == (0, b"done\n")
+    assert [call[0] for call in calls(state)[before:]] == ["exec", "exec", "container", "pause", "run", "unpause"]
+    assert not list((box(state, docker) / "jobs").glob("*")) and not (box(state, docker) / "paused").exists()
+
+
+def test_a_control_read_that_fails_again_after_the_helper_is_a_memory_kill(docker: DockerRunner, state: Path,
+                                                                           tmp_path: Path) -> None:
+    """E13-SR-3's backstop (D-287): when what a program left behind holds its box's memory, no exec can start there,
+    the helper (every job process killed) changes nothing, and the read after it failed too: SandboxError, a failure of
+    the server. Only the program's leavings can hold the memory then: memory_limit, its peak unknown."""
+    docker.start(spec(tmp_path))
+    before = len(calls(state))
+    result, out, _ = run(docker, tmp_path, "print", "done", "fill")
+    assert (result.exit_code, result.oom_killed, result.peak_ram_mib) == (0, True, None)
+    assert out.read_bytes() == b"done\n"
+    assert [call[0] for call in calls(state)[before:]] == RESCUED
+
+
+@pytest.mark.parametrize("stream", ["out", "err"])
+def test_a_docker_call_that_prints_without_end_is_cut_at_its_cap(docker: DockerRunner, state: Path, tmp_path: Path,
+                                                                stream: str) -> None:
+    """E13-SR-2 (D-156): every docker call kept all it printed. A job process attached with ptrace to the kill exec's
+    shell, its own user, could make it print without end into the worker's memory. Each stream is read up to 1 MiB;
+    past it the call's CLI is killed and the call fails, so the kill goes to the helper."""
+    docker.start(spec(tmp_path))
+    folder = box(state, docker)
+    (folder / "loud").write_text(f"{stream} {64 << 20}")
+    before = len(calls(state))
+    result, _, _ = run(docker, tmp_path, "sleep", "30", timeout_s=0.5)
+    assert result.timed_out
+    assert int((folder / "loud_written").read_text()) <= (1 << 20) + (1 << 20)  # the cap, then a chunk and the pipe
+    assert [call[0] for call in calls(state)[before:]] == RESCUED
 
 
 def test_a_command_in_a_box_that_is_not_running_is_sandbox_error(docker: DockerRunner, state: Path,

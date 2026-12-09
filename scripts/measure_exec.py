@@ -53,15 +53,15 @@ def allowance(p95_s: float) -> float:
 
 
 def run(config: Config, count: int, clock: Clock) -> list[float]:
-    """count commands that do nothing, each through exec() in one box on config.data_dir (its folders made inside it);
-    the seconds of each, from the call to its return. The box is stopped and removed at the end, also after an error.
-    SandboxError when Docker, the image or a command fails."""
+    """count commands that do nothing, each through exec() in one box on config.data_dir (its folders and its output
+    file made inside it, as every path must be); the seconds of each, from the call to its return. The box is stopped
+    and removed at the end, also after an error. SandboxError when Docker, the image or a command fails."""
     runner = DockerRunner(config, clock)
     runner.check()
     job_dir, out_dir = config.data_dir / "job", config.data_dir / "out"
     for folder in (job_dir, out_dir):
         folder.mkdir(parents=True, exist_ok=True)
-    stdout = config.data_dir.parent / "measure_exec.out"  # what /bin/true prints: nothing
+    stdout = config.data_dir / "measure_exec.out"  # what /bin/true prints: nothing
     samples: list[float] = []
     try:
         runner.start(SandboxSpec(NAME, LIMITS, job_dir, out_dir, {"orch.job_id": "1", "orch.attempt_id": "1"}))

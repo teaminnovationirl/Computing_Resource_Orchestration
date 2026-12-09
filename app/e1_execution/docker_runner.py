@@ -7,9 +7,12 @@ command is `docker exec -i` as JOB_USER through PROLOGUE, which kills what the c
 command's own oom_score_adj to 1000 (the kernel's OOM killer then takes a job process before an idle one), prints the
 start marker with memory.events' oom_kill count on stderr, and runs the command under GNU time. The runner's own timer
 counts from the marker, so the start of a command inside Docker is not charged to the program. One control read as
-IDLE_USER after the command gives oom_kill after it (the memory verdict, never exit 137) and the command's peak. When
-an exec cannot start while its box runs (every pid taken), a helper container in the box's PID namespace kills every
-job process and the exec is tried once more (E1-3's spike, rulings in docs/SUMMARY.md).
+IDLE_USER after the command gives oom_kill after it (the memory verdict, never exit 137), the command's peak and whether
+a job process outlived it. When an exec cannot start while its box runs (every pid taken), and when a job process
+outlived its command, a helper container in the box's PID namespace kills every job process with the box paused, and
+the exec is tried once more (E1-3's spike, rulings in docs/SUMMARY.md; E13-SR-1). What a program leaves in its box
+(files, SysV IPC) stays well under the smallest box's memory; a box it still fills after the helper is memory_limit
+(E13-SR-3). Every docker call is bounded in time and in what it prints (E13-SR-2).
 
 Its methods may be called from any thread. A worker child process builds its own (worker.make_runner()), which never
 saw start(): nothing about a box is kept between calls but the names this runner is stopping.
@@ -38,10 +41,18 @@ IDLE_USER: Final = "65533:65533"  # the box's own processes (docker-init, sleep)
 JOB_USER: Final = "65534:65534"   # every job command and every kill (plan 9.3)
 OUT_MIB: Final = 32  # /out and /tmp: tmpfs charged to the box's memory, nothing on the host disk (D-264, proposals)
 TMP_MIB: Final = 32
+# What outlives a program in its box stays well under the smallest box, 128 MiB (E13-SR-3, D-287, proposals): /out,
+# /tmp and /dev/shm, at most MSG_QUEUES SysV message queues (about 1 MiB of kernel memory each at most) and SEMAPHORES
+# (SEMMSL SEMMNS SEMOPM SEMMNI: 1,000 in 16 sets, under 100 KiB), 72 MiB in all; a SysV shared memory segment goes with
+# its last process.
+SHM_MIB: Final = 4
+MSG_QUEUES: Final = 4
+SEMAPHORES: Final = "250 1000 32 16"
 FLOOD_BYTES: Final = 16 << 20  # read past a file's cap before a command is ended as a flood (D-149, D-265)
 CHUNK_BYTES: Final = 65536
 LINE_BYTES: Final = 4096       # a line the CLI prints before the start marker
 NOISE_BYTES: Final = 2048      # of what the CLI says outside a command, kept for the log
+CALL_BYTES: Final = 1 << 20    # of each stream of a docker call; one that prints more is ended (E13-SR-2, D-156)
 # Bounds on the docker CLI, in real seconds like the launcher's joins, not timers of an attempt (D-269, proposals).
 DOCKER_CALL_S: Final = 10.0  # each control call
 DOCKER_RUN_S: Final = 60.0   # a box's start, and the helper's
@@ -62,14 +73,17 @@ PROLOGUE: Final = (
     'n=-; while read -r k v; do [ "$k" = oom_kill ] && n=$v; done </sys/fs/cgroup/memory.events; '
     f"printf '%s %s\\n' {START} \"$n\" >&2; "
     f'exec /usr/bin/time -q -f %M -o {PEAK_FILE} "$@"')
-CONTROL: Final = (f"cat /sys/fs/cgroup/memory.events; echo --; "
+_ANY_JOB: Final = "pgrep -u 65534 >/dev/null; echo $?"  # 0 while a job process runs in the box, 1 when none does
+# The peak comes last: its file is the job user's, so what it holds cannot be read as the events or the status.
+CONTROL: Final = (f"cat /sys/fs/cgroup/memory.events; echo --; {_ANY_JOB}; echo --; "
                   f"dd if={PEAK_FILE} iflag=nonblock,nofollow bs=64 count=1 status=none; echo; echo {END}")
-JOBS_LEFT: Final = f"pgrep -u 65534 >/dev/null; echo $?; echo {END}"
+JOBS_LEFT: Final = f"{_ANY_JOB}; echo {END}"
 _NAME: Final = re.compile(r"job-[0-9]{1,18}-a[0-9]{1,3}")  # supervisor.Supervisor.name
 _IMAGE: Final = re.compile(r"[a-z0-9][a-z0-9._/:@-]{0,254}")
 _DIGITS: Final = re.compile(r"[0-9]{1,18}")
 _MARKER: Final = re.compile(re.escape(START.encode()) + rb" ([0-9]{1,12}|-)")
 _KIB: Final = re.compile(r"[0-9]{1,12}")
+_REAL: Final = RealClock()  # the docker CLI's bounds are real seconds, whatever clock the runner's timers use (D-269)
 
 
 def find_docker() -> str:
@@ -131,6 +145,53 @@ class _Ran:
     timed_out: bool
     flooded: bool
     oom_before: int | None  # memory.events' oom_kill as the prologue read it; None when it could not
+
+
+@dataclass(frozen=True)
+class _Control:
+    """What the control read after a command tells."""
+    oom_kill: int | None  # memory.events' count; None when no read could run, after the helper too: memory_limit
+    peak_kib: int | None  # the command's peak; None when GNU time wrote none, or what is there is no number
+    jobs_left: bool       # a job process outlived the command (E13-SR-1)
+
+
+class _Kept:
+    """What one docker call prints: stdout and stderr, each read on a thread of its own and kept up to CALL_BYTES.
+    done is set once both have ended, or once either has gone past CALL_BYTES (over), which ends the call (E13-SR-2)."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        if process.stdout is None or process.stderr is None:
+            raise RuntimeError("the CLI's output is not piped")
+        self.out, self.err = bytearray(), bytearray()
+        self.over = threading.Event()
+        self.done = threading.Event()
+        self._lock = threading.Lock()
+        self._open = 2
+        pipes = cast(io.BufferedReader, process.stdout), cast(io.BufferedReader, process.stderr)  # Popen's default
+        self._threads = [threading.Thread(target=self._read, args=(pipe, kept), daemon=True, name="e1-docker-call")
+                         for pipe, kept in ((pipes[0], self.out), (pipes[1], self.err))]
+        for thread in self._threads:
+            thread.start()
+
+    def join(self, timeout_s: float) -> None:
+        for thread in self._threads:
+            thread.join(timeout_s)
+
+    def _read(self, pipe: io.BufferedReader, kept: bytearray) -> None:
+        try:
+            while chunk := pipe.read1(CHUNK_BYTES):
+                if len(kept) + len(chunk) > CALL_BYTES:
+                    self.over.set()
+                    self.done.set()
+                    return
+                kept += chunk
+        except (OSError, ValueError):  # the pipe broke or was closed under the reader: as an end
+            pass
+        finally:
+            with self._lock:
+                self._open -= 1
+                if self._open == 0:
+                    self.done.set()
 
 
 class _Sink:
@@ -313,6 +374,8 @@ class DockerRunner:
             "--mount", f"type=bind,source={source},target=/job,readonly",
             "--tmpfs", f"/out:rw,exec,nosuid,nodev,size={OUT_MIB}m,mode=1777",
             "--tmpfs", f"/tmp:rw,noexec,nosuid,nodev,size={TMP_MIB}m,mode=1777",  # noqa: S108 (the box's /tmp)
+            "--shm-size", f"{SHM_MIB}m", "--sysctl", "kernel.shm_rmid_forced=1",
+            "--sysctl", f"kernel.msgmni={MSG_QUEUES}", "--sysctl", f"kernel.sem={SEMAPHORES}",
             self._image, "sleep", "infinity"], DOCKER_RUN_S)
         if said.code != 0:
             raise SandboxError(f"{spec.name} did not start: {said.short()}")
@@ -341,9 +404,12 @@ class DockerRunner:
                 raise SandboxError(f"{name} was stopped before the command ended")
         if ran.oom_before is None:
             raise SandboxError(f"{name}: memory.events cannot be read in the box")
-        oom_after, peak_kib = self._control(box, name)
-        return ExecResult(0 if ran.flooded else ran.exit_code, ran.wall_ms, ran.timed_out, oom_after > ran.oom_before,
-                          truncated, err_truncated, None if peak_kib is None else -(-peak_kib // 1024))
+        control = self._control(box, name)
+        if control.jobs_left:  # none outlives its command: the next prologue is their user's (E13-SR-1, D-286)
+            self._rescue(box, name)
+        oom_killed = control.oom_kill is None or control.oom_kill > ran.oom_before
+        return ExecResult(0 if ran.flooded else ran.exit_code, ran.wall_ms, ran.timed_out, oom_killed, truncated,
+                          err_truncated, None if control.peak_kib is None else -(-control.peak_kib // 1024))
 
     def _command(self, box: str, argv: list[str], stdin: Path | None, out: _Sink, err: _Sink,
                  timeout_s: float) -> _Ran | None:
@@ -361,13 +427,15 @@ class DockerRunner:
                 source.close()  # the CLI holds its own handle
         streams = _Streams(self._clock, out, err, process)
         try:
-            return self._watch(box, process, streams, timeout_s)
+            ran = self._watch(box, process, streams, timeout_s)
         finally:
             _finish(process, streams)
+        if ran is None:  # logged once the readers ended: why it did not start is on stdout, kept only after started
+            log.warning("exec_not_started", engine="E1", sandbox=box, said=streams.said())
+        return ran
 
     def _watch(self, box: str, process: subprocess.Popen[bytes], streams: _Streams, timeout_s: float) -> _Ran | None:
         if not streams.started.wait(EXEC_START_S) or streams.marker_at is None:
-            log.warning("exec_not_started", engine="E1", sandbox=box, said=streams.said())
             return None
         if streams.said():
             log.warning("docker_said", engine="E1", sandbox=box, said=streams.said())
@@ -402,23 +470,26 @@ class DockerRunner:
         return _Ran(code, round((ended_at - streams.marker_at) * 1000), timed_out, flooded or streams.flooded.is_set(),
                     streams.oom_before)
 
-    def _control(self, box: str, name: str) -> tuple[int, int | None]:
-        """oom_kill after the command, and its peak in KiB (None when GNU time wrote none, or what is there is no
-        number): one exec as IDLE_USER, and once more after the helper when it could not start or was not answered in
-        time (D-285)."""
+    def _control(self, box: str, name: str) -> _Control:
+        """What the control read after a command tells: one exec as IDLE_USER, whom no job process can signal, and once
+        more after the helper when it could not start or was not answered in time (D-285). When that one fails too,
+        every job process gone, only what the program left behind can hold the box's memory: oom_kill None, which is
+        memory_limit, never a failure of the server (E13-SR-3, D-287)."""
         said = self._in_box(box, IDLE_USER, CONTROL)
         if not said.ran:
             self._rescue(box, name)
-            said = self._call(["exec", "--user", IDLE_USER, box, "/bin/sh", "-c", CONTROL], DOCKER_CALL_S)
-        if not said.ran:
-            raise SandboxError(f"{name}: the control read did not run: {said.short()}")
+            said = self._in_box(box, IDLE_USER, CONTROL)
+            if not said.ran:
+                log.warning("control_read_failed", engine="E1", sandbox=name, said=said.short())
+                return _Control(None, None, False)
         events, _, rest = said.out.partition("\n--\n")
+        status, _, rest = rest.partition("\n--\n")
         oom = next((int(value) for key, _, value in (line.partition(" ") for line in events.splitlines())
                     if key == "oom_kill" and _KIB.fullmatch(value)), None)
         if oom is None:
             raise SandboxError(f"{name}: the box's memory.events has no oom_kill")
         peak = rest.split(END, 1)[0].strip()
-        return oom, int(peak) if _KIB.fullmatch(peak) else None
+        return _Control(oom, int(peak) if _KIB.fullmatch(peak) else None, status.strip() != "1")
 
     def _kill_jobs(self, box: str) -> None:
         """SIGKILL to every job process of the box, from the helper when no exec can start there or Docker does not
@@ -438,8 +509,9 @@ class DockerRunner:
             return _Said(-1, "", str(exc))
 
     def _rescue(self, box: str, name: str) -> None:
-        """An exec that could not start, or a kill that did not run: when the box runs, every pid is taken or a job
-        process kills each process of the job's user that starts (a loop of kill(-1), E13-CR-1). So the box is paused
+        """An exec that could not start, a kill that did not run, or job processes that outlived their command
+        (E13-SR-1): when the box runs, every pid is taken, or a job process kills each process of the job's user that
+        starts (a loop of kill(-1), E13-CR-1), or may stop it, being its user. So the box is paused
         (its cgroup frozen: no job process runs, forks or kills) while a helper container in its PID namespace kills
         every job process, which SIGKILL still ends when frozen (cgroup v2), then unpaused, whatever the helper did.
         SandboxError when the box is not running, cannot be paused or unpaused, or the helper fails."""
@@ -553,14 +625,33 @@ class DockerRunner:
         return labels
 
     def _call(self, args: list[str], timeout_s: float) -> _Said:
+        """One docker call, bounded in real seconds (timeout_s, D-269) and in what it prints: each stream is kept up
+        to CALL_BYTES, and a call that prints more is ended there (E13-SR-2, D-156). SandboxError for either, and for a
+        docker that cannot be run."""
         try:
-            done = subprocess.run([*self._docker, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=timeout_s, check=False)
-        except subprocess.TimeoutExpired:
-            raise SandboxError(f"docker {args[0]} did not answer within {timeout_s:g} s") from None
+            process = subprocess.Popen([*self._docker, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE)
         except OSError as exc:
             raise SandboxError(f"docker cannot be run: {exc}") from exc
-        return _Said(done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace"))
+        deadline = _REAL.monotonic() + timeout_s
+        kept = _Kept(process)
+        try:
+            if not _REAL.wait(kept.done, timeout_s):
+                raise SandboxError(f"docker {args[0]} did not answer within {timeout_s:g} s")
+            if kept.over.is_set():
+                raise SandboxError(f"docker {args[0]} printed more than {CALL_BYTES} bytes")
+            try:
+                code = process.wait(max(0.0, deadline - _REAL.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise SandboxError(f"docker {args[0]} did not answer within {timeout_s:g} s") from None
+        finally:
+            _end_cli(process)  # a call that failed leaves no CLI, and its readers end with the pipes
+            kept.join(EXEC_END_S)
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+        return _Said(code, kept.out.decode(errors="replace"), kept.err.decode(errors="replace"))
 
 
 def _kill(signal: int) -> str:

@@ -172,6 +172,45 @@ def test_make_runner_builds_the_docker_runner_of_the_settings(tmp_path: Path, mo
     assert runner.instance == instance_of(tmp_path) and not runner.runs_ml
 
 
+FAKE_DOCKER = Path(__file__).with_name("fake_docker.py")
+# The worker child as the launcher starts it, its runner on the fake CLI (argv: fake_docker.py, its state, the spec).
+ON_FAKE = ("import sys\n"
+           "from app.e1_execution import docker_runner, worker\n"
+           "fake, state = sys.argv[1:3]\n"
+           "worker.make_runner = lambda config: docker_runner.DockerRunner(config, docker=[sys.executable, fake, state])\n"
+           "sys.exit(worker.main(sys.argv[3:]))\n")
+
+
+def test_the_childs_warnings_reach_its_stderr_as_json_lines_with_their_fields(tmp_path: Path):
+    """E13-SR-4 (D-288): the child never configured its log, so DockerRunner's warnings reached its stderr, worker.txt,
+    through logging's lastResort as bare event names, their fields lost. They are JSON lines with every field, on
+    stderr only: stdout is the protocol. The first exec here cannot start (the fake box holds every pid), so it is
+    rescued."""
+    data, state = tmp_path / "data", tmp_path / "fake"
+    (state / "images").mkdir(parents=True)
+    (state / "images" / "judge-c_1").write_text("")
+    payload = data / "payloads" / ("a" * 32)
+    payload.mkdir(parents=True)
+    (payload / "prog.c").write_text("int main(void) { return 0; }\n")
+    folder = Files(data).new_run(1042, 1)
+    runner = DockerRunner(Config(data_dir=data), docker=[sys.executable, str(FAKE_DOCKER), str(state)])
+    runner.start(SandboxSpec("job-1042-a1", Limits(1000, 256, None, 28), payload, folder.out,
+                             {"orch.job_id": "1042", "orch.attempt_id": "1"}))
+    (state / "boxes" / f"orch-{runner.instance}-job-1042-a1" / "hold").write_text("")
+    spec = folder.folder / "spec.json"
+    spec.write_bytes(spec_for(folder.folder, plan="once").encode())
+    done = subprocess.run([sys.executable, "-c", ON_FAKE, str(FAKE_DOCKER), str(state), str(spec)], capture_output=True,
+                          cwd=ROOT, env={**os.environ, "DATA_DIR": str(data)}, check=False, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert [parse_line(line).t for line in done.stdout.splitlines(keepends=True)][-2:] == ["compiled", "done"]
+    logged = [json.loads(line) for line in done.stderr.splitlines()]
+    assert [line["event"] for line in logged] == ["exec_not_started", "sandbox_rescued"]
+    for line in logged:
+        assert (line["level"], line["engine"]) == ("WARNING", "E1") and "job-1042-a1" in line["sandbox"], line
+        assert "ts" in line
+    assert "OCI runtime exec failed" in logged[0]["said"]
+
+
 def test_the_child_process_reports_a_refused_setting_and_never_loads_the_database(tmp_path: Path):
     """`python -m app.e1_execution.worker <spec>` as the subprocess launcher starts it: a runner its settings cannot
     build prints one error line and exits 1; importing the worker loads no psycopg, so a child stays small."""

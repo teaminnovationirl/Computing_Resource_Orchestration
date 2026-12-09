@@ -21,7 +21,8 @@ class SandboxSpec:
     name: str                # "job-<job_id>-a<attempt_no>"
     limits: Limits
     job_dir: Path            # mounted read-only at /job
-    out_dir: Path            # mounted read-write at /out: RunFolder.out, never the attempt's folder (D-143)
+    out_dir: Path            # RunFolder.out, never the attempt's folder (D-143): /out in FakeRunner; DockerRunner
+                             # checks it but mounts nothing there, its box's /out being a tmpfs (OUT_MIB, E13-SR nit)
     labels: dict[str, str]   # {"orch.job_id": "1042", "orch.attempt_id": "77"}
 
 

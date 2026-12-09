@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import BinaryIO, Final, Literal, TypeGuard, cast, get_args
 
 from app.common.clock import Clock, RealClock
+from app.common.logging import to_stderr
 from app.config import Config
 from app.e1_execution.docker_runner import DockerRunner
 from app.e1_execution.files import RunFolder
@@ -256,6 +257,7 @@ def make_runner(config: Config) -> SandboxRunner:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    to_stderr()  # the runner's warnings reach worker.txt as JSON lines, every field kept (E13-SR-4)
     args = list(sys.argv[1:] if argv is None else argv)
     emit = stream_emit(sys.stdout.buffer)
     try:
