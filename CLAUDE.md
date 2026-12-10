@@ -90,6 +90,8 @@ another engine's internal modules.
 - pytest -q runs everything that needs no Docker. pytest -q -m docker needs
   a Docker engine with cgroup v2 and the judge image: Docker Desktop's WSL2
   engine on Windows, or Linux (docker info shows Cgroup Version: 2).
+- node --test "tests/web/js/*.test.mjs" runs the pages' logic (Node 22.7 or
+  later, no npm package); pytest -q runs it and skips it without Node.
 - Concurrency tests: real threads, separate connections, a Barrier, 100
   repetitions. A flaky test is a race: fix the race, never add a sleep.
 - Every system test ends with assert_invariants() from tests/helpers.py.
@@ -99,6 +101,7 @@ docker compose up -d db          # PostgreSQL 16 for development
 ./scripts/reset_db.sh            # roles, schema, seed
 pytest -q                        # unit and integration tests
 pytest -q -m docker              # sandbox tests: Docker running, cgroup v2, the judge image
+node --test "tests/web/js/*.test.mjs"   # the pages' logic; Node 22.7 or later
 docker build -t judge-c:1 sandbox/   # docker, the default backend, needs Docker running and this image
 $env:SANDBOX_BACKEND = "fake"    # FakeRunner, runs no program, loopback only
 python -m app.main --host 127.0.0.1 --port 8000   # one process; the lab PC passes --host 0.0.0.0

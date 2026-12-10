@@ -1,0 +1,249 @@
+"""The pages as the server serves them (the review page slice, D-292 to D-300), through create_app() without its
+lifespan, so no database and no Docker: each file's status, its pinned type, section 19's headers and no-cache; the pin
+holding when the OS's type table says text/plain; every src, href and import resolving under web/; the text-only rules
+(D-292) in every page and script; the token's storage named only in api.js (D-294); every '/api/...' and '/ws/...'
+literal of a script a route of the app."""
+from __future__ import annotations
+
+import dataclasses
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Final
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.routing import Match, Mount
+
+from app.config import Config
+from app.e4_monitoring.api import CSP
+from app.main import WEB, create_app
+
+PINNED: Final = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8"}
+# The slice's files, part by part (D-225): A's base and login, B's playground, C's monitor
+SLICE: Final = ("index.html", "css/app.css", "js/api.js", "js/live.js", "js/dom.js", "js/page.js", "js/login.js",
+                 "playground.html", "js/playground.js", "system.html", "js/system.js")
+PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html"})  # section 18's names (D-293)
+# Sinks that parse markup or run text as code (C-5a's innerHTML check, D-292); a comment naming one fails too
+FORBIDDEN_JS: Final = {
+    "innerHTML": re.compile(r"\binnerHTML\b"),
+    "outerHTML": re.compile(r"\bouterHTML\b"),
+    "insertAdjacentHTML": re.compile(r"\binsertAdjacentHTML\b"),
+    "document.write": re.compile(r"\bdocument\s*\.\s*write(ln)?\b"),
+    "eval": re.compile(r"\beval\s*\("),
+    "new Function": re.compile(r"\bnew\s+Function\b"),
+    "setAttribute of an on* or style attribute": re.compile(r"setAttribute\s*\(\s*['\"`](on|style\b)", re.I),
+    "a javascript: URL": re.compile(r"javascript:", re.I),
+    "a timer given a string": re.compile(r"set(Timeout|Interval)\s*\(\s*['\"`]"),
+}
+STORAGE: Final = re.compile(r"\b(sessionStorage|localStorage)\b")
+ROUTE_LITERAL: Final = re.compile(r"['\"`](/(?:api|ws)/[^'\"`?]*)")
+TEMPLATE_PART: Final = re.compile(r"\$\{[^}]*\}")
+IMPORT: Final = re.compile(r"""\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]""")
+PAGE_LITERAL: Final = re.compile(r"['\"`]/?([A-Za-z0-9_-]+\.html)\b")
+
+
+def files() -> list[Path]:
+    return sorted(path for path in WEB.rglob("*") if path.is_file())
+
+
+def scripts() -> list[Path]:
+    return sorted((WEB / "js").glob("*.js"))
+
+
+def pages() -> list[Path]:
+    return sorted(WEB.glob("*.html"))
+
+
+@pytest.fixture(scope="module")
+def app(cfg: Config, tmp_path_factory: pytest.TempPathFactory) -> FastAPI:
+    return create_app(dataclasses.replace(cfg, data_dir=tmp_path_factory.mktemp("data")))
+
+
+@pytest.fixture
+def client(app: FastAPI) -> TestClient:
+    return TestClient(app)  # outside a with block: no lifespan, so no engine and no database
+
+
+def edge_headers(headers: httpx.Headers) -> tuple[str | None, ...]:
+    return tuple(headers.get(name) for name in ("content-security-policy", "x-content-type-options", "referrer-policy",
+                                                "cache-control"))
+
+
+class Tags(HTMLParser):
+    """Each start tag of a page with its attributes, and the text inside each script and style element."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.inline: list[str] = []
+        self._open: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+        if tag in ("script", "style"):
+            self._open = tag
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append((tag, dict(attrs)))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == self._open:
+            self._open = None
+
+    def handle_data(self, data: str) -> None:
+        if self._open is not None and data.strip():
+            self.inline.append(f"<{self._open}>{data.strip()[:40]}")
+
+
+def parsed(page: Path) -> Tags:
+    tags = Tags()
+    tags.feed(page.read_text(encoding="utf-8"))
+    tags.close()
+    return tags
+
+
+def test_the_slices_files_exist_and_every_file_is_a_page_a_script_or_the_stylesheet():
+    """Catches a file of the slice missing, and a file under web/ of a type _Pages does not pin."""
+    present = {path.relative_to(WEB).as_posix() for path in files()}
+    assert set(SLICE) <= present, sorted(set(SLICE) - present)
+    assert {path.suffix for path in files()} <= set(PINNED), sorted(present)
+
+
+def test_each_file_is_served_whole_with_its_pinned_type_the_edge_headers_and_no_cache(client: TestClient):
+    """Catches a page, script or stylesheet served without section 19's headers or the CSP as built (D-292), with
+    the OS's type (D-300: under nosniff a script served as text/plain never runs), or without no-cache, so a changed
+    page would wait for the browser's own expiry."""
+    for path in files():
+        reply = client.get("/" + path.relative_to(WEB).as_posix())
+        assert reply.status_code == 200, path
+        assert reply.content == path.read_bytes(), path
+        assert reply.headers["content-type"] == PINNED[path.suffix], path
+        assert edge_headers(reply.headers) == (CSP, "nosniff", "no-referrer", "no-cache"), path
+    root = client.get("/")
+    assert (root.status_code, root.content) == (200, (WEB / "index.html").read_bytes())
+    assert root.headers["content-type"] == PINNED[".html"]
+    assert edge_headers(root.headers) == (CSP, "nosniff", "no-referrer", "no-cache")
+
+
+def test_an_unchanged_file_answers_304_and_keeps_no_cache(client: TestClient):
+    """no-cache makes the browser ask each time; an unchanged file then costs a 304 (D-300)."""
+    first = client.get("/js/api.js")
+    again = client.get("/js/api.js", headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304 and again.content == b""
+    assert again.headers["cache-control"] == "no-cache"
+
+
+def test_the_pin_holds_when_the_os_table_says_text_plain_and_other_types_keep_starlettes(
+        cfg: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Catches _Pages taking the type from the OS's table (Windows reads it from the registry, D-300): with the table
+    saying text/plain for everything, each page, script and stylesheet keeps its type; a file of another type gets
+    what the table says, as Starlette gives it."""
+    web = tmp_path / "web"
+    (web / "js").mkdir(parents=True)
+    for name in ("index.html", "js/a.js", "app.css", "notes.txt"):
+        (web / name).write_bytes(b"x")
+    monkeypatch.setattr("starlette.responses.guess_type", lambda *_args, **_kwargs: ("text/plain", None))
+    client = TestClient(create_app(dataclasses.replace(cfg, data_dir=tmp_path), web=web))
+    for name, wanted in (("index.html", PINNED[".html"]), ("js/a.js", PINNED[".js"]), ("app.css", PINNED[".css"]),
+                         ("notes.txt", "text/plain; charset=utf-8")):
+        reply = client.get("/" + name)
+        assert (reply.status_code, reply.headers["content-type"]) == (200, wanted), name
+        assert reply.headers["cache-control"] == "no-cache", name
+
+
+def test_every_page_loads_one_module_script_and_the_stylesheet_from_web_and_nothing_inline():
+    """Catches an inline script or style, an on* or style attribute, a javascript: URL (the CSP would refuse them:
+    a dead page, D-292), a src or href that does not resolve under web/, and a page without its language, charset,
+    viewport (section 1's 360 px) or the data: favicon (no request for /favicon.ico)."""
+    assert pages(), "no page under web/"
+    for page in pages():
+        tags = parsed(page)
+        assert tags.inline == [], (page.name, tags.inline)
+        for tag, attrs in tags.tags:
+            assert tag != "style", page.name
+            for name, value in attrs.items():
+                assert not name.startswith("on") and name != "style", (page.name, tag, name)
+                assert "javascript:" not in (value or "").lower(), (page.name, tag, name)
+        found = {tag for tag, _ in tags.tags}
+        assert {"html", "head", "title", "body"} <= found, page.name
+        html = next(attrs for tag, attrs in tags.tags if tag == "html")
+        assert html.get("lang") == "en", page.name
+        metas = [attrs for tag, attrs in tags.tags if tag == "meta"]
+        assert {"charset": "utf-8"} in metas, page.name
+        assert {"name": "viewport", "content": "width=device-width, initial-scale=1"} in metas, page.name
+        script_tags = [attrs for tag, attrs in tags.tags if tag == "script"]
+        assert len(script_tags) == 1 and script_tags[0].get("type") == "module", page.name
+        links = [attrs for tag, attrs in tags.tags if tag == "link"]
+        assert {"rel": "icon", "href": "data:,"} in links, page.name
+        assert {"rel": "stylesheet", "href": "css/app.css"} in links, page.name
+        for attrs in [*script_tags, *links, *(a for t, a in tags.tags if t in ("a", "img"))]:
+            target = attrs.get("src") or attrs.get("href") or ""
+            if target == "data:,":
+                continue
+            assert not re.match(r"[a-z]+:|//", target), (page.name, target)  # no other site, no scheme
+            assert (WEB / target.lstrip("/")).is_file(), (page.name, target)
+
+
+def test_an_empty_status_line_takes_no_room_and_stays_in_the_page():
+    """Catches the blank band under the login page's header (the owner's look, D-309): whatever gives the status line
+    its room is 0 while it is empty. It is not taken out of the page (display or visibility): a screen reader may not
+    read a live region's first message when the region appears with it."""
+    css = re.sub(r"/\*.*?\*/", "", (WEB / "css" / "app.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+    rules = {selector.strip(): dict(tuple(part.strip() for part in line.split(":", 1))
+                                    for line in body.split(";") if line.strip())
+             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)}
+    room = {name for name, value in rules[".status"].items()
+            if re.match(r"(min-height|height|margin|padding|border)", name) and value != "0"}
+    assert room, "the status line has no room to give back"
+    empty = rules.get(".status:empty", {})
+    assert {name: empty.get(name) for name in sorted(room)} == dict.fromkeys(sorted(room), "0")
+    assert not {"display", "visibility"} & set(empty)
+
+
+def test_every_import_resolves_under_web_js_and_every_page_named_is_one_of_section_18s():
+    """Catches a module importing a file that is not there (the page dies at load) or anything from another site,
+    and a link to a page name section 18 does not give (D-293)."""
+    for script in scripts():
+        text = script.read_text(encoding="utf-8")
+        for match in IMPORT.finditer(text):
+            target = match.group(1) or match.group(2)
+            assert target.startswith("./") and target.endswith(".js"), (script.name, target)
+            assert (script.parent / target).resolve().is_file(), (script.name, target)
+        for name in PAGE_LITERAL.findall(text):
+            assert name in PAGE_NAMES, (script.name, name)
+
+
+@pytest.mark.parametrize("rule", sorted(FORBIDDEN_JS))
+def test_no_script_parses_markup_or_runs_text_as_code(rule: str):
+    """C-5a's innerHTML check, with every other sink (D-292): every server text and program output reaches the page
+    through textContent, so no script names a sink, not even in a comment."""
+    for script in scripts():
+        assert not FORBIDDEN_JS[rule].search(script.read_text(encoding="utf-8")), (rule, script.name)
+
+
+def test_the_tokens_storage_is_named_only_in_api_js():
+    """Catches a second place that reads or writes the token (D-294): only api.js names sessionStorage, and nothing
+    names localStorage before C-5a's lab sittings."""
+    for script in scripts():
+        named = set(STORAGE.findall(script.read_text(encoding="utf-8")))
+        assert named == ({"sessionStorage"} if script.name == "api.js" else set()), (script.name, named)
+
+
+def test_every_api_and_hub_path_a_script_names_is_a_route_of_the_app(app: FastAPI):
+    """Catches a page calling a path the server does not have (a typo is a 404 the page shows as a failure), with
+    each ${...} part read as an id."""
+    routes = [route for route in app.routes if not isinstance(route, Mount)]
+    named = 0
+    for script in scripts():
+        for literal in ROUTE_LITERAL.findall(script.read_text(encoding="utf-8")):
+            path = TEMPLATE_PART.sub("1", literal)
+            kind = "websocket" if path.startswith("/ws/") else "http"
+            scope = {"type": kind, "path": path, "root_path": "", "method": "GET", "headers": [], "query_string": b""}
+            assert any(route.matches(scope)[0] in (Match.FULL, Match.PARTIAL) for route in routes), (script.name,
+                                                                                                    literal)
+            named += 1
+    assert named > 0
