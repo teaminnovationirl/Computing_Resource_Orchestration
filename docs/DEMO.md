@@ -32,6 +32,8 @@ status line says Live.
   compiler's output under it.
 - **An endless loop**: in C, `int main(void) { for (;;) {} }`. The Run is stopped at C's limit of 5 s and the verdict
   is "Time limit exceeded", in amber.
+- **Too much memory**: in Python, `print(len(b"x" * 10**9))`. The Run is stopped at its container's memory limit: the
+  job line says "failed", in red, and the reason is "memory limit exceeded".
 - **HTML is text**: in Python, `print("<b>bold</b><script>alert(1)</script>")`. The output shows the tags as typed;
   nothing is bold and nothing runs.
 
@@ -75,7 +77,8 @@ come, first served" afterwards.
 - **Live**: the page has its live connection; states, capacity and the queue change as they happen. The monitor
   also reads the queue and the running jobs every 5 s while it is visible (D-304).
 - **Live updates lost. Trying again in N s.**: the connection dropped (the server restarted, or the network). The
-  page reconnects by itself, waiting at most 8 s between tries, then reads everything again. Nothing is lost: a Run
-  keeps running on the server.
+  page reconnects by itself, waiting at most 8 s between tries, then reads everything again. Nothing is lost: while
+  the network is down a Run keeps running on the server, and a server that stopped or crashed queues its running jobs
+  again when it starts (at most twice a job), so the page ends at the new run's result.
 - **Paused: this account opened a newer page.**: the same user opened a fourth page, and the oldest gives way. Click
   in that page or switch back to its tab to resume it.

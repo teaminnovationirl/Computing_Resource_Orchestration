@@ -1,16 +1,19 @@
 // The playground (D-298, design 7): a Run of C, C++, Java or Python with one input, sent as FormData with its text
 // field first (D-231); the code and the input sized before sending, the server's 400 still the authority. The job is
-// followed by one read of GET /api/jobs/{id}, then by the user topic's job_state events, each applied only when its
-// `at` is newer than the last state applied, to the microsecond (D-47); an end reads the result once; a job with no
-// end by time_limit_s + 10 s after its last state is read once more, never again (section 15). A requeue (released,
-// then queued again) is followed like a new start. Every output and server text is shown as text.
-import { api, retryWaitMs, runtime } from './api.js';
+// followed by one read of GET /api/jobs/{id}, then by the user topic's job_state events; a state is applied only when
+// its `at` is newer than the last one applied, to the microsecond (D-47), and a read applies every state the page
+// missed, in the history's order (D-311). An end reads the result once, and the job again for its reason unless it
+// completed; a job with no end by time_limit_s + 10 s after its last state is read once more, never again (section
+// 15). A requeue (released, then queued again) is followed like a new start. Every output and server text is shown as
+// text.
+import { api, retryWaitMs, runtime, token } from './api.js';
 import { attr, el, setText } from './dom.js';
 import { atMicros, connectLive } from './live.js';
 import { liveText, startPage } from './page.js';
 
 const SOURCE_MAX_BYTES = 65536;  // copies of the server's SOURCE_MAX_BYTES and STDIN_MAX_BYTES (its 400 decides)
 const STDIN_MAX_BYTES = 1048576;
+const INPUT_SHOWN_MAX = 65536;  // characters of the input shown back: a browser lays out 1 MiB of lines for seconds
 const RETRIES_MAX = 3;  // a Run's 429 or 503 is sent again at most this often, then shown
 const LATE_S = 10;  // the one-time read: time_limit_s + LATE_S after the last state applied
 const ACTIVE = new Set(['queued', 'admitted', 'allocated', 'running']);
@@ -127,7 +130,10 @@ export async function start() {
   let language = LANGUAGES[0];
   let live = liveText('connecting');
   let sending = false;
-  let f = null;  // the followed job: {id, input, limit, at, state, end, verdict, timedOut, result, timer, lateDone}
+  // The followed job, or null: {id, input, limit, at, state, turn, end, verdict, timedOut, result, said, timer,
+  // lateDone}. turn counts its ends and its new starts; result is none, reading, read, missing (the server has none) or
+  // failed (read again at the next resync); said: the status line speaks of this job.
+  let f = null;
 
   function fieldError(name, message) {
     setText(errors[name], message);
@@ -151,16 +157,20 @@ export async function start() {
     output.replaceChildren();
   }
 
+  // The job line's colour. A completed Run may still have hit its time limit: only its result, read, makes it green.
+  function tone() {
+    if (ACTIVE.has(f.state)) return 'job-active';
+    if (f.end !== 'completed') return f.end === null ? '' : 'job-bad';
+    if (f.result === 'reading') return 'job-active';
+    if (verdictWords(f.verdict, f.timedOut)?.[1]) return 'job-warn';
+    return f.result === 'read' ? 'job-ok' : '';
+  }
+
   function showJob() {
     const words = f.state === 'released' ? `${f.end ?? 'finished'}, CPU and memory released`
       : Object.hasOwn(WORDS, f.state) ? WORDS[f.state] : f.state;
     setText(job, `Job ${f.id}: ${words}`);
-    const ended = f.state === 'released' ? f.end : f.state;
-    let tone = ENDS.has(ended) ? 'job-bad' : '';
-    if (ended === 'completed') tone = verdictWords(f.verdict, f.timedOut)?.[1] ? 'job-warn' : 'job-ok';
-    // A completed Run may still have hit its time limit: green waits for the result that says it did not.
-    if (ACTIVE.has(f.state) || (ended === 'completed' && f.result === 'reading')) tone = 'job-active';
-    job.className = `job ${tone}`.trim();
+    job.className = `job ${tone()}`.trim();
   }
 
   function showFacts(facts) {
@@ -173,24 +183,28 @@ export async function start() {
     return said === null ? [] : [['Verdict', said[0], said[1] ? 'warn' : '']];
   }
 
-  function stream(title, id, value, cut) {
+  // Why the job failed or was cancelled, from its history: a student's events carry no reason.
+  function reasonFact(rows) {
+    const reason = f.end === 'completed' ? undefined : endOf(rows)?.reason;
+    return reason === undefined ? [] : [['Reason', reason, 'warn']];
+  }
+
+  function stream(title, id, value, cut, note = 'The program printed more; the rest was cut.') {
     const parts = [el('h3', {}, title), el('pre', { id, class: 'stream' }, typeof value === 'string' ? value : '')];
-    if (cut === true) {
-      parts.push(el('p', { id: `${id}-note`, class: 'note' }, 'The program printed more; the rest was cut.'));
-    }
+    if (cut === true) parts.push(el('p', { id: `${id}-note`, class: 'note' }, note));
     return parts;
   }
 
-  function showResult(result) {
-    if (result.compiled === false) {
-      f.verdict = 'Compilation Error';  // the server's word for it, should the end have come without one
-      showFacts(verdictFact());
+  function showResult(result, rows) {
+    const first = Array.isArray(result.runs) ? result.runs[0] : undefined;
+    if (result.compiled === false) f.verdict = 'Compilation Error';  // the server's word, should the end have had none
+    f.timedOut = first?.timed_out === true;
+    const facts = [...verdictFact(), ...reasonFact(rows)];
+    if (result.compiled !== true) {  // no program ran: the code was refused, or its compiler was stopped (null)
+      showFacts(facts);
       output.replaceChildren(...stream('Compiler output', 'compile-output', result.compile_output, false));
       return;
     }
-    const first = Array.isArray(result.runs) ? result.runs[0] : undefined;
-    f.timedOut = first?.timed_out === true;
-    const facts = verdictFact();
     if (first !== null && typeof first === 'object') {
       // A Run the sandbox stopped may have no time: the limit is said alone, never "null ms".
       const time = [typeof first.time_ms === 'number' ? `${first.time_ms} ms` : null,
@@ -203,14 +217,16 @@ export async function start() {
     output.replaceChildren(
       ...stream('Output', 'stdout', first?.stdout, first?.stdout_truncated),
       ...stream('Error output', 'stderr', first?.stderr, first?.stderr_truncated),
-      ...(f.input === null ? [] : [el('h3', {}, 'Input'), el('pre', { id: 'input-copy', class: 'stream' }, f.input)]));
+      ...(f.input === null ? [] : stream('Input', 'input-copy', f.input.slice(0, INPUT_SHOWN_MAX),
+        f.input.length > INPUT_SHOWN_MAX,
+        `Only the first ${INPUT_SHOWN_MAX} characters are shown; the program was given all of it.`)));
   }
 
-  function showNoResult(data, reason) {
-    const end = endOf(data?.history);
-    if (typeof data?.verdict === 'string' && data.verdict !== '') f.verdict = data.verdict;
-    showFacts([['State', end?.to ?? f.end ?? f.state], ...verdictFact(),
-      ['Reason', end?.reason ?? 'none recorded'], ['Result', reason ?? 'none']]);
+  // An end the server has no result for, said from the history: its own 404 says "no result yet" of every released job.
+  function showNoResult(rows) {
+    const ran = rows.some((row) => row.to === 'running');
+    const none = f.end === 'completed' ? 'no longer kept' : ran ? 'none' : 'none: it never ran';
+    showFacts([['State', f.end ?? f.state], ...verdictFact(), ...reasonFact(rows), ['Result', none]]);
     output.replaceChildren();
   }
 
@@ -236,85 +252,88 @@ export async function start() {
     }, (f.limit + LATE_S) * 1000);
   }
 
-  function apply(state, at, verdict, end) {
+  // One state, from an event or a history row: false unless it is newer than the last one applied. At an end, and at a
+  // new start after one (FR-14), what the page shows and says about the job is out of date.
+  function step(state, at, verdict) {
     const micros = atMicros(at);
-    if (typeof state !== 'string' || micros === null || (f.at !== null && micros <= f.at)) return;
-    const wasEnded = f.state !== null && !ACTIVE.has(f.state);
+    if (typeof state !== 'string' || micros === null || (f.at !== null && micros <= f.at)) return false;
+    const active = ACTIVE.has(state);
+    if (active !== (f.state === null || ACTIVE.has(f.state))) {
+      Object.assign(f, { turn: f.turn + 1, end: null, verdict: null, timedOut: false, result: 'none' });
+      clearResult();
+      if (f.said) status.set(...live);
+      f.said = false;
+    }
     f.at = micros;
     f.state = state;
-    if (ACTIVE.has(state)) {
-      if (wasEnded) {  // requeued after its end (FR-14): a new start
-        f.result = 'none';
-        f.end = null;
-        clearResult();
-      }
-      f.verdict = null;
-      f.timedOut = false;
-      runButton.disabled = true;
-      arm(true);
-    } else {
-      disarm();
-      runButton.disabled = false;
-      if (ENDS.has(state)) f.end = state;
-      else f.end ??= end?.to ?? null;
-      if (typeof verdict === 'string' && verdict !== '') f.verdict = verdict;
-      if (f.result === 'none') readResult(f);
-    }
+    if (ENDS.has(state)) f.end = state;
+    if (!active && typeof verdict === 'string' && verdict !== '') f.verdict = verdict;
+    return true;
+  }
+
+  // The page after the states just applied, newer ones or none.
+  function settle(newer) {
+    runButton.disabled = ACTIVE.has(f.state);
+    arm(newer);
+    if (!ACTIVE.has(f.state) && f.result === 'none') readResult(f);
     showJob();
   }
 
+  // Applies the states the page has not seen; returns the history's rows, or null when they could not be read.
   async function readJob(followed) {
     const done = await api(`/api/jobs/${followed.id}`);
     if (f !== followed) return null;
     const data = done.data;
-    if (done.status !== 200 || data === null || typeof data !== 'object') {
+    const rows = done.status === 200 && Array.isArray(data?.history) ? data.history : null;
+    if (rows === null) {
       if (done.status !== 401) {
-        status.set(done.status === 0 ? `The server did not answer about job ${followed.id}.`
-          : `Job ${followed.id}: ${typeof data?.error === 'string' ? data.error : `the server answered ${done.status}`}.`,
-        'error');
+        const reason = typeof data?.error === 'string' ? data.error : `the server answered ${done.status}`;
+        status.set(done.status === 0 ? `The server did not answer about job ${f.id}.` : `Job ${f.id}: ${reason}.`,
+          'error');
+        f.said = true;
       }
       if (f.state === null) runButton.disabled = false;
       return null;
     }
     if (Number.isInteger(data.time_limit_s) && data.time_limit_s > 0) f.limit = data.time_limit_s;
-    const history = Array.isArray(data.history) ? data.history : [];
-    apply(data.state, history.at(-1)?.at ?? data.submitted_at, data.verdict, endOf(history));
-    arm(false);
-    return data;
+    let newer = false;  // the verdict is the latest attempt's: an earlier end given it loses it at the next start
+    for (const row of rows) if (step(row.to, row.at, data.verdict)) newer = true;
+    if (!ACTIVE.has(f.state)) f.end ??= endOf(rows)?.to ?? null;  // its release was seen, its end missed
+    settle(newer);
+    return rows;
   }
 
   async function readResult(followed) {
     followed.result = 'reading';
+    const { turn } = followed;
+    const late = () => f !== followed || f.turn !== turn;  // another Run, or queued again meanwhile
     const done = await api(`/api/jobs/${followed.id}/run`);
-    if (f !== followed || followed.result !== 'reading') return;  // another Run, or requeued meanwhile
-    if (done.status === 200 && done.data !== null && typeof done.data === 'object') {
-      followed.result = 'done';
-      showResult(done.data);
+    if (late()) return;
+    const result = done.status === 200 && done.data !== null && typeof done.data === 'object' ? done.data : null;
+    if (result === null && done.status !== 404) {
+      f.result = 'failed';
       showJob();
-      return;
-    }
-    const reason = typeof done.data?.error === 'string' ? done.data.error : null;
-    if (done.status === 404) {
-      followed.result = 'done';
-      const data = await readJob(followed);
-      if (f === followed && !ACTIVE.has(f.state)) {
-        showNoResult(data, reason);
-        showJob();
+      if (done.status !== 401) {
+        const reason = typeof done.data?.error === 'string' ? done.data.error : `the server answered ${done.status}`;
+        status.set(`The result of job ${f.id} could not be read: ${
+          done.status === 0 ? 'the server did not answer' : reason}.`, 'error');
+        f.said = true;
       }
       return;
     }
-    followed.result = 'failed';
+    const rows = result !== null && f.end === 'completed' ? [] : await readJob(followed);
+    if (late()) return;
+    if (rows === null) f.result = 'failed';  // readJob() said so
+    else f.result = result === null ? 'missing' : 'read';
+    if (result !== null) showResult(result, rows);
+    else if (rows !== null) showNoResult(rows);
     showJob();
-    if (done.status !== 401) {
-      status.set(`The result of job ${followed.id} could not be read: ${
-        done.status === 0 ? 'the server did not answer' : reason ?? `the server answered ${done.status}`}.`, 'error');
-    }
   }
 
   function follow(id, input) {
     unfollow();
-    f = { id, input, limit: null, at: null, state: null, end: null, verdict: null, timedOut: false, result: 'none',
-      timer: null, lateDone: false };
+    f = { id, input, limit: null, at: null, state: null, turn: 0, end: null, verdict: null, timedOut: false,
+      result: 'none', said: false, timer: null, lateDone: false };
     runButton.disabled = true;
     setText(job, `Job ${id}: reading its state`);
     job.className = 'job job-active';
@@ -333,7 +352,9 @@ export async function start() {
       const wait = retryWaitMs(done.retryAfterS ?? 1);
       status.set(`${reason ?? 'the server is busy'}. Trying again in ${Math.max(1, Math.ceil(wait / 1000))} s.`,
         'wait');
-      runtime.setTimeout(() => submit(sent, tries + 1), wait);
+      runtime.setTimeout(() => {
+        if (token() === sent.login) submit(sent, tries + 1);  // never another login's Run (D-310: a page shown again)
+      }, wait);
       return;
     }
     sending = false;
@@ -346,10 +367,12 @@ export async function start() {
     if (done.status === 409 && Number.isInteger(id)) {
       status.set(`${reason ?? 'a job of yours is still active'}. Following job ${id}.`, 'info');
       follow(id, null);
+      f.said = true;
       return;
     }
     runButton.disabled = false;
     setText(job, IDLE);
+    job.className = 'job';
     if (done.status === 401) return;  // api() opened the login
     if (done.status === 400 && Object.hasOwn(FIELDS, done.data?.field ?? '')) {
       status.set(...live);
@@ -370,7 +393,7 @@ export async function start() {
 
   runButton.addEventListener('click', () => {
     if (sending) return;
-    const sent = { language, code: fields.code.value, input: fields.input.value };
+    const sent = { login: token(), language, code: fields.code.value, input: fields.input.value };
     if (!checked(sent)) return;
     sending = true;
     runButton.disabled = true;
@@ -384,14 +407,14 @@ export async function start() {
   connectLive({
     onEvent(message) {
       if (message.type === 'job_state' && f !== null && message.job_id === f.id) {
-        apply(message.state, message.at, message.verdict, null);
+        if (step(message.state, message.at, message.verdict)) settle(true);
       }
     },
     onResync() {
       if (f === null) return;
       const followed = f;
       readJob(followed).then(() => {
-        if (f === followed && f.state !== null && !ACTIVE.has(f.state) && f.result === 'failed') readResult(f);
+        if (f === followed && f.result === 'failed') readResult(f);
       });
     },
     onStatus(kind, detail) {

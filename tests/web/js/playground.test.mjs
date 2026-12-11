@@ -1,11 +1,14 @@
-// playground.js (D-298): the Run's FormData in order with its language's file name; the size checks before sending;
-// 201 and 409 followed; 429 and 503 retried at most 3 times; 408, 413, 507 and status 0 said; the followed job's
-// states applied only when newer, to the microsecond; the first read covering events before the 201; the one-time
-// read at time_limit_s + 10 s, never again; an end read once, a 404 showing the verdict and the reason; onResync; the
-// result as text, hostile output included; the starters; a label for every input.
+// playground.js (D-298, D-311): the Run's FormData in order with its language's file name; the size checks before
+// sending; 201 and 409 followed; 429 and 503 retried at most 3 times, with the code Run was pressed with and only for
+// the login that pressed it; 408, 413, 507 and status 0 said; the followed job's states applied only when newer, to
+// the microsecond, and every one the page missed read from the history; the first read covering events before the
+// 201; the one-time read at time_limit_s + 10 s, never again; an end read once, a 404 showing the verdict and the
+// reason, a stopped Run saying why; two Runs on one page kept apart; onResync; the result as text, hostile output
+// included; the starters; a label for every input.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeEvent, byId, flush, install, tagged, type, unlabelled } from './fakes.mjs';
+import { keepToken } from '../../../web/js/api.js';
 import { LANGUAGES, start } from '../../../web/js/playground.js';
 import { atMicros } from '../../../web/js/live.js';
 
@@ -52,6 +55,21 @@ async function run(env, { code = 'int main(void) { return 0; }', input = 'hello\
   type(byId('input'), input);
   byId('run').click();
   await flush();
+}
+
+// The socket lost and back: hello, so onResync.
+async function reconnected(env) {
+  env.socket.serverClose(1006);
+  await env.clock.advance(8000);
+  env.socket.open();
+  env.socket.hello(['user:u1']);
+  await flush();
+}
+
+// The job as GET /api/jobs/42 gives it with these history rows, each [state, at, reason].
+function history(rows, { state = rows.at(-1)[0], verdict = null, id = 42 } = {}) {
+  return { ...job(state, T(0), { verdict, id }), history: rows.map(([to, at, reason = 'test'], k) => (
+    { from: k === 0 ? null : rows[k - 1][0], to, actor: 'E1', reason, at })) };
 }
 
 // A Run answered 201 for job 42, its first read answered with state at at.
@@ -118,6 +136,82 @@ test('a 201 follows the new job: Run stays disabled until it ends, then the resu
   assert.equal(env.clock.pending, 0);  // the followed job's timer is dropped at its end
 });
 
+test('two Runs on one page: the first result goes at once, and its job changes nothing any more', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [200, RESULT]);
+  env.event('completed', T(3), { verdict: 'Ran 1' });
+  await flush();
+  assert.equal(byId('stdout').textContent, 'hello\n');
+  env.server.on('POST /api/jobs', undefined);
+  byId('run').click();
+  await flush();
+  assert.equal(byId('output').textContent, '');
+  assert.equal(byId('outcome').textContent, '');
+  env.event('released', T(4));
+  assert.equal(byId('run').disabled, true);  // the first job's release gives nothing back to the second Run
+  assert.match(byId('job').textContent, /Sending/);
+});
+
+test("a first job's answer that comes after the second Run is dropped", async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', undefined);
+  env.event('completed', T(3), { verdict: 'Ran 1' });
+  await flush();
+  env.server.on('POST /api/jobs', [201, { job_id: 43, state: 'queued', need_class: 3 }]);
+  env.server.on('GET /api/jobs/43', [200, job('running', T(6), { id: 43 })]);
+  env.server.on('GET /api/jobs/43/run', undefined);
+  byId('run').click();
+  await flush();
+  env.event('completed', T(7), { job_id: 43, verdict: 'Ran 1' });
+  await flush();
+  env.server.pending('GET /api/jobs/42/run')[0].answer(200, RESULT);
+  await flush();
+  assert.equal(byId('stdout') === null, true);
+  env.server.pending('GET /api/jobs/43/run')[0].answer(200, { ...RESULT, runs: [{ ...RESULT.runs[0],
+    stdout: 'output of 43' }] });
+  await flush();
+  assert.match(byId('job').textContent, /43/);
+  assert.equal(byId('stdout').textContent, 'output of 43');
+});
+
+test("a job of the same user's other page changes nothing here", async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.event('failed', T(5), { job_id: 41 });
+  await flush();
+  assert.match(byId('job').textContent, /Job 42: running/);
+  assert.equal(byId('run').disabled, true);
+});
+
+test('a failed or a cancelled job is red, also once released', async () => {
+  for (const state of ['failed', 'cancelled']) {
+    const { env } = await playground();
+    await following(env, 'running', T(2));
+    env.server.on('GET /api/jobs/42/run', [404, { error: 'no result yet' }]);
+    env.server.on('GET /api/jobs/42', [200, job(state, T(3))]);
+    env.event(state, T(3));
+    await flush();
+    assert.equal(byId('job').classList.contains('job-bad'), true, state);
+    env.event('released', T(4));
+    assert.equal(byId('job').classList.contains('job-bad'), true, `${state}, released`);
+  }
+});
+
+test("a 409's words leave the status line when the job they speak of ends", async () => {
+  const { env } = await playground();
+  env.server.on('POST /api/jobs', [409, { error: 'job 42 is still running', job_id: 42 }]);
+  env.server.on('GET /api/jobs/42', [200, job('running', T(2))]);
+  env.server.on('GET /api/jobs/42/run', [200, RESULT]);
+  await run(env);
+  assert.match(byId('status').textContent, /still running/);
+  env.event('completed', T(3), { verdict: 'Ran 1' });
+  await flush();
+  assert.equal(byId('status').textContent, 'Live');
+  assert.equal(byId('input-copy') === null, true);  // another page's Run: this one never had its input
+});
+
 test('a 409 with job_id follows that job and says so', async () => {
   const { env } = await playground();
   env.server.on('POST /api/jobs', [409, { error: 'you already have a code job', job_id: 42 }]);
@@ -148,6 +242,50 @@ test('429 and 503 are retried after Retry-After at most 3 times, then shown', as
     assert.equal(byId('run').disabled, false);
     const [first, last] = [env.server.sent('POST /api/jobs')[0], env.server.sent('POST /api/jobs')[3]];
     assert.deepEqual(last.fields.map(([name]) => name), first.fields.map(([name]) => name));
+  }
+});
+
+test('a retry waits its Retry-After plus the jitter, says so, and the line is Live again after the 201', async () => {
+  const { env } = await playground({ random: 0.5 });
+  env.server.on('POST /api/jobs', [503, { error: 'the server is busy: try again' }, { 'Retry-After': '2' }]);
+  await run(env);
+  assert.match(byId('status').textContent, /the server is busy: try again\. Trying again in 3 s\./);
+  await env.clock.advance(2249);
+  assert.equal(env.server.sent('POST /api/jobs').length, 1);
+  env.server.on('POST /api/jobs', [201, { job_id: 42, state: 'queued', need_class: 3 }]);
+  env.server.on('GET /api/jobs/42', [200, job('queued', T(1))]);
+  await env.clock.advance(1);
+  assert.equal(env.server.sent('POST /api/jobs').length, 2);
+  assert.equal(byId('status').textContent, 'Live');
+});
+
+test('a retry sends what Run was pressed with, not what is typed during the wait', async () => {
+  const { env } = await playground({ random: 0 });
+  env.server.on('POST /api/jobs', [503, { error: 'busy' }, { 'Retry-After': '2' }]);
+  await run(env, { code: 'first', input: 'one' });
+  type(byId('code'), 'edited');
+  type(byId('input'), 'two');
+  await env.clock.advance(2000);
+  const [, again] = env.server.sent('POST /api/jobs');
+  assert.deepEqual([await again.fields[1][1].text(), await again.fields[2][1].text()], ['first', 'one']);
+});
+
+test("a retry still waiting is never sent with the next login's token", async () => {
+  const { env } = await playground({ random: 0 });
+  env.server.on('POST /api/jobs', [503, { error: 'busy' }, { 'Retry-After': '2' }]);
+  await run(env);
+  keepToken('another login');  // logged out, another user in, and Back to this page before it is loaded again
+  await env.clock.advance(60000);
+  assert.deepEqual(env.server.sent('POST /api/jobs').map((sent) => sent.headers.authorization), ['Bearer t']);
+});
+
+test('after a refusal the job line is as it was at the start', async () => {
+  for (const answer of ['fail', [413, { error: 'the request is too large' }], [400, { error: 'x', field: 'source' }]]) {
+    const { env } = await playground();
+    const [words, look] = [byId('job').textContent, byId('job').className];
+    env.server.on('POST /api/jobs', answer);
+    await run(env);
+    assert.deepEqual([byId('job').textContent, byId('job').className], [words, look], String(answer));
   }
 });
 
@@ -230,16 +368,183 @@ test('the one-time read: no end by time_limit_s + 10 s after the last state appl
     assert.equal(env.server.sent('GET /api/jobs/42').length, 2);
   });
 
+test('every state the page missed is read from the history: an end, a requeue and the next end at once', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  const lost = [['queued', T(0)], ['running', T(2)], ['failed', T(4), 'worker lost']];
+  env.server.on('GET /api/jobs/42/run', [404, { error: 'no longer kept' }]);
+  env.server.on('GET /api/jobs/42', [200, history(lost)]);
+  env.event('failed', T(3));
+  await flush();
+  assert.match(byId('outcome').textContent, /worker lost/);
+  env.server.on('GET /api/jobs/42', [200, history([...lost, ['released', T(5)], ['queued', T(6)], ['running', T(7)],
+    ['completed', T(8), 'Ran 1'], ['released', T(9)]], { verdict: 'Ran 1' })]);
+  env.server.on('GET /api/jobs/42/run', [200, RESULT]);
+  await reconnected(env);
+  assert.match(byId('job').textContent, /completed/);
+  assert.equal(byId('stdout')?.textContent ?? null, 'hello\n');
+  assert.doesNotMatch(byId('outcome').textContent, /worker lost/);
+});
+
+test("a job read whose row is older than its newest history row shows the history's state", async () => {
+  const { env } = await playground();  // the server reads the row and the history one after the other
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [200, RESULT]);
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)], ['completed', T(5)]],
+    { state: 'running', verdict: 'Ran 1' })]);
+  await reconnected(env);
+  env.event('completed', T(4), { verdict: 'Ran 1', seq: 1 });  // that end's own event: not newer
+  await flush();
+  assert.match(byId('job').textContent, /completed/);
+  assert.equal(fact('Verdict')?.textContent ?? null, 'Ran 1 input');
+  assert.equal(byId('run').disabled, false);
+});
+
+test('a release whose end was missed still says how the job ended', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', undefined);
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)], ['failed', T(4)],
+    ['released', T(6)]])]);
+  env.event('released', T(5), { seq: 9 });  // a gap: the page reads the job again
+  await flush();
+  assert.match(byId('job').textContent, /failed, CPU and memory released/);
+  assert.equal(byId('job').classList.contains('job-bad'), true);
+});
+
 test("an end with no result shows the job's verdict and its last history reason", async () => {
   const { env } = await playground();
   await following(env, 'running', T(2));
   env.server.on('GET /api/jobs/42/run', [404, { error: 'no result yet' }]);
-  env.server.on('GET /api/jobs/42', [200, job('cancelled', T(3), { verdict: null, reason: 'sandbox failed to start' })]);
+  env.server.on('GET /api/jobs/42', [200, job('cancelled', T(3), { reason: 'sandbox failed to start' })]);
   env.event('cancelled', T(3));
   await flush();
   assert.match(byId('outcome').textContent, /sandbox failed to start/);
   assert.match(byId('outcome').textContent, /cancelled/);
+  assert.equal(fact('Result').textContent, 'none: it never ran');  // never "yet": none will come
   assert.equal(byId('run').disabled, false);
+});
+
+test('a Run the server stopped says why, beside what it had printed', async () => {
+  for (const reason of ['memory limit exceeded', 'time limit exceeded', 'sandbox error']) {
+    const { env } = await playground();
+    await following(env, 'running', T(2));
+    env.server.on('GET /api/jobs/42/run', [200, { ...RESULT, runs: [{ ...RESULT.runs[0], exit_code: null,
+      time_ms: null, peak_ram_mib: null, stdout: 'before\n' }] }]);
+    env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)], ['failed', T(4), reason]])]);
+    env.event('failed', T(3));  // a student's event carries no reason
+    await flush();
+    assert.equal(byId('stdout').textContent, 'before\n');
+    assert.equal(fact('Reason')?.textContent ?? null, reason);
+    assert.equal(fact('Reason').classList.contains('warn'), true);
+    assert.equal(byId('job').classList.contains('job-bad'), true);
+  }
+});
+
+test('a compiler the server stopped says why and shows what it had printed, no program having run', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [200, { compiled: null, compile_output: 'prog.cpp:3: note: in expansion',
+    runs: [{ ...RESULT.runs[0], exit_code: null, time_ms: null, peak_ram_mib: null, stdout: '' }] }]);
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)],
+    ['failed', T(4), 'memory limit exceeded']])]);
+  env.event('failed', T(3));
+  await flush();
+  assert.equal(byId('compile-output')?.textContent ?? null, 'prog.cpp:3: note: in expansion');
+  assert.deepEqual(tagged(byId('outcome'), 'dt').map((dt) => dt.textContent), ['Reason']);
+  assert.equal(byId('stdout') === null, true);
+});
+
+test('a stopped Run whose reason could not be read shows its output, then its reason at the next resync', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [200, { ...RESULT, runs: [{ ...RESULT.runs[0], exit_code: null,
+    time_ms: null, peak_ram_mib: null, stdout: 'before\n' }] }]);
+  env.server.on('GET /api/jobs/42', 'fail');
+  env.event('failed', T(3));
+  await flush();
+  assert.equal(byId('stdout').textContent, 'before\n');
+  assert.match(byId('status').textContent, /did not answer about job 42/);
+  env.event('released', T(5));
+  assert.match(byId('status').textContent, /did not answer about job 42/);  // still true: the reason is not shown
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)],
+    ['failed', T(4), 'memory limit exceeded'], ['released', T(6)]])]);
+  await reconnected(env);
+  assert.equal(fact('Reason')?.textContent ?? null, 'memory limit exceeded');
+  assert.equal(byId('stdout').textContent, 'before\n');
+});
+
+test('an end without a result claims nothing it could not read, and is read again at the next resync', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [404, { error: 'no result yet' }]);
+  env.server.on('GET /api/jobs/42', [500, { error: 'internal error' }]);
+  env.event('failed', T(3));
+  await flush();
+  assert.equal(byId('outcome').textContent, '');
+  assert.match(byId('status').textContent, /Job 42: internal error/);
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)], ['failed', T(4), 'worker lost'],
+    ['released', T(5)]])]);
+  await reconnected(env);
+  assert.equal(fact('Reason')?.textContent ?? null, 'worker lost');
+  assert.equal(fact('Result').textContent, 'none');  // it ran and left none; the server still says "yet"
+});
+
+test('a completed Run whose result is no longer kept says so and is not green', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', [404, { error: 'no longer kept' }]);
+  env.server.on('GET /api/jobs/42', [200, history([['queued', T(0)], ['running', T(2)], ['completed', T(4), 'Ran 1']],
+    { verdict: 'Ran 1' })]);
+  env.event('completed', T(3), { verdict: 'Ran 1' });
+  await flush();
+  env.event('released', T(5), { verdict: 'Ran 1' });
+  const names = tagged(byId('outcome'), 'dt').map((dt) => dt.textContent);
+  assert.deepEqual(names.map((name) => `${name}: ${fact(name).textContent}`),
+    ['State: completed', 'Verdict: Ran 1 input', 'Result: no longer kept']);
+  assert.equal(byId('job').className, 'job');
+});
+
+test('what was said about a lost end leaves the status line when the job is queued again', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', 'fail');
+  env.event('failed', T(3));
+  await flush();
+  assert.match(byId('status').textContent, /could not be read/);
+  env.event('released', T(4));
+  env.event('queued', T(5));
+  assert.equal(byId('status').textContent, 'Live');
+});
+
+test('an answer about an end before a requeue is dropped, even when the next end is being read', async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42/run', undefined);
+  env.event('failed', T(3));
+  for (const [state, at] of [['released', T(4)], ['queued', T(5)], ['running', T(6)]]) env.event(state, at);
+  env.event('completed', T(7), { verdict: 'Ran 1' });
+  await flush();
+  const [first, second] = env.server.pending('GET /api/jobs/42/run');
+  first.answer(200, { ...RESULT, runs: [{ ...RESULT.runs[0], stdout: 'of the first attempt' }] });
+  await flush();
+  assert.equal(byId('stdout') === null, true);
+  second.answer(200, RESULT);
+  await flush();
+  assert.equal(byId('stdout').textContent, 'hello\n');
+});
+
+test('a completed Run whose result could not be read is never green', async () => {
+  for (const answer of ['fail', [500, { error: 'internal error' }], [503, { error: 'busy' }]]) {
+    const { env } = await playground();
+    await following(env, 'running', T(2));
+    env.server.on('GET /api/jobs/42/run', answer);
+    env.event('completed', T(3), { verdict: 'Ran 1' });
+    await flush();
+    env.event('released', T(4), { verdict: 'Ran 1' });
+    assert.equal(byId('job').classList.contains('job-ok'), false, String(answer));
+    assert.match(byId('status').textContent, /could not be read/, String(answer));
+  }
 });
 
 test('onResync reads the job, and its result if it ended', async () => {
@@ -351,6 +656,23 @@ test('hostile output makes text, never an element; 64 KiB of < is one text node'
     assert.equal(tagged(env.document.body, 'script').length, 0);
   }
   assert.equal(new Set(counts).size, 1, String(counts));
+});
+
+test('a long input is shown back only to its first 65,536 characters, and that is said', async () => {
+  for (const [length, shown] of [[65536, 65536], [65537, 65536], [1048576, 65536]]) {
+    const { env } = await playground();
+    env.server.on('POST /api/jobs', [201, { job_id: 42, state: 'queued', need_class: 3 }]);
+    env.server.on('GET /api/jobs/42', [200, job('running', T(2))]);
+    env.server.on('GET /api/jobs/42/run', [200, RESULT]);
+    await run(env, { input: 'x'.repeat(length) });
+    env.event('completed', T(3), { verdict: 'Ran 1' });
+    await flush();
+    assert.equal(byId('input-copy').textContent.length, shown);
+    assert.equal(byId('input-copy-note')?.textContent ?? null, length === shown ? null
+      : 'Only the first 65536 characters are shown; the program was given all of it.');
+    const [sent] = env.server.sent('POST /api/jobs');
+    assert.equal((await sent.fields[2][1].text()).length, length);
+  }
 });
 
 test('a starter per language is put in when the box is empty or still holds a starter; typed code stays', async () => {
