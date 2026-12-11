@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { byId, findAll, flush, install, tagged, unlabelled } from './fakes.mjs';
+import { runtime } from '../../../web/js/api.js';
 import { start } from '../../../web/js/system.js';
 
 const T = (micros) => `2026-12-10T10:00:00.${String(micros).padStart(6, '0')}+00:00`;
@@ -22,7 +23,7 @@ const JOBS = [SUMMARY(12, 'running'), SUMMARY(11, 'released'), SUMMARY(10, 'allo
 const STATUS = { paused: false, reason: null, policy: 'fcfs', in_doubt: null, lock_held_s: null, last_cycle_s: 0.4,
   queued: 3, running: 2 };
 
-async function monitor(role = 'administrator', { visible = true } = {}) {
+async function monitor(role = 'administrator', { visible = true, routes = {} } = {}) {
   const env = install({ path: '/system.html', token: 't' });
   if (!visible) env.document.visibilityState = 'hidden';
   env.server.on('GET /api/me', [200, { user_id: USERS[role], role, sitting: null, server_now: T(0) }]);
@@ -30,6 +31,7 @@ async function monitor(role = 'administrator', { visible = true } = {}) {
   env.server.on('GET /api/queue', [200, QUEUE]);
   env.server.on('GET /api/jobs', [200, JOBS]);
   env.server.on('GET /api/admin/status', [200, STATUS]);
+  for (const [route, reply] of Object.entries(routes)) env.server.on(route, reply);
   await start();
   await flush();
   env.socket.open();
@@ -49,6 +51,7 @@ async function monitor(role = 'administrator', { visible = true } = {}) {
     await env.clock.advance(8000);
     env.socket.open();
     env.socket.hello([`user:${USERS[role]}`], role);
+    seq = 0;  // the hub counts from 1 on every socket
     await flush();
   };
   return env;
@@ -57,6 +60,17 @@ async function monitor(role = 'administrator', { visible = true } = {}) {
 const part = (root, name) => findAll(root, (node) => node.classList.contains(name))[0] ?? null;
 const usedWidth = (id) => part(byId(`meter-${id}`), 'bar-used').style.width;
 const jobsIn = (id, column = 0) => tagged(byId(id), 'tr').map((row) => row.children[column].textContent);
+const says = () => byId('status').textContent;
+const DOWN = [500, { error: 'internal error' }];
+const choose = (policy) => {
+  byId('policy-fcfs').checked = policy === 'fcfs';
+  byId('policy-need').checked = policy === 'need';
+};
+// n jobs, newest first, the oldest `running` of them running and the rest queued; and the server's pages of them.
+const burst = (n, running) => Array.from({ length: n },
+  (_, k) => SUMMARY(n - k, n - k <= running ? 'running' : 'queued'));
+const paged = (jobs) => (sent) => [200, jobs.filter((job) => job.job_id < Number(sent.query.before ?? Infinity))
+  .slice(0, 50)];
 
 test('one bar per resources row: allocated and the hatched reserve by width, ticks, the numbers as text', async () => {
   const env = await monitor('student');
@@ -257,4 +271,290 @@ test('the page subscribes to the system topic at hello, says Live, and labels ev
   assert.deepEqual(env.socket.sent.slice(1), [{ type: 'subscribe', topic: 'system' }]);
   assert.equal(byId('status').textContent, 'Live');
   assert.deepEqual(unlabelled(env.document.body), []);
+});
+
+test('a burst of 60: its running jobs are its oldest, so a full first page is followed by the next', async () => {
+  const env = await monitor('administrator', { visible: false, routes: { 'GET /api/jobs': paged(burst(60, 5)) } });
+  assert.deepEqual(jobsIn('running-rows'), ['5', '4', '3', '2', '1']);
+  assert.equal(byId('running-summary').textContent, '5 running.');
+  assert.deepEqual(env.server.sent('GET /api/jobs').slice(0, 2).map((sent) => sent.query),
+    [{ owner: 'all' }, { owner: 'all', before: '11' }]);
+});
+
+test('two full pages: the words say how many jobs were read', async () => {
+  for (const [n, running, words] of [[99, 5, '5 running.'], [150, 5, 'No job is running among the newest 100.'],
+    [150, 52, '2 running among the newest 100.']]) {
+    await monitor('administrator', { routes: { 'GET /api/jobs': paged(burst(n, running)) } });
+    assert.equal(byId('running-summary').textContent, words, String(n));
+  }
+});
+
+test('a second page that fails is a failed read: the list stays until the next refresh', async () => {
+  const pages = paged(burst(60, 5));
+  const env = await monitor('administrator', { routes: { 'GET /api/jobs': pages } });
+  env.server.on('GET /api/jobs', (sent) => (sent.query.before === undefined ? pages(sent) : DOWN));
+  await env.clock.advance(5000);
+  assert.match(says(), /internal error/);
+  assert.equal(jobsIn('running-rows').length, 5);
+  env.server.on('GET /api/jobs', paged(burst(60, 4)));
+  await env.clock.advance(5000);
+  assert.equal(says(), 'Live');
+  assert.equal(jobsIn('running-rows').length, 4);
+});
+
+test("a student's running list speaks of their own jobs only", async () => {
+  for (const [jobs, words] of [[[SUMMARY(11, 'released')], 'None of your jobs is running.'],
+    [[SUMMARY(12, 'running')], '1 of your jobs is running.'],
+    [[SUMMARY(13, 'allocated'), SUMMARY(12, 'running')], '2 of your jobs are running.']]) {
+    await monitor('student', { routes: { 'GET /api/jobs': [200, jobs] } });
+    assert.equal(byId('running-summary').textContent, words);
+  }
+});
+
+test('a failed read of the bars stays in the status line until the next refresh reads them again', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/resources': DOWN } });
+  assert.match(says(), /internal error/);  // the good answers of the other three do not hide it
+  env.server.on('GET /api/resources', [200, [free(CPU), free(RAM)]]);
+  await env.clock.advance(5000);
+  assert.equal(usedWidth(1), '37.5%');
+  assert.equal(says(), 'Live');
+  const reads = env.count('GET /api/resources');
+  await env.clock.advance(10000);
+  assert.equal(env.count('GET /api/resources'), reads);  // read again after a failure only
+});
+
+test('a failed read of the admission state is read again too, so the policy switch works', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/admin/status': DOWN } });
+  assert.match(says(), /internal error/);
+  env.server.on('GET /api/admin/status', [200, STATUS]);
+  await env.clock.advance(5000);
+  assert.match(byId('admission-state').textContent, /Admitting/);
+  assert.equal(byId('policy-fcfs').checked, true);
+  assert.equal(says(), 'Live');
+});
+
+test('two kinds that fail: the status line is the connection\'s again only once both were read', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/resources': DOWN, 'GET /api/queue': DOWN } });
+  env.server.on('GET /api/queue', [200, QUEUE]);
+  await env.clock.advance(5000);
+  assert.match(says(), /internal error/);
+  env.server.on('GET /api/resources', [200, [free(CPU), free(RAM)]]);
+  await env.clock.advance(5000);
+  assert.equal(says(), 'Live');
+});
+
+test('a request that fails after a newer one was answered says nothing', async () => {
+  const env = await monitor('administrator', { visible: false, routes: { 'GET /api/resources': undefined } });
+  const [older, newer] = env.server.pending('GET /api/resources');
+  newer.answer(200, [free(CPU), free(RAM)]);
+  await flush();
+  older.fail();
+  await flush();
+  assert.equal(says(), 'Live');
+  assert.equal(usedWidth(1), '37.5%');
+});
+
+test('an answer older than a failed read is shown, but the failure stands until a newer read is answered', async () => {
+  const env = await monitor('administrator', { visible: false, routes: { 'GET /api/resources': undefined } });
+  const [older, newer] = env.server.pending('GET /api/resources');
+  newer.answer(...DOWN);
+  await flush();
+  older.answer(200, [free(CPU), free(RAM)]);
+  await flush();
+  assert.equal(usedWidth(1), '37.5%');
+  assert.match(says(), /internal error/);
+  env.server.on('GET /api/resources', [200, [free({ ...CPU, allocated: 4000 }), free(RAM)]]);
+  env.admission(T(5));
+  await env.clock.advance(1100);
+  assert.equal(usedWidth(1), '50%');
+  assert.equal(says(), 'Live');
+});
+
+test('a reconnect after a failed read reads each kind once', async () => {
+  const env = await monitor('administrator', { visible: false, routes: { 'GET /api/resources': DOWN,
+    'GET /api/admin/status': DOWN } });
+  const before = [env.count('GET /api/resources'), env.count('GET /api/admin/status')];
+  await env.reconnect();
+  assert.deepEqual([env.count('GET /api/resources'), env.count('GET /api/admin/status')], before.map((n) => n + 1));
+});
+
+test('a job read as in doubt, as one is while it is being allocated, is read again until it is settled', async () => {
+  const env = await monitor('faculty', { routes: { 'GET /api/admin/status': [200, { ...STATUS, in_doubt: 23 }] } });
+  assert.match(byId('admission-doubt').textContent, /Job 23 is in doubt/);
+  env.server.on('GET /api/admin/status', [200, STATUS]);
+  await env.clock.advance(5000);
+  assert.equal(byId('admission-doubt').hidden, true);
+  const reads = env.count('GET /api/admin/status');
+  await env.clock.advance(60000);
+  assert.equal(env.count('GET /api/admin/status'), reads);  // and no longer after that
+});
+
+test("Apply's answer never replaces a newer admission event", async () => {
+  const env = await monitor('administrator');
+  env.server.on('PUT /api/admin/policy', undefined);
+  choose('need');
+  byId('apply').click();
+  await flush();
+  env.admission(T(10), { policy: 'need' });
+  env.admission(T(20), { policy: 'fcfs' });  // another administrator's
+  env.server.pending('PUT /api/admin/policy')[0].answer(200, { policy: 'need' });
+  await flush();
+  assert.match(byId('admission-policy').textContent, /first come, first served/);
+  assert.equal(byId('policy-fcfs').checked, true);
+  assert.equal(says(), 'Live');  // "Policy set: by need class." is no longer true
+});
+
+test('"Policy set" stays with its own event and leaves with the event of another policy', async () => {
+  const env = await monitor('administrator');
+  env.server.on('PUT /api/admin/policy', [200, { policy: 'need' }]);
+  choose('need');
+  byId('apply').click();
+  await flush();
+  env.admission(T(10), { policy: 'need' });
+  assert.equal(says(), 'Policy set: by need class.');
+  env.admission(T(20), { policy: 'fcfs' });
+  assert.equal(says(), 'Live');
+});
+
+test('"Press Apply again" leaves once an event shows that the policy was applied all the same', async () => {
+  const env = await monitor('administrator');
+  env.server.on('PUT /api/admin/policy', 'fail');
+  choose('need');
+  byId('apply').click();
+  await flush();
+  env.admission(T(10), { policy: 'fcfs', paused: true, reason: 'sandbox failing' });
+  assert.match(says(), /did not answer\. Press Apply again/);
+  env.admission(T(20), { policy: 'need' });
+  assert.equal(says(), 'Live');
+});
+
+test("a student's admission line is hidden again after a lost connection, until the next event", async () => {
+  const env = await monitor('student');
+  env.admission(T(3), { paused: true, reason: 'sandbox failing' });
+  assert.equal(byId('admission').hidden, false);
+  await env.reconnect();
+  assert.equal(byId('admission').hidden, true);  // a server started again admits, and no route says so to a student
+  env.admission(T(4));
+  assert.equal(byId('admission').hidden, false);
+  assert.match(byId('admission-state').textContent, /Admitting/);
+});
+
+test("the browser's clock set back an hour does not hold the lists", async () => {
+  const env = await monitor('administrator', { visible: false });
+  await env.clock.advance(10000);
+  const before = env.count('GET /api/queue');
+  const { now } = runtime;
+  runtime.now = () => now() - 3600000;
+  env.capacity(T(5));
+  await env.clock.advance(1100);
+  assert.equal(env.count('GET /api/queue'), before + 1);
+});
+
+test('after a new connection an event counts whatever its time: the server may be back with its clock behind',
+  async () => {
+    const env = await monitor('administrator');
+    env.capacity(T(500000));
+    env.admission(T(500000));
+    await env.reconnect();
+    env.capacity(T(1000), [{ ...CPU, allocated: 6000 }, RAM]);
+    env.admission(T(1000), { paused: true, reason: 'sandbox failing' });
+    assert.equal(usedWidth(1), '75%');
+    assert.match(byId('admission-state').textContent, /Paused: sandbox failing/);
+    env.capacity(T(900));  // an older one of the same connection is still dropped
+    assert.equal(usedWidth(1), '75%');
+  });
+
+test('a page opened visible reads its lists every 5 s with no event', async () => {
+  const env = await monitor();
+  const before = env.count('GET /api/queue');
+  await env.clock.advance(15000);
+  assert.equal(env.count('GET /api/queue') - before, 3);
+  assert.equal(env.count('GET /api/jobs') - before, 3);
+});
+
+test('a capacity event alone reads the lists again', async () => {
+  const env = await monitor('administrator', { visible: false });
+  await env.clock.advance(2000);
+  const before = env.count('GET /api/queue');
+  env.capacity(T(5));
+  await flush();
+  assert.equal(env.count('GET /api/queue'), before + 1);
+  assert.equal(env.count('GET /api/jobs'), before + 1);
+});
+
+test('a status answer is dropped when an admission event came while it was in flight', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/admin/status': undefined } });
+  env.admission(T(5), { paused: true, reason: 'sandbox failing', policy: 'need' });
+  for (const read of env.server.pending('GET /api/admin/status')) read.answer(200, STATUS);
+  await flush();
+  assert.match(byId('admission-state').textContent, /Paused: sandbox failing/);
+  assert.match(byId('admission-policy').textContent, /need class/);
+  assert.equal(byId('admission-state').classList.contains('paused'), true);
+});
+
+test('an event that keeps the policy leaves the radio just chosen', async () => {
+  const env = await monitor();
+  choose('need');
+  env.admission(T(5), { paused: true, reason: 'sandbox failing' });
+  assert.equal(byId('policy-need').checked, true);
+  env.admission(T(6), { policy: 'need' });
+  env.admission(T(7), { policy: 'fcfs' });  // a real change is shown
+  assert.equal(byId('policy-fcfs').checked, true);
+});
+
+test('Apply waits for its answer: one PUT for two presses, and its words when none comes', async () => {
+  const env = await monitor();
+  env.server.on('PUT /api/admin/policy', undefined);
+  byId('apply').click();
+  byId('apply').click();
+  await flush();
+  const puts = env.server.pending('PUT /api/admin/policy');
+  assert.equal(puts.length, 1);
+  puts[0].fail();
+  await flush();
+  assert.match(says(), /did not answer\. Press Apply again/);
+  assert.equal(byId('apply').disabled, false);
+});
+
+test('the running table: type, state, time submitted and count; the words when nothing waits or runs', async () => {
+  const jobs = [{ ...SUMMARY(12, 'running'), type_code: 'code_eval' }, SUMMARY(11, 'allocated'),
+    SUMMARY(10, 'completed'), SUMMARY(9, 'released')];
+  await monitor('administrator', { routes: { 'GET /api/jobs': [200, jobs], 'GET /api/queue': [200, []] } });
+  const cells = tagged(byId('running-rows'), 'tr').map((row) => row.children.map((cell) => cell.textContent));
+  assert.deepEqual(cells.map((row) => row.slice(0, 4)), [['12', '01FE24BCS904', 'Evaluation', 'running'],
+    ['11', '01FE24BCS904', 'Run', 'allocated']]);
+  assert.match(cells[0][4], /^\d\d:\d\d:\d\d$/);
+  assert.equal(byId('running-summary').textContent, '2 running.');
+  assert.equal(byId('queue-summary').textContent, 'No job is waiting.');
+  await monitor('administrator', { routes: { 'GET /api/jobs': [200, []] } });
+  assert.equal(byId('running-summary').textContent, 'No job is running.');
+});
+
+test('a wait of a minute or more in minutes', async () => {
+  const waits = [59.4, 59.6, 725.2].map((wait_s, k) => ({ ...ENTRY(k + 1, k + 1, null, 3), wait_s }));
+  await monitor('administrator', { routes: { 'GET /api/queue': [200, waits] } });
+  assert.deepEqual(jobsIn('queue-rows', 4), ['59 s', '1 min 0 s', '12 min 5 s']);
+});
+
+test('an event changes the bars in place, so the width change is seen; at most 50 ticks', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/resources': [200, [free(CPU),
+    free({ ...RAM, total: 65536, reserved: 6554 })]] } });
+  const before = part(byId('meter-1'), 'bar-used');
+  env.capacity(T(5), [{ ...CPU, allocated: 4000 }, { ...RAM, total: 65536, reserved: 6554 }]);
+  assert.equal(part(byId('meter-1'), 'bar-used') === before, true);
+  assert.equal(before.style.width, '50%');
+  assert.equal(part(byId('meter-2'), 'bar').style.getPropertyValue('--tick'), '2%');
+});
+
+test('the job in doubt leaves with the event that settles it; a reconnect reads the status again', async () => {
+  const env = await monitor('administrator', { visible: false });
+  env.admission(T(5), { in_doubt: 17 });
+  assert.equal(byId('admission-doubt').hidden, false);
+  env.admission(T(6));
+  assert.equal(byId('admission-doubt').hidden, true);
+  const before = env.count('GET /api/admin/status');
+  env.server.on('GET /api/admin/status', [200, { ...STATUS, paused: true, reason: 'restarted' }]);
+  await env.reconnect();
+  assert.equal(env.count('GET /api/admin/status'), before + 1);
+  assert.match(byId('admission-state').textContent, /Paused: restarted/);
 });

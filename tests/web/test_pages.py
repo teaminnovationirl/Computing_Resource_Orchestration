@@ -2,7 +2,7 @@
 lifespan, so no database and no Docker: each file's status, its pinned type, section 19's headers and no-cache; the pin
 holding when the OS's type table says text/plain; every src, href and import resolving under web/; the text-only rules
 (D-292) in every page and script; the token's storage named only in api.js (D-294); every '/api/...' and '/ws/...'
-literal of a script a route of the app."""
+literal of a script a route of the app; the numbers the scripts copy from the server still the server's."""
 from __future__ import annotations
 
 import dataclasses
@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match, Mount
 
 from app.config import Config
-from app.e4_monitoring.api import CSP
+from app.e4_monitoring.api import CSP, JOBS_PAGE
 from app.main import WEB, create_app
 
 PINNED: Final = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -46,6 +46,10 @@ ROUTE_LITERAL: Final = re.compile(r"['\"`](/(?:api|ws)/[^'\"`?]*)")
 TEMPLATE_PART: Final = re.compile(r"\$\{[^}]*\}")
 IMPORT: Final = re.compile(r"""\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]""")
 PAGE_LITERAL: Final = re.compile(r"['\"`]/?([A-Za-z0-9_-]+\.html)\b")
+# The server's numbers a script holds a copy of, since no route serves them
+COPIED: Final = {("system.js", "JOBS_PAGE"): JOBS_PAGE,
+                 ("playground.js", "SOURCE_MAX_BYTES"): Config.source_max_bytes,
+                 ("playground.js", "STDIN_MAX_BYTES"): Config.stdin_max_bytes}
 
 
 def files() -> list[Path]:
@@ -211,20 +215,39 @@ def test_every_page_loads_one_module_script_and_the_stylesheet_from_web_and_noth
             assert (WEB / target.lstrip("/")).is_file(), (page.name, target)
 
 
+def stylesheet():
+    return re.sub(r"/\*.*?\*/", "", (WEB / "css" / "app.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+
+
+def declarations(body):
+    return dict(tuple(part.strip() for part in line.split(":", 1)) for line in body.split(";") if line.strip())
+
+
 def test_an_empty_status_line_takes_no_room_and_stays_in_the_page():
     """Catches the blank band under the login page's header (the owner's look, D-309): whatever gives the status line
     its room is 0 while it is empty. It is not taken out of the page (display or visibility): a screen reader may not
     read a live region's first message when the region appears with it."""
-    css = re.sub(r"/\*.*?\*/", "", (WEB / "css" / "app.css").read_text(encoding="utf-8"), flags=re.DOTALL)
-    rules = {selector.strip(): dict(tuple(part.strip() for part in line.split(":", 1))
-                                    for line in body.split(";") if line.strip())
-             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)}
+    rules = {selector.strip(): declarations(body)
+             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
     room = {name for name, value in rules[".status"].items()
             if re.match(r"(min-height|height|margin|padding|border)", name) and value != "0"}
     assert room, "the status line has no room to give back"
     empty = rules.get(".status:empty", {})
     assert {name: empty.get(name) for name in sorted(room)} == dict.fromkeys(sorted(room), "0")
     assert not {"display", "visibility"} & set(empty)
+
+
+def test_a_long_queue_leaves_the_running_list_in_its_place():
+    """Catches the running list sliding down the page as the queue grows (D-312). The queue stands beside two rows, the
+    admission state's and the running list's; a browser shares its extra height between rows sized by their content,
+    so only the last one may take it. Measured in Edge: 55 jobs waiting moved the list 1,040 px, 2,445 px for a
+    student, whose admission state is hidden."""
+    wide = re.search(r"@media \(min-width: 960px\) \{\s*\.monitor \{([^{}]*)\}", stylesheet())
+    assert wide is not None, "the monitor's two columns are gone"
+    rule = declarations(wide.group(1))
+    assert rule["grid-template-areas"] == '"capacity capacity" "queue admission" "queue running"'
+    rows = rule.get("grid-template-rows", "auto auto auto").split()
+    assert [row.endswith("fr") for row in rows] == [False, False, True], rows
 
 
 def test_every_import_resolves_under_web_js_and_every_page_named_is_one_of_section_18s():
@@ -270,3 +293,12 @@ def test_every_api_and_hub_path_a_script_names_is_a_route_of_the_app(app: FastAP
                                                                                                     literal)
             named += 1
     assert named > 0
+
+
+@pytest.mark.parametrize(("script", "name"), sorted(COPIED))
+def test_the_numbers_a_script_copies_are_the_servers(script: str, name: str):
+    """Catches a number changed on one side only, as D-207's tests do between the engines: with a smaller page the
+    monitor would take the newest jobs for all of them; with other caps the playground would refuse what the server
+    takes, or send what it refuses."""
+    copies = re.findall(rf"^const {name} = (\d+);", (WEB / "js" / script).read_text(encoding="utf-8"), re.M)
+    assert copies == [str(COPIED[script, name])]

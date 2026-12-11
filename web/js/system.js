@@ -1,9 +1,10 @@
-// The system monitor (D-299, design 8; D-304; D-305): one bar per resources row, the admission state, the queue in
-// the server's order and the running jobs. A capacity event redraws the bars at once when its `at` is newer than the
+// The system monitor (D-299, design 8; D-304; D-305; D-312): one bar per resources row, the admission state, the queue
+// in the server's order and the running jobs. A capacity event redraws the bars at once when its `at` is newer than the
 // last applied (to the microsecond, D-47); a resources answer is dropped when a capacity event came while it was in
 // flight. The hub sends staff no other user's job_state (D-237), so the queue and the running list are read again
 // after system events, at most once per REFRESH_S plus one trailing, and every POLL_S while the page is visible; an
-// answer older than the last applied one is dropped. Administrators get the policy switch. Every server text is text.
+// answer older than the last applied one is dropped, and a read that failed is repeated by the next refresh.
+// Administrators get the policy switch. Every server text is text.
 import { api, runtime } from './api.js';
 import { attr, el, setText } from './dom.js';
 import { atMicros, connectLive } from './live.js';
@@ -11,6 +12,7 @@ import { liveText, startPage } from './page.js';
 
 export const REFRESH_S = 1.1;  // the lists at most once per REFRESH_S plus one trailing (the queue is shared for 1 s)
 export const POLL_S = 5;  // and every POLL_S while the page is visible (D-304)
+const JOBS_PAGE = 50;  // the server's page of GET /api/jobs (api.py's JOBS_PAGE)
 const RUNNING = new Set(['allocated', 'running']);
 const UNITS = { cpu: ['millicores', 1000], ram: ['MiB', 1024], gpu: ['MiB', 1024] };  // a tick each step (D-305)
 const TICK_MIN_PCT = 2;  // at most 50 ticks a bar
@@ -89,7 +91,8 @@ export async function start() {
   const runningRows = document.getElementById('running-rows');
 
   let live = liveText('connecting');
-  let failing = false;  // a read's failure is in the status line
+  const failed = new Map();  // the kinds whose newest read failed, with its number: said in the status line
+  let told = null;  // Apply's words in the status line: {policy, set}, until an event shows they no longer hold
   const asked = {};
   const applied = {};
   let capAt = null;
@@ -103,25 +106,30 @@ export async function start() {
   let trailing = null;
   let poll = null;
 
-  // The answer of the newest request of its kind, else null: older answers and failures are dropped.
-  async function newest(name, path) {
+  // The connection's words again, unless a failed read is still to be repeated.
+  function restore() {
+    if (failed.size === 0) status.set(...live);
+  }
+
+  // The answer of the newest request of its kind, else null: the answer or the failure of an older one is dropped.
+  async function newest(name, read) {
     asked[name] = (asked[name] ?? 0) + 1;
     const ask = asked[name];
-    const done = await api(path);
+    const done = await read();
+    if (ask < (applied[name] ?? 0)) return null;
     if (done.status !== 200 || done.data === null || typeof done.data !== 'object') {
       if (done.status !== 401) {
-        failing = true;
+        failed.set(name, ask);
         status.set(done.status === 0 ? 'The server did not answer. The monitor tries again with the next update.'
           : `${typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}`}.`,
         'error');
       }
       return null;
     }
-    if (ask < (applied[name] ?? 0)) return null;
     applied[name] = ask;
-    if (failing) {
-      failing = false;
-      status.set(...live);
+    if (failed.get(name) < ask) {
+      failed.delete(name);
+      restore();
     }
     return done.data;
   }
@@ -187,6 +195,10 @@ export async function start() {
 
   function showPolicy(policy) {
     setText(admPolicy, `Policy: ${named(POLICIES, policy)}`);
+    if (told !== null && (policy === told.policy) !== told.set) {  // no longer set, or set though no answer came
+      told = null;
+      restore();
+    }
     if (radios === null || policy === policyShown) return;
     policyShown = policy;
     radios.fcfs.checked = policy === 'fcfs';
@@ -208,42 +220,61 @@ export async function start() {
       : `${n} ${n === 1 ? 'job' : 'jobs'} waiting, in the order admission tries them.`);
   }
 
+  // A student's jobs are their own only (D-299), and the words say so.
+  function runningWords(n) {
+    if (staff) return n === 0 ? 'No job is running' : `${n} running`;
+    return n === 0 ? 'None of your jobs is running' : `${n} of your jobs ${n === 1 ? 'is' : 'are'} running`;
+  }
+
   function drawRunning(jobs) {
-    runningRows.replaceChildren(...jobs.map((job) => el('tr', {},
+    const running = jobs.filter((job) => job !== null && typeof job === 'object' && RUNNING.has(job.state));
+    runningRows.replaceChildren(...running.map((job) => el('tr', {},
       el('td', { class: 'num' }, String(job.job_id)),
       el('td', {}, String(job.user_id)),
       el('td', {}, named(TYPES, job.type_code)),
       el('td', {}, String(job.state)),
       el('td', {}, clock(job.submitted_at)))));
-    setText(runningSummary, jobs.length === 0 ? 'No job is running.' : `${jobs.length} running.`);
+    const older = jobs.length >= 2 * JOBS_PAGE ? ` among the newest ${jobs.length}` : '';  // there may be more
+    setText(runningSummary, `${runningWords(running.length)}${older}.`);
   }
 
   async function readResources() {
     const version = capVersion;
-    const data = await newest('resources', '/api/resources');
+    const data = await newest('resources', () => api('/api/resources'));
     if (Array.isArray(data) && version === capVersion) drawBars(data);
   }
 
   async function readStatus() {
     const version = admVersion;
-    const data = await newest('status', '/api/admin/status');
+    const data = await newest('status', () => api('/api/admin/status'));
     if (data !== null && !Array.isArray(data) && version === admVersion) drawAdmission(data);
   }
 
   async function readQueue() {
-    const data = await newest('queue', '/api/queue');
+    const data = await newest('queue', () => api('/api/queue'));
     if (Array.isArray(data)) drawQueue(data);
   }
 
-  async function readJobs() {
-    const data = await newest('jobs', `/api/jobs?owner=${staff ? 'all' : 'me'}`);
-    if (Array.isArray(data)) {
-      drawRunning(data.filter((job) => job !== null && typeof job === 'object' && RUNNING.has(job.state)));
-    }
+  // The newest jobs, and after a full page the one before it: the running jobs of a burst are its oldest.
+  async function jobPages() {
+    const path = `/api/jobs?owner=${staff ? 'all' : 'me'}`;
+    const first = await api(path);
+    if (first.status !== 200 || !Array.isArray(first.data) || first.data.length < JOBS_PAGE) return first;
+    const second = await api(`${path}&before=${first.data.at(-1)?.job_id}`);
+    return Array.isArray(second.data) ? { ...second, data: [...first.data, ...second.data] } : second;
   }
 
-  function refresh() {
+  async function readJobs() {
+    const data = await newest('jobs', jobPages);
+    if (Array.isArray(data)) drawRunning(data);
+  }
+
+  // The lists, and with them what failed to be read. The admission state is read again while it names a job in doubt:
+  // each job is in doubt while it is being allocated, and no event follows when the allocation went well.
+  function refresh(everything = false) {
     lastRefresh = runtime.now();
+    if (everything || failed.has('resources')) readResources();
+    if (staff && (everything || failed.has('status') || !admDoubt.hidden)) readStatus();
     readQueue();
     readJobs();
   }
@@ -251,7 +282,7 @@ export async function start() {
   // At most one refresh per REFRESH_S; a request inside the window is served once, at its end.
   function requestRefresh() {
     if (trailing !== null) return;
-    const wait = lastRefresh + REFRESH_S * 1000 - runtime.now();
+    const wait = Math.min(REFRESH_S * 1000, lastRefresh + REFRESH_S * 1000 - runtime.now());  // a clock set back
     if (wait <= 0) {
       refresh();
       return;
@@ -262,10 +293,14 @@ export async function start() {
     }, wait);
   }
 
+  // At load, at every new connection and after a gap in the events. Events may have been missed and the server may be
+  // back with its clock behind, so the next event counts whatever its time; a student's admission line is hidden until
+  // that event, since no route serves it to students.
   function reload() {
-    readResources();
-    if (staff) readStatus();
-    refresh();
+    capAt = null;
+    admAt = null;
+    if (!staff) admission.hidden = true;
+    refresh(true);
   }
 
   function newer(at, last) {
@@ -306,12 +341,17 @@ export async function start() {
       const choice = [radios.fcfs, radios.need].find((radio) => radio.checked)?.value;
       if (choice === undefined) return;
       applyButton.disabled = true;
+      const version = admVersion;
       const done = await api('/api/admin/policy', { method: 'PUT', json: { policy: choice } });
       applyButton.disabled = false;
       if (done.status === 200 && typeof done.data?.policy === 'string') {
-        showPolicy(done.data.policy);
-        status.set(`Policy set: ${named(POLICIES, done.data.policy)}.`, 'info');
+        const { policy } = done.data;
+        if (version === admVersion) showPolicy(policy);
+        if (policyShown !== policy) return;  // a newer event has another administrator's
+        told = { policy, set: true };
+        status.set(`Policy set: ${named(POLICIES, policy)}.`, 'info');
       } else if (done.status !== 401) {
+        told = { policy: choice, set: false };
         status.set(done.status === 0 ? 'The server did not answer. Press Apply again.'
           : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.`, 'error');
       }
@@ -334,7 +374,6 @@ export async function start() {
     onResync: reload,
     onStatus(kind, detail) {
       live = liveText(kind, detail);
-      failing = false;
       status.set(...live);
     },
   });

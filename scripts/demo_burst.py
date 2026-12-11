@@ -1,30 +1,33 @@
-"""The review's burst (D-301): demo students, then their Runs all at once, so the monitor shows the CPU bar filling to
-its reserve, the queue in order and each release admitting the next.
+"""The review's burst (D-301): demo students, then their Runs all at once, so the monitor shows the CPU bar filling
+until no further Run fits, the queue in order and each release admitting the next.
 
     python -m scripts.demo_burst students [--count N]                                  (from the repository root)
     python -m scripts.demo_burst run --url URL [--runs N] [--students N] [--hold S]
 
 students makes the demo students 01FE24BCS903 onward (N 1 to COUNT_MAX 60, default 40), each with the password in
-BURST_PASSWORD, through scripts.add_users' functions; students that exist already are skipped, so it can run again. It
-needs DATABASE_URL, as add_users does.
+BURST_PASSWORD, through scripts.add_users' functions; students that exist already are skipped and keep their password,
+so it can run again. It needs DATABASE_URL, as add_users does.
 
 run logs in the first N demo students, CHECKS_AT_ONCE at a time, then sends their N Runs at once from
 SUBMIT_WAITERS_MAX threads: C, C++, Java and Python in turn, each sleeping S s (1 to 4, default 3, under C's 5 s an
 input) and then printing a line, with FakeRunner's markers as comments, so the tests run the same programs. N defaults
 to 3 times the Runs that fit now (the smaller of free CPU over 1,000 millicores and free RAM over 512 MiB, from GET
 /api/resources), at most --students (how many the students step made, default 40) and RUNS_MAX 60. A 429 or 503 is
-retried after its Retry-After plus up to 0.5 s, at most RETRIES_MAX 5 times; a 409 (that student's Run of an earlier
-burst still active) is reported and skipped.
+retried after its Retry-After plus up to 0.5 s, at most RETRIES_MAX 5 times, but one that asks for over WAIT_MAX_S 10 s
+is reported, not waited for; a 409 (that student's Run of an earlier burst still active) is reported and skipped.
 
 One line a Run, then a summary. Exit 0 when every Run was accepted; 1 otherwise; 2 for a bad argument or setting, or no
 BURST_PASSWORD. The opener is smoke.py's: no proxy from the environment or the registry, and a redirect is an answer,
-never followed (D-259). Answers are read up to ANSWER_MAX 64 KiB. The password and the tokens are never printed.
+never followed (D-259). Answers are read up to ANSWER_MAX 64 KiB, and one that is no HTTP or no JSON costs only its own
+request. The password and the tokens are never printed.
 """
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -60,7 +63,10 @@ CPU_A_RUN: Final = 1000  # millicores, every language's
 RAM_A_RUN: Final = 512  # MiB, the largest language's (Python)
 RETRIES_MAX: Final = 5
 JITTER_S: Final = 0.5
+WAIT_MAX_S: Final = 10  # a busy server asks for 1 or 2 s; the login throttle for 60 to 300 after five wrong passwords
+SECONDS: Final = re.compile(r"[0-9]{1,9}")
 ANSWER_MAX: Final = 65536
+ERROR_MAX: Final = 200  # characters of the server's error text
 HTTP_S: Final = 30.0
 EXISTING: Final = "SELECT user_id FROM users WHERE user_id = ANY(%s)"
 LANGUAGES: Final = ("C", "C++", "Java", "Python")
@@ -116,11 +122,15 @@ class Answer:
 
     @property
     def error(self) -> str:
-        """The server's error text, or the status."""
+        """The status, the server's error text as one printable line, and a wait it asks for that is over WAIT_MAX_S."""
+        if self.status == 0:
+            return "did not answer"
+        said = f"answered {self.status}"
         text = self.data.get("error") if isinstance(self.data, dict) else None
         if isinstance(text, str):
-            return f"answered {self.status}: {text}"
-        return "did not answer" if self.status == 0 else f"answered {self.status}"
+            said += ": " + "".join(ch for ch in text if ch.isprintable())[:ERROR_MAX]
+        wait = self.retry_after_s or 0
+        return said + (f" (it asks to wait {wait} s)" if wait > WAIT_MAX_S else "")
 
 
 def demo_ids(count: int) -> list[str]:
@@ -138,18 +148,20 @@ def _read(raw: bytes) -> Any:
         return None
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
 def _seconds(value: str | None) -> int | None:
-    return int(value) if value is not None and value.strip().isdigit() else None
+    """Retry-After's whole seconds; None when absent or anything else, as an HTTP date."""
+    text = (value or "").strip()
+    return int(text) if SECONDS.fullmatch(text) else None
 
 
 def request(url: str, method: str, path: str, *, token: str | None = None, body: bytes | None = None,
             content_type: str | None = None) -> Answer:
-    """One request through smoke.py's opener; its status, its JSON (None past ANSWER_MAX or not JSON) and its
-    Retry-After."""
+    """One request through smoke.py's opener; its status (0 without an answer, or for one that is no HTTP), its JSON
+    (None past ANSWER_MAX or not JSON) and its Retry-After."""
     headers = {"Accept": "application/json"}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
@@ -162,21 +174,22 @@ def request(url: str, method: str, path: str, *, token: str | None = None, body:
     except urllib.error.HTTPError as exc:
         try:
             data = _read(exc.read(ANSWER_MAX + 1))
-        except OSError:
+        except (OSError, http.client.HTTPException):
             data = None
         return Answer(exc.code, data, _seconds(exc.headers.get("Retry-After")))
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (OSError, http.client.HTTPException, ValueError):  # ValueError: a header no one may send; its text has it
         return Answer(0, None, None)
 
 
 def retried(clock: Clock, url: str, method: str, path: str, **kwargs: Any) -> Answer:
     """request(), a 429 or 503 sent again after its Retry-After (1 s when it has none) plus up to JITTER_S, at most
-    RETRIES_MAX times."""
+    RETRIES_MAX times. One that asks for over WAIT_MAX_S is the answer: minutes before a silent terminal look like a
+    hang, and on Windows Ctrl+C waits for the end of them."""
     for tries in range(RETRIES_MAX + 1):
         answer = request(url, method, path, **kwargs)
-        if answer.status not in (429, 503) or tries == RETRIES_MAX:
-            return answer
         wait = 1 if answer.retry_after_s is None else answer.retry_after_s
+        if answer.status not in (429, 503) or tries == RETRIES_MAX or wait > WAIT_MAX_S:
+            return answer
         clock.wait(threading.Event(), wait + _JITTER.uniform(0, JITTER_S))
     raise AssertionError("unreachable")
 
@@ -259,7 +272,18 @@ def make_students(database_url: str, count: int, password: str, cost: int) -> No
           f"about {max(1, round(len(new) * CHECK_S_AT_COST_12 * 2 ** (cost - BCRYPT_COST)))} s.")
     if new:
         write(database_url, hash_accounts(new, cost))
-    print(f"Wrote {len(new)} demo students; {ids[0]} to {ids[-1]} can log in with BURST_PASSWORD.")
+    print(f"Wrote {len(new)} demo students; "
+          + (f"the {len(taken)} that existed keep the password they were made with." if taken
+             else f"{ids[0]} to {ids[-1]} can log in with BURST_PASSWORD."))
+
+
+def _is_http(url: str) -> bool:
+    """http://HOST:PORT or https://HOST:PORT, checked before any request, as a bad argument is."""
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:  # a port that is no number or too large, an IPv6 address without its bracket
+        return False
 
 
 def _ranged(low: int, high: int) -> Callable[[str], int]:
@@ -327,7 +351,7 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ,
     if args.step == "students":
         return _students(args.count, password, env, cost)
     url = str(args.url).rstrip("/")
-    if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
+    if not _is_http(url):
         print("demo_burst: --url must be http://HOST:PORT or https://HOST:PORT", file=sys.stderr)
         return 2
     if args.runs is not None and args.runs > args.students:

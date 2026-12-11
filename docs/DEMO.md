@@ -1,7 +1,7 @@
 # The review demo
 
 One student's Runs in the playground, the system monitor beside it, then a burst of Runs from a terminal that fills
-the CPU to its reserve and queues the rest (D-302). Everything runs on Docker in real containers.
+the CPU and queues the rest (D-302). Everything runs on Docker in real containers.
 
 ## Before (once)
 
@@ -10,14 +10,26 @@ the CPU to its reserve and queues the rest (D-302). Everything runs on Docker in
    start writes two restart_during_evaluation ERROR lines to server.log: the seed opens lab sessions 7 and 8, and a
    restart during an open session is logged (decision 8). They are expected and change nothing in this demo.
 2. In a second terminal, with the settings of step 3, make the demo students once (it needs DATABASE_URL, as
-   scripts.add_users does):
+   scripts.add_users does). Keep the single quotes: in double quotes PowerShell replaces a `$` and the word after it.
 
-       $env:BURST_PASSWORD = "<a password for the demo students>"
+       $env:BURST_PASSWORD = '<a password for the demo students>'
        .venv\Scripts\python -m scripts.demo_burst students
 
    Success: `0 of the 40 demo students exist already; hashing 40 passwords at cost 12: about 14 s.`, then
    `Wrote 40 demo students; 01FE24BCS903 to 01FE24BCS942 can log in with BURST_PASSWORD.` Running it again skips
-   the students that exist. The password is never printed.
+   the students that exist, and they keep the password they were made with. The password is never printed.
+
+## On the day
+
+After the laptop or Docker Desktop was restarted, or the laptop slept, start again what no longer runs, in this order:
+
+1. Docker Desktop, then `docker compose up -d db`. Leave out the reset (the second command of NEW_MACHINE.md step 4):
+   it deletes the demo students and every job.
+2. The server, in its terminal: the settings of NEW_MACHINE.md step 3, then the command of step 7.
+3. In the second terminal, `$env:BURST_PASSWORD` again, with the password the demo students were made with.
+
+This database trades crash safety for speed. If it does not come up after a crash or a power cut, run the reset and
+make the demo students again.
 
 ## Tab 1: a student's playground
 
@@ -55,15 +67,19 @@ In the second terminal:
 
 It prints how many Runs fit now and sends three times that many at once (on the laptop: `5 Runs fit now: sending
 15.`), one line a Run, then `15 of 15 Runs accepted.` Each Run sleeps 3 s and prints a line, in C, C++, Java and
-Python in turn. On the monitor:
+Python in turn; the laptop needs about 20 s for the 15. On the monitor:
 
-- the CPU bar fills up to the reserve and stops there: no Run is ever given the reserve;
+- the CPU bar fills until no further Run fits, and never enters the reserve: on the laptop five Runs of 1,000
+  millicores hold 5,000 of the 5,400 that may be given, and the 400 left are too few for a sixth;
 - the Runs that do not fit wait in the queue, in order;
 - each release frees its share of the bar and admits the next Run in the queue.
 
-Wait until the queue is empty before the next burst: a student whose Run of the last burst is still active gets a
-409, reported and skipped. `--runs N` (at most 60, and at most the students made) and `--hold S` (1 to 4 s) change
-the burst.
+Before the next burst, wait until the monitor says both "No job is waiting" and "No job is running". When the queue
+empties, the last Runs still hold the CPU: a burst sent then is smaller, and a student whose Run is still active gets
+a 409, reported and skipped.
+
+`--hold S` (1 to 4 s) and `--runs N` (1 to 60) change the burst. More than 40 Runs need more students: make them once
+with `students --count 60` and the same BURST_PASSWORD, then add `--students 60` to the run.
 
 ## The policy switch
 

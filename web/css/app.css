@@ -192,6 +192,7 @@ textarea { resize: vertical; }
   .monitor {
     grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
     grid-template-areas: "capacity capacity" "queue admission" "queue running";
+    grid-template-rows: auto auto 1fr;  /* a long queue's height goes below the running list, not above it (D-312) */
     align-items: start;
   }
 }
