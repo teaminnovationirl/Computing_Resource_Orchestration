@@ -67,7 +67,7 @@ In the second terminal:
 
 It prints how many Runs fit now and sends three times that many at once (on the laptop: `5 Runs fit now: sending
 15.`), one line a Run, then `15 of 15 Runs accepted.` Each Run sleeps 3 s and prints a line, in C, C++, Java and
-Python in turn; the laptop needs about 20 s for the 15. On the monitor:
+Python in turn; the laptop needs about 25 s for the 15. On the monitor:
 
 - the CPU bar fills until no further Run fits, and never enters the reserve: on the laptop five Runs of 1,000
   millicores hold 5,000 of the 5,400 that may be given, and the 400 left are too few for a sixth;
