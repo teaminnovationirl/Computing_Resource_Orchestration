@@ -3,8 +3,8 @@
 // the login that pressed it; 408, 413, 507 and status 0 said; the followed job's states applied only when newer, to
 // the microsecond, and every one the page missed read from the history; the first read covering events before the
 // 201; the one-time read at time_limit_s + 10 s, never again; an end read once, a 404 showing the verdict and the
-// reason, a stopped Run saying why; two Runs on one page kept apart; onResync; the result as text, hostile output
-// included; the starters; a label for every input.
+// reason, a stopped Run saying why; a program's error or signal in amber, green for exit code 0 alone (D-313); two Runs
+// on one page kept apart; onResync; the result as text, hostile output included; the starters; a label for every input.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeEvent, byId, flush, install, tagged, type, unlabelled } from './fakes.mjs';
@@ -620,6 +620,77 @@ test('the verdict says what happened: a time limit or a compilation error warns,
     assert.equal(byId('job').classList.contains('job-warn'), warns, words);
     assert.equal(byId('job').classList.contains('job-ok'), !warns, words);
   }
+});
+
+const TONES = ['job-active', 'job-ok', 'job-warn', 'job-bad'];
+const tones = () => TONES.filter((tone) => byId('job').classList.contains(tone));
+const ending = (exitCode, more = {}) => ({ ...RESULT.runs[0], exit_code: exitCode, ...more });
+
+test('a program that ends with an error or by a signal is a runtime error in amber; only exit code 0 is green',
+  async () => {
+    for (const [exitCode, words, tone] of [
+      [0, 'Ran 1 input', 'job-ok'],
+      [1, 'Runtime error (exit code 1)', 'job-warn'],
+      [3, 'Runtime error (exit code 3)', 'job-warn'],
+      [128, 'Runtime error (exit code 128)', 'job-warn'],
+      [129, 'Runtime error (SIGHUP)', 'job-warn'],
+      [134, 'Runtime error (SIGABRT)', 'job-warn'],
+      [136, 'Runtime error (SIGFPE)', 'job-warn'],
+      [137, 'Runtime error (SIGKILL)', 'job-warn'],
+      [139, 'Runtime error (SIGSEGV)', 'job-warn'],
+      [159, 'Runtime error (SIGSYS)', 'job-warn'],
+      [160, 'Runtime error (exit code 160)', 'job-warn'],
+      [255, 'Runtime error (exit code 255)', 'job-warn'],
+      [null, 'Ran 1 input', undefined],  // no exit code: no error is claimed, and no success
+    ]) {
+      const { env } = await playground();
+      await following(env, 'running', T(2));
+      const runs = [ending(exitCode, { stderr: 'its last words' })];
+      env.server.on('GET /api/jobs/42/run', [200, { ...RESULT, runs }]);
+      env.event('completed', T(3), { verdict: 'Ran 1' });
+      await flush();
+      env.event('released', T(4), { verdict: 'Ran 1' });
+      assert.equal(fact('Verdict').textContent, words);
+      assert.equal(fact('Verdict').classList.contains('warn'), tone === 'job-warn', words);
+      assert.deepEqual(tones(), tone === undefined ? [] : [tone], words);
+      assert.equal(fact('Exit code').textContent, String(exitCode ?? 'none'));
+      assert.equal(byId('stdout').textContent + byId('stderr').textContent, 'hello\nits last words');
+    }
+  });
+
+test('of a Run with several inputs the first that went wrong is the one shown', async () => {
+  const good = ending(0, { stdout: 'good' });
+  for (const [runs, words, shown] of [
+    [[good, ending(0, { k: 2, stdout: 'too' })], 'Ran 2 inputs', 'good'],
+    [[good, ending(3, { k: 2, stdout: 'bad' }), ending(4, { k: 3 })], 'Runtime error (exit code 3)', 'bad'],
+    [[good, ending(null, { k: 2, stdout: 'slow', timed_out: true })], 'Time limit exceeded', 'slow'],
+  ]) {
+    const { env } = await playground();
+    await following(env, 'running', T(2));
+    env.server.on('GET /api/jobs/42/run', [200, { ...RESULT, runs }]);
+    env.event('completed', T(3), { verdict: `Ran ${runs.length}` });
+    await flush();
+    assert.equal(fact('Verdict').textContent, words);
+    assert.deepEqual(tones(), [words.startsWith('Ran') ? 'job-ok' : 'job-warn'], words);
+    assert.equal(byId('stdout').textContent, shown);
+  }
+});
+
+test("a lost attempt's exit code says nothing about the next attempt", async () => {
+  const { env } = await playground();
+  await following(env, 'running', T(2));
+  env.server.on('GET /api/jobs/42', [200, job('failed', T(3), { reason: 'worker lost' })]);
+  env.server.on('GET /api/jobs/42/run', [200, { ...RESULT, runs: [ending(3)] }]);
+  env.event('failed', T(3));
+  await flush();
+  assert.deepEqual([tones(), fact('Exit code').textContent], [['job-bad'], '3']);
+  env.event('released', T(4));
+  env.event('queued', T(5));
+  env.event('running', T(6));
+  env.server.on('GET /api/jobs/42/run', [500, { error: 'disk' }]);
+  env.event('completed', T(7), { verdict: 'Ran 1' });
+  await flush();
+  assert.deepEqual(tones(), []);  // its own result is not known: no colour, and not the first attempt's error
 });
 
 test('a Run stopped with no time, exit code or memory says so in words, never null', async () => {

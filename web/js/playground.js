@@ -21,6 +21,9 @@ const ENDS = new Set(['completed', 'failed', 'cancelled']);
 const WORDS = { queued: 'queued, waiting for CPU and memory', allocated: 'allocated, starting' };
 const FIELDS = { source: 'code', source_name: 'code', input_1: 'input' };
 const IDLE = 'Press Run to run the code with this input.';
+// Linux's signals by number, from 1: a program that a signal ended has exit code 128 + its number (D-313).
+const SIGNALS = ('HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP '
+  + 'TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS').split(' ');
 
 export const LANGUAGES = [
   {
@@ -88,12 +91,19 @@ function endOf(history) {
   return null;
 }
 
-// A verdict as the page says it and whether it warns (D-309): [words, warns], or null before there is one. For a Run
-// the server says "Compilation Error" or "Ran N", N its inputs; that it hit its time limit is only in its result.
-function verdictWords(verdict, timedOut) {
+// What ended a program that did not end well: the signal, by its name, or the exit code.
+function endedBy(exitCode) {
+  const signal = SIGNALS[exitCode - 129];
+  return signal === undefined ? `exit code ${exitCode}` : `SIG${signal}`;
+}
+
+// A verdict as the page says it and whether it warns (D-309, D-313): [words, warns], or null before there is one. For a
+// Run the server says "Compilation Error" or "Ran N", N its inputs; how its program ended is only in its result.
+function verdictWords({ verdict, timedOut, exitCode }) {
   if (timedOut) return ['Time limit exceeded', true];
   if (verdict === null) return null;
   if (verdict === 'Compilation Error') return ['Compilation error', true];
+  if (Number.isInteger(exitCode) && exitCode !== 0) return [`Runtime error (${endedBy(exitCode)})`, true];
   const ran = /^Ran (\d+)$/.exec(verdict);
   return [ran === null ? verdict : `Ran ${ran[1]} input${ran[1] === '1' ? '' : 's'}`, false];
 }
@@ -130,9 +140,9 @@ export async function start() {
   let language = LANGUAGES[0];
   let live = liveText('connecting');
   let sending = false;
-  // The followed job, or null: {id, input, limit, at, state, turn, end, verdict, timedOut, result, said, timer,
-  // lateDone}. turn counts its ends and its new starts; result is none, reading, read, missing (the server has none) or
-  // failed (read again at the next resync); said: the status line speaks of this job.
+  // The followed job, or null: {id, input, limit, at, state, turn, end, verdict, timedOut, exitCode, result, said,
+  // timer, lateDone}. turn counts its ends and its new starts; result is none, reading, read, missing (the server has
+  // none) or failed (read again at the next resync); said: the status line speaks of this job.
   let f = null;
 
   function fieldError(name, message) {
@@ -157,13 +167,14 @@ export async function start() {
     output.replaceChildren();
   }
 
-  // The job line's colour. A completed Run may still have hit its time limit: only its result, read, makes it green.
+  // The job line's colour. A completed Run's program may still have hit its time limit or crashed: only its result,
+  // read, with exit code 0 makes it green.
   function tone() {
     if (ACTIVE.has(f.state)) return 'job-active';
     if (f.end !== 'completed') return f.end === null ? '' : 'job-bad';
     if (f.result === 'reading') return 'job-active';
-    if (verdictWords(f.verdict, f.timedOut)?.[1]) return 'job-warn';
-    return f.result === 'read' ? 'job-ok' : '';
+    if (verdictWords(f)?.[1]) return 'job-warn';
+    return f.result === 'read' && f.exitCode === 0 ? 'job-ok' : '';
   }
 
   function showJob() {
@@ -179,7 +190,7 @@ export async function start() {
   }
 
   function verdictFact() {
-    const said = verdictWords(f.verdict, f.timedOut);
+    const said = verdictWords(f);
     return said === null ? [] : [['Verdict', said[0], said[1] ? 'warn' : '']];
   }
 
@@ -196,27 +207,30 @@ export async function start() {
   }
 
   function showResult(result, rows) {
-    const first = Array.isArray(result.runs) ? result.runs[0] : undefined;
+    const runs = Array.isArray(result.runs) ? result.runs : [];
+    // Of several inputs (this page sends one) the first that went wrong is shown, else the first.
+    const shown = runs.find((run) => run?.timed_out === true || run?.exit_code !== 0) ?? runs[0];
     if (result.compiled === false) f.verdict = 'Compilation Error';  // the server's word, should the end have had none
-    f.timedOut = first?.timed_out === true;
+    f.timedOut = shown?.timed_out === true;
+    f.exitCode = shown?.exit_code ?? null;
     const facts = [...verdictFact(), ...reasonFact(rows)];
     if (result.compiled !== true) {  // no program ran: the code was refused, or its compiler was stopped (null)
       showFacts(facts);
       output.replaceChildren(...stream('Compiler output', 'compile-output', result.compile_output, false));
       return;
     }
-    if (first !== null && typeof first === 'object') {
+    if (shown !== null && typeof shown === 'object') {
       // A Run the sandbox stopped may have no time: the limit is said alone, never "null ms".
-      const time = [typeof first.time_ms === 'number' ? `${first.time_ms} ms` : null,
-        first.timed_out === true ? 'time limit exceeded' : null].filter((part) => part !== null).join(', ');
-      facts.push(['Exit code', first.exit_code ?? 'none'], ['Time', time || 'not measured'],
-        ['Memory', first.peak_ram_mib === null || first.peak_ram_mib === undefined ? 'not measured'
-          : `${first.peak_ram_mib} MiB`]);
+      const time = [typeof shown.time_ms === 'number' ? `${shown.time_ms} ms` : null,
+        shown.timed_out === true ? 'time limit exceeded' : null].filter((part) => part !== null).join(', ');
+      facts.push(['Exit code', shown.exit_code ?? 'none'], ['Time', time || 'not measured'],
+        ['Memory', shown.peak_ram_mib === null || shown.peak_ram_mib === undefined ? 'not measured'
+          : `${shown.peak_ram_mib} MiB`]);
     }
     showFacts(facts);
     output.replaceChildren(
-      ...stream('Output', 'stdout', first?.stdout, first?.stdout_truncated),
-      ...stream('Error output', 'stderr', first?.stderr, first?.stderr_truncated),
+      ...stream('Output', 'stdout', shown?.stdout, shown?.stdout_truncated),
+      ...stream('Error output', 'stderr', shown?.stderr, shown?.stderr_truncated),
       ...(f.input === null ? [] : stream('Input', 'input-copy', f.input.slice(0, INPUT_SHOWN_MAX),
         f.input.length > INPUT_SHOWN_MAX,
         `Only the first ${INPUT_SHOWN_MAX} characters are shown; the program was given all of it.`)));
@@ -259,7 +273,7 @@ export async function start() {
     if (typeof state !== 'string' || micros === null || (f.at !== null && micros <= f.at)) return false;
     const active = ACTIVE.has(state);
     if (active !== (f.state === null || ACTIVE.has(f.state))) {
-      Object.assign(f, { turn: f.turn + 1, end: null, verdict: null, timedOut: false, result: 'none' });
+      Object.assign(f, { turn: f.turn + 1, end: null, verdict: null, timedOut: false, exitCode: null, result: 'none' });
       clearResult();
       if (f.said) status.set(...live);
       f.said = false;
@@ -333,7 +347,7 @@ export async function start() {
   function follow(id, input) {
     unfollow();
     f = { id, input, limit: null, at: null, state: null, turn: 0, end: null, verdict: null, timedOut: false,
-      result: 'none', said: false, timer: null, lateDone: false };
+      exitCode: null, result: 'none', said: false, timer: null, lateDone: false };
     runButton.disabled = true;
     setText(job, `Job ${id}: reading its state`);
     job.className = 'job job-active';

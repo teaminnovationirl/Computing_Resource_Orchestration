@@ -44,6 +44,8 @@ status line says Live.
   compiler's output under it.
 - **An endless loop**: in C, `int main(void) { for (;;) {} }`. The Run is stopped at C's limit of 5 s and the verdict
   is "Time limit exceeded", in amber.
+- **A crash**: in C, `int main(void) { int *p = 0; return *p; }`. The verdict is "Runtime error (SIGSEGV)", in amber. In
+  Python, `print(1 / 0)` gives "Runtime error (exit code 1)", with the traceback under Error output.
 - **Too much memory**: in Python, `print(len(b"x" * 10**9))`. The Run is stopped at its container's memory limit: the
   job line says "failed", in red, and the reason is "memory limit exceeded".
 - **HTML is text**: in Python, `print("<b>bold</b><script>alert(1)</script>")`. The output shows the tags as typed;

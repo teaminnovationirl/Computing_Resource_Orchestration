@@ -151,7 +151,7 @@ textarea { resize: vertical; }
 .job { font-size: var(--step-1); font-weight: 600; overflow-wrap: anywhere; }
 .job-active { color: var(--wait); }
 .job-ok { color: var(--ok); }
-.job-warn, .facts .warn { color: var(--wait); }  /* a time limit or a compilation error (D-309) */
+.job-warn, .facts .warn { color: var(--wait); }  /* a time limit, a compilation or a runtime error (D-309, D-313) */
 .job-bad { color: var(--bad); }
 .facts {
   display: grid;
