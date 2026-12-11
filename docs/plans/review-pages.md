@@ -1,6 +1,6 @@
 # Review page slice (D-253): login, the playground and the system monitor, three parts per D-225
 
-Branch slice/review-pages (from main 5b1dfcd). D-253's slice: C-5a's api.js, live.js, app.css and login (spec section
+Branch slice/review-pages (from main e7ee4be). D-253's slice: C-5a's api.js, live.js, app.css and login (spec section
 9 row 10), C-2's playground (row 17), C-3's system monitor with the policy switch (row 18). Reads 6, 7, 12, 15, 17, 18,
 19, 20 and section 21's Run rows; no row of section 22 names these slices. Rigor: light by the rows, raised by D-225 to
 tests and at least 4 planted bugs for each part and one review pass a part. Model opus, high effort. Saved to
@@ -9,7 +9,7 @@ docs/plans/review-pages.md at step 0.
 ## Context
 
 The in-semester review (possibly 2026-12-11, on a desktop set up with docs/NEW_MACHINE.md) must show the real Docker
-sandbox with a small frontend (D-253). E1-3a (merged, 5b1dfcd) runs real C, C++, Java and Python in containers
+sandbox with a small frontend (D-253). E1-3a (merged, e7ee4be) runs real C, C++, Java and Python in containers
 through the API; C-1b's create_app() mounts web/ at / once the folder exists, behind EdgeMiddleware's three headers.
 No page exists yet. This slice builds the smallest frontend that shows it, a burst script and a one-page walkthrough.
 
