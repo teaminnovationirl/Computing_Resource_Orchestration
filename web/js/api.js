@@ -32,10 +32,13 @@ export function onLoginPage() {
   return location.pathname === LOGIN || location.pathname === '/index.html';
 }
 
-// The token cleared and the login opened, unless this is the login page.
+// The token cleared and the login opened, unless this is the login page. The page is emptied first: a browser keeps a
+// page it left in its memory and shows it as it was at Back (D-310).
 export function toLogin() {
   dropToken();
-  if (!onLoginPage()) location.assign(LOGIN);
+  if (onLoginPage()) return;
+  document.body.replaceChildren();
+  location.assign(LOGIN);
 }
 
 // After login: students the playground, faculty and administrators the monitor (D-293).
@@ -57,7 +60,8 @@ export function retryWaitMs(seconds) {
 }
 
 // One request: {status, data, retryAfterS}. status 0 when the server did not answer; data null for a body that is
-// not JSON, never shown as markup. A 401 to a request that carried the token clears it and opens the login.
+// not JSON, never shown as markup. A 401 clears the token and opens the login when the tab still holds what the request
+// carried (D-310): no token at all included, but never a newer one than the answer is about.
 export async function api(path, { method = 'GET', json, form, auth = true } = {}) {
   const headers = { Accept: 'application/json' };
   const held = auth ? token() : null;
@@ -82,6 +86,6 @@ export async function api(path, { method = 'GET', json, form, auth = true } = {}
   } catch {
     data = null;
   }
-  if (reply.status === 401 && held !== null) toLogin();
+  if (reply.status === 401 && auth && token() === held) toLogin();
   return { status: reply.status, data, retryAfterS: retryAfter(reply.headers.get('Retry-After')) };
 }

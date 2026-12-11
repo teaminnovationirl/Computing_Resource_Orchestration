@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import importlib
 import ipaddress
 import os
@@ -306,12 +307,21 @@ class _Pages(StaticFiles):
     neither realpath nor the API's threads ever see it (C-1b's security review, finding 1). Pages, scripts and the
     stylesheet get fixed types, never the OS's table (D-300: Windows reads it from the registry, and under nosniff a
     script served as text/plain never runs); every file gets Cache-Control: no-cache, so a changed page reaches the
-    browser at its next load and an unchanged one costs a 304."""
+    browser at its next load and an unchanged one costs a 304. A name Windows refuses is a file that is not there
+    (D-310)."""
 
     def get_path(self, scope: Scope) -> str:
         if len(scope["path"]) > STATIC_PATH_MAX:
             raise HTTPException(status_code=404)
         return super().get_path(scope)
+
+    def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
+        try:
+            return super().lookup_path(path)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:  # < > ? * | " and control characters, on Windows
+                raise
+            return "", None
 
     def file_response(self, full_path: PathLike, stat_result: os.stat_result, scope: Scope,
                       status_code: int = 200) -> Response:

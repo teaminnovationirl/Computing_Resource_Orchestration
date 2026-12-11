@@ -1,10 +1,11 @@
-// api.js (D-294, D-295): the Bearer header, the answer as {status, data, retryAfterS}, a 401 that clears the token and
-// opens the login, Retry-After in whole seconds, status 0 when the server did not answer, the retry's jitter, and the
-// token kept in this tab's sessionStorage only.
+// api.js (D-294, D-295, D-310): the Bearer header, the answer as {status, data, retryAfterS}, a 401 that clears the
+// token and opens the login unless it answers an older token, the page emptied on the way there, Retry-After in whole
+// seconds, status 0 when the server did not answer, the retry's jitter, and the token kept in this tab's
+// sessionStorage only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { install } from './fakes.mjs';
-import { api, dropToken, keepToken, landing, retryAfter, retryWaitMs, token } from '../../../web/js/api.js';
+import { api, dropToken, keepToken, landing, retryAfter, retryWaitMs, toLogin, token } from '../../../web/js/api.js';
 
 test('a request carries the token as a Bearer header and comes back as status, data and retryAfterS', async () => {
   const env = install({ path: '/playground.html', token: 't-1' });
@@ -49,6 +50,35 @@ test('on the login page a 401 clears the token without opening the page again', 
   assert.equal((await api('/api/me')).status, 401);
   assert.equal(token(), null);
   assert.deepEqual(env.location.visits, []);
+});
+
+test('a 401 on a page that holds no token opens the login too', async () => {
+  const env = install({ path: '/playground.html' });
+  env.server.on('POST /api/jobs', [401, { error: 'login required' }]);
+  assert.equal((await api('/api/jobs', { method: 'POST' })).status, 401);
+  assert.deepEqual(env.location.visits, ['/']);
+});
+
+test('a late 401 for an old token leaves the new one', async () => {
+  const env = install({ path: '/', token: 'old' });
+  const late = api('/api/me');
+  keepToken('new');
+  env.server.pending('GET /api/me')[0].answer(401, { error: 'login required' });
+  assert.equal((await late).status, 401);
+  assert.equal(token(), 'new');
+});
+
+test("opening the login empties the page first, so Back finds nothing of it in the browser's memory", () => {
+  const env = install({ path: '/playground.html', token: 't' });
+  env.document.body.append('private output');
+  const left = [];
+  env.location.assign = (url) => left.push([url, env.document.body.textContent]);
+  toLogin();
+  assert.deepEqual(left, [['/', '']]);
+  const login = install({ path: '/', token: 't' });
+  login.document.body.append('the form');
+  toLogin();
+  assert.equal(login.document.body.textContent, 'the form');  // the login page itself stays as it is
 });
 
 test('a request sent without the token neither carries it nor loses it at a 401', async () => {

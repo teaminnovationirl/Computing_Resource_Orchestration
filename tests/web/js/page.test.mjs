@@ -1,10 +1,12 @@
-// dom.js and page.js (D-292, D-293, D-294): the one element builder makes text only and refuses on*, style and any
-// href but a same-site path; the page's header names the user and role as text and marks the current page; one polite
-// live status line; Log out posts, then clears the token whatever the answer; no token, no request.
+// dom.js and page.js (D-292, D-293, D-294, D-310): the one element builder makes text only and refuses on*, style,
+// every attribute that loads or opens something and any href but a same-site path; the page's header names the user
+// and role as text and marks the current page; one polite live status line; Log out posts, then clears the token
+// whatever the answer, or with none after 5 s; a page the browser restores from its memory for another login is
+// loaded again; no token, no request.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byId, find, flush, install, tagged } from './fakes.mjs';
-import { token } from '../../../web/js/api.js';
+import { FakeEvent, byId, find, flush, install, tagged } from './fakes.mjs';
+import { dropToken, keepToken, token } from '../../../web/js/api.js';
 import { attr, el, setText } from '../../../web/js/dom.js';
 import { liveText, startPage, statusLine } from '../../../web/js/page.js';
 
@@ -35,6 +37,10 @@ test('el and attr refuse on* and style, and any href but a path of this site', (
   assert.throws(() => attr(el('p'), 'onerror', 'alert(1)'));
   assert.throws(() => attr(el('p'), 'OnLoad', 'alert(1)'));
   assert.throws(() => attr(el('p'), 'style', 'color: red'));
+  for (const name of ['href', 'SRC', 'srcdoc', 'srcset', 'action', 'formaction', 'data', 'xlink:href']) {
+    assert.throws(() => attr(el('p'), name, '/system.html'), name);
+    assert.throws(() => el('p', { attrs: { [name]: '/system.html' } }), name);
+  }
   for (const href of ['javascript:alert(1)', 'https://example.com/', '//example.com/x', 'data:text/html,x']) {
     assert.throws(() => el('a', { href }), href);
   }
@@ -111,8 +117,41 @@ test('Log out posts, then clears the token whatever the answer and opens the log
     assert.equal(sent.headers.authorization, 'Bearer t', String(answer));
     assert.equal(token(), null, String(answer));
     assert.deepEqual(env.location.visits, ['/'], String(answer));
+    assert.equal(env.document.body.textContent, '', String(answer));
   }
 });
+
+test('Log out with no answer opens the login after 5 s, and a late answer changes nothing', async () => {
+  const env = install({ path: '/system.html', token: 't' });
+  env.server.on('GET /api/me', [200, { user_id: 'ADM001', role: 'administrator', ...ME }]);
+  await startPage('system');
+  byId('logout').click();
+  await env.clock.advance(4999);
+  assert.deepEqual(env.location.visits, []);
+  await env.clock.advance(1);
+  assert.equal(token(), null);
+  assert.deepEqual(env.location.visits, ['/']);
+  env.server.pending('POST /api/auth/logout')[0].answer(401, { error: 'login required' });
+  await flush();
+  assert.deepEqual(env.location.visits, ['/']);
+});
+
+test("a page the browser restores from its memory is loaded again when the tab's login is another or gone",
+  async () => {
+    for (const change of [dropToken, () => keepToken('another')]) {
+      const env = install({ path: '/system.html', token: 't' });
+      env.server.on('GET /api/me', [200, { user_id: 'ADM001', role: 'administrator', ...ME }]);
+      await startPage('system');
+      env.window.dispatchEvent(new FakeEvent('pageshow', { persisted: false }));  // its first show
+      env.window.dispatchEvent(new FakeEvent('pageshow', { persisted: true }));  // Back within one login: kept
+      assert.equal(env.location.reloads, 0);
+      assert.match(env.document.body.textContent, /ADM001/);
+      change();
+      env.window.dispatchEvent(new FakeEvent('pageshow', { persisted: true }));
+      assert.equal(env.location.reloads, 1);
+      assert.equal(env.document.body.textContent, '');
+    }
+  });
 
 test('a /api/me the server does not answer is said in the status line', async () => {
   const env = install({ path: '/system.html', token: 't' });

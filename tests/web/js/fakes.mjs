@@ -326,6 +326,11 @@ export class FakeLocation {
     this.search = url.search;
     this.origin = url.origin;
     this.visits = [];
+    this.reloads = 0;
+  }
+
+  reload() {
+    this.reloads += 1;
   }
 
   assign(url) {

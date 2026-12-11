@@ -1,13 +1,14 @@
 // The one element builder (D-292): every text reaches the page as a text node or through textContent, never as
-// markup; no on* or style attribute is ever set, and a link goes only to a path of this site.
+// markup; attr() sets only the attributes named here, none of which loads, opens or runs anything (D-310), and a link
+// goes only to a path of this site.
 
 const PROPS = new Set(['id', 'type', 'name', 'value', 'hidden', 'disabled', 'checked', 'autocomplete', 'placeholder',
   'rows', 'cols', 'spellcheck', 'required', 'tabIndex', 'title', 'colSpan', 'scope', 'wrap']);
-const REFUSED = /^(on|style$)/i;
+const ATTRS = /^(aria-[a-z]+|data-[a-z-]+|role|novalidate|autocapitalize)$/;
 const SITE_PATH = /^\/(?!\/)[A-Za-z0-9._~/?=&%-]*$/;
 
 export function attr(node, name, value) {
-  if (REFUSED.test(name)) throw new Error(`refused attribute ${name}`);
+  if (!ATTRS.test(name)) throw new Error(`refused attribute ${name}`);
   node.setAttribute(name, String(value));
   return node;
 }

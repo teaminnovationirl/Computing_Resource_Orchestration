@@ -1,10 +1,11 @@
 // The frame of every page after login (D-293): GET /api/me first (no token, no request: the login, D-294), then the
 // header (the pages, the user and role as text, Log out), the one polite live status line, and main.
-import { api, toLogin, token } from './api.js';
+import { api, runtime, toLogin, token } from './api.js';
 import { el, setText } from './dom.js';
 
 const PAGES = [['playground', '/playground.html', 'Playground'], ['system', '/system.html', 'System monitor']];
 const TONES = ['live', 'wait', 'error', 'info'];
+const LOGOUT_WAIT_S = 5;  // Log out's longest wait for its answer (a proposal); the login opens after it all the same
 
 export function statusLine() {
   const node = el('p', { id: 'status', class: 'status tone-info', role: 'status',
@@ -36,14 +37,26 @@ export function liveText(status, detail) {
   }
 }
 
+// At Back a browser shows a page it kept in its memory as it was, its scripts not run again (D-310): when stale() says
+// so, the page is emptied and loaded again.
+export function reloadWhenRestored(stale) {
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted || !stale()) return;
+    document.body.replaceChildren();
+    location.reload();
+  });
+}
+
 // {me, main, status} once GET /api/me answered, else null: no token or a 401 opened the login; any other answer is
 // said in the status line.
 export async function startPage(current) {
   const status = statusLine();
-  if (token() === null) {
+  const held = token();
+  if (held === null) {
     toLogin();
     return null;
   }
+  reloadWhenRestored(() => token() !== held);  // logged out since, or another login
   const me = await api('/api/me');
   if (me.status !== 200 || me.data === null || typeof me.data !== 'object') {
     if (me.status !== 401) {
@@ -62,8 +75,9 @@ function header(current, me) {
   const logout = el('button', { type: 'button', id: 'logout', class: 'quiet' }, 'Log out');
   logout.addEventListener('click', async () => {
     logout.disabled = true;
-    const done = await api('/api/auth/logout', { method: 'POST' });
-    if (done.status !== 401) toLogin();  // a 401 has done it already; any other answer: cleared all the same
+    const late = new Promise((resolve) => { runtime.setTimeout(resolve, LOGOUT_WAIT_S * 1000); });
+    await Promise.race([api('/api/auth/logout', { method: 'POST' }), late]);
+    if (token() !== null) toLogin();  // whatever the answer, or none; a 401 or the hub's 4401 has done it already
   });
   const links = PAGES.map(([name, href, label]) => el('a', { href, aria: name === current ? { current: 'page' } : {} },
     label));

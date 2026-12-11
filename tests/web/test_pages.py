@@ -6,6 +6,7 @@ literal of a script a route of the app."""
 from __future__ import annotations
 
 import dataclasses
+import errno
 import re
 from html.parser import HTMLParser
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Final
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.routing import Match, Mount
 
@@ -129,12 +131,33 @@ def test_each_file_is_served_whole_with_its_pinned_type_the_edge_headers_and_no_
     assert edge_headers(root.headers) == (CSP, "nosniff", "no-referrer", "no-cache")
 
 
-def test_an_unchanged_file_answers_304_and_keeps_no_cache(client: TestClient):
-    """no-cache makes the browser ask each time; an unchanged file then costs a 304 (D-300)."""
+def test_an_unchanged_file_answers_304_with_the_edge_headers_and_no_cache(client: TestClient):
+    """no-cache makes the browser ask each time; an unchanged file then costs a 304 (D-300), whose headers replace
+    the kept ones, so it carries section 19's too."""
     first = client.get("/js/api.js")
     again = client.get("/js/api.js", headers={"If-None-Match": first.headers["etag"]})
     assert again.status_code == 304 and again.content == b""
-    assert again.headers["cache-control"] == "no-cache"
+    assert edge_headers(again.headers) == (CSP, "nosniff", "no-referrer", "no-cache")
+
+
+@pytest.mark.parametrize("path", ["/missing.txt", "/%3Cscript%3Ealert(1)%3C/script%3E", "/a%3Fb", "/a*b", "/a%7Cb",
+                                  "/a%22b", "/js/a%01b"])
+def test_a_file_that_is_not_there_answers_404_whatever_its_name(client: TestClient, path: str):
+    """Catches a 500 and a traceback in the log for a name Windows refuses (D-310: os.stat raises EINVAL for < > ? * |
+    " and control characters, which Starlette raises again), which anyone could ask for without a login."""
+    reply = client.get(path)
+    assert (reply.status_code, reply.json()) == (404, {"error": "not found"})
+    assert edge_headers(reply.headers)[:3] == (CSP, "nosniff", "no-referrer")
+
+
+def test_a_file_error_of_the_server_is_not_a_missing_file(app: FastAPI, monkeypatch: pytest.MonkeyPatch):
+    """Catches the 404 for a refused name hiding every other file error (D-310): out of file descriptors, a page
+    answers a logged 500, never "not found"."""
+    def out_of_files(_self: StaticFiles, _path: str) -> None:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(StaticFiles, "lookup_path", out_of_files)
+    assert TestClient(app, raise_server_exceptions=False).get("/js/api.js").status_code == 500
 
 
 def test_the_pin_holds_when_the_os_table_says_text_plain_and_other_types_keep_starlettes(

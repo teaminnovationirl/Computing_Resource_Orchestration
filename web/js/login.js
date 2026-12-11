@@ -1,9 +1,11 @@
 // The login page (D-293, D-294, D-297; D-226): a token the server still takes goes straight to the landing page; a
 // login keeps the token in this tab and lands by role; a 401 is said as the server words it, a 400 beside its field;
-// a 429 is retried after its Retry-After with the seconds left shown, until the user types or presses Log in.
+// a 429 is retried after its Retry-After with the seconds left shown, until the user types or presses Log in. A
+// browser keeps this page in its memory for Back (D-310): a good login empties the password, and a page shown again
+// from there is loaded again.
 import { api, keepToken, landing, retryWaitMs, runtime, token } from './api.js';
 import { attr, el, setText } from './dom.js';
-import { statusLine } from './page.js';
+import { reloadWhenRestored, statusLine } from './page.js';
 
 const FIELDS = [['user_id', 'User ID', 'text', 'username'], ['password', 'Password', 'password', 'current-password']];
 
@@ -27,6 +29,7 @@ export async function start() {
 
   let retry = null;
   let sending = false;
+  let edited = false;  // the user typed since the last request left
 
   function cancelRetry() {
     if (retry === null) return;
@@ -60,6 +63,7 @@ export async function start() {
   async function send() {
     if (sending) return;
     sending = true;
+    edited = false;
     button.disabled = true;
     clearErrors();
     const done = await api('/api/auth/login', { method: 'POST', auth: false,
@@ -68,12 +72,15 @@ export async function start() {
     button.disabled = false;
     if (done.status === 200 && typeof done.data?.token === 'string') {
       keepToken(done.data.token);
+      inputs.password.value = '';
       location.assign(landing(done.data.role));
       return;
     }
     const text = typeof done.data?.error === 'string' ? done.data.error : null;
     if (done.status === 429) {
-      waitAndRetry(text ?? 'too many logins at once', done.retryAfterS ?? 1);
+      const busy = text ?? 'too many logins at once';
+      if (edited) status.set(`${busy}.`, 'wait');  // typing cancels the retry, before its 429 came too
+      else waitAndRetry(busy, done.retryAfterS ?? 1);
     } else if (done.status === 400 && Object.hasOwn(inputs, done.data?.field ?? '')) {
       setText(errors[done.data.field], text ?? 'is not valid');
       attr(inputs[done.data.field], 'aria-invalid', 'true');
@@ -86,18 +93,24 @@ export async function start() {
     }
   }
 
-  for (const input of Object.values(inputs)) input.addEventListener('input', cancelRetry);
+  for (const input of Object.values(inputs)) {
+    input.addEventListener('input', () => {
+      edited = true;
+      cancelRetry();
+    });
+  }
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     cancelRetry();
     send();
   });
 
+  reloadWhenRestored(() => true);
+  inputs.user_id.focus();  // before the wait below, never while the user types
   if (token() !== null) {
     const me = await api('/api/me');  // a 401 clears the token here and the form stays
     if (me.status === 200 && typeof me.data?.role === 'string') location.assign(landing(me.data.role));
   }
-  inputs.user_id.focus();
 }
 
 // A page in a browser starts at once; the tests (tests/web/js) call start() themselves.

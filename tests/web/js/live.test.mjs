@@ -1,6 +1,7 @@
 // live.js (D-296; the owner's Must 1 of E4-4 and D-238): the socket on the page's own host, the auth message at open,
 // subscribe and onResync at hello, pong, a seq gap, the backoff's bounds and cap over 12 retries with its reset at
-// hello, 4401 to the login, 4409 waiting for its user, every other close retried, and one socket at a time.
+// hello, 4401 to the login, 4409 waiting for its user (D-310: a press or a key too), every other close retried, each
+// status with its detail, and one socket at a time.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeEvent, FakeSocket, install } from './fakes.mjs';
@@ -78,17 +79,43 @@ test("events reach the page; a seq that is not the topic's last + 1 calls onResy
   assert.equal(seen.events.length, 6);
 });
 
+test("a new socket starts each topic's seq again: its first event is no gap", async () => {
+  const env = install({ path: '/system.html', token: 'tok', random: 0 });
+  const { seen } = start(['system']);
+  env.socket.open();
+  env.socket.hello();
+  for (const seq of [1, 2, 3]) env.socket.receive(event('system', seq));
+  assert.equal(seen.resyncs, 1);
+  env.socket.serverClose(1006);
+  await env.clock.advance(250);
+  env.socket.open();
+  env.socket.hello();
+  env.socket.receive(event('system', 1));
+  assert.equal(seen.resyncs, 2);  // at hello, and not again
+});
+
+test('a refused topic is told to the page by its name', () => {
+  const env = install({ path: '/system.html', token: 'tok' });
+  const { seen } = start(['system']);
+  env.socket.open();
+  env.socket.hello();
+  env.socket.receive({ sent_at: '2026-12-10T10:00:00+00:00', type: 'refused', topic: 'system', id: null });
+  assert.deepEqual(seen.statuses.at(-1), ['refused', 'system']);
+  assert.equal(seen.events.length, 0);
+});
+
 test('every retry waits min(8, 0.5 x 2^n) x uniform(0.5, 1.0) s, the cap holds over 12 retries, hello resets n',
   async () => {
     for (const random of [0, 0.999999]) {
       const env = install({ path: '/system.html', token: 'tok', random });
-      start();
+      const { seen } = start();
       for (let n = 0; n < 12; n += 1) {
         env.socket.serverClose(1006);
         const cap = Math.min(8, 0.5 * 2 ** n) * 1000;
         const delay = env.clock.delays.at(-1);
         assert.ok(delay >= cap * 0.5 && delay <= cap, `retry ${n}: ${delay} ms outside [${cap * 0.5}, ${cap}]`);
         assert.equal(delay, backoffMs(n, random));
+        assert.deepEqual(seen.statuses.at(-1), ['reconnecting', Math.max(1, Math.ceil(delay / 1000))]);
         assert.equal(env.sockets.length, n + 1);
         await env.clock.advance(delay - 1);
         assert.equal(env.sockets.length, n + 1, `retry ${n} came early`);
@@ -143,6 +170,23 @@ test('4409 waits for its user: no retry by time; focus or the page becoming visi
   assert.equal(env.sockets.length, 3);
 });
 
+test('a replaced page that kept the focus resumes at its next press or key, once', async () => {
+  for (const type of ['pointerdown', 'keydown']) {  // the fourth page opened on a phone: no focus event comes
+    const env = install({ path: '/system.html', token: 'tok' });
+    start();
+    env.socket.open();
+    env.socket.hello();
+    env.window.dispatchEvent(new FakeEvent(type));
+    assert.equal(env.sockets.length, 1, `${type} on a live page`);
+    env.socket.serverClose(4409);
+    await env.clock.advance(60000);
+    assert.equal(env.sockets.length, 1, type);
+    env.window.dispatchEvent(new FakeEvent(type));
+    env.window.dispatchEvent(new FakeEvent(type));
+    assert.equal(env.sockets.length, 2, type);
+  }
+});
+
 test('every other close is retried with backoff', async () => {
   for (const code of [4408, 4429, 1001, 1011, 1013, 1006, 1008, 1009]) {
     const env = install({ path: '/system.html', token: 'tok' });
@@ -177,7 +221,7 @@ test('close() ends it: the socket closes and nothing reconnects, not even a 4409
   env.socket.hello();
   env.socket.serverClose(4409);
   live.close();
-  env.window.dispatchEvent(new FakeEvent('focus'));
+  for (const type of ['focus', 'pointerdown', 'keydown']) env.window.dispatchEvent(new FakeEvent(type));
   await env.clock.advance(60000);
   assert.equal(env.sockets.length, 1);
   const again = install({ path: '/system.html', token: 'tok' });

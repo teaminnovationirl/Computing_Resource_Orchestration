@@ -1,9 +1,11 @@
-// login.js (D-293, D-294, D-297; D-226): a valid token goes to the landing page, a refused one is cleared; a login
-// keeps the token in this tab and lands by role; 401 and 400 shown, the latter beside its field; a 429 retried after
-// its Retry-After with the seconds left shown, cancelled by typing or by Log in; status 0 said; text never markup.
+// login.js (D-293, D-294, D-297, D-310; D-226): a valid token goes to the landing page, a refused one is cleared; a
+// login keeps the token in this tab, forgets the password and lands by role; 401 and 400 shown, the latter beside its
+// field; a 429 retried after its Retry-After plus the jitter with the seconds left shown, cancelled by typing, before
+// or after it came, or by Log in; the focus never moved while the user types; a page restored from the browser's
+// memory loaded again; status 0 said; text never markup.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byId, flush, install, submit, tagged, type, unlabelled } from './fakes.mjs';
+import { FakeEvent, byId, flush, install, submit, tagged, type, unlabelled } from './fakes.mjs';
 import { token } from '../../../web/js/api.js';
 import { start } from '../../../web/js/login.js';
 
@@ -42,18 +44,38 @@ test('a token the server refuses is cleared and the form stays', async () => {
   assert.ok(byId('user_id') && byId('password') && byId('login-form'));
 });
 
-test('a good login keeps the token in this tab only and lands by role', async () => {
+test('a late answer about an old token never moves the focus while the user types', async () => {
+  const env = install({ path: '/', token: 'old' });
+  const started = start();
+  await flush();
+  assert.equal(env.document.activeElement.id, 'user_id');
+  byId('password').focus();
+  env.server.pending('GET /api/me')[0].answer(401, { error: 'login required' });
+  await started;
+  assert.equal(env.document.activeElement.id, 'password');
+});
+
+test('a good login keeps the token in this tab only, forgets the password and lands by role', async () => {
   const env = await loginPage();
   env.server.on('POST /api/auth/login', [200, { token: 'T', role: 'administrator', user_id: 'ADM001' }]);
   fill();
-  submit(byId('login-form'));
+  assert.equal(submit(byId('login-form')), false);  // never the browser's own GET, the password in its URL
   await flush();
   const [sent] = env.server.sent('POST /api/auth/login');
   assert.deepEqual(sent.json, { user_id: 'ADM001', password: 'secret' });
   assert.equal(sent.headers.authorization, undefined);
   assert.equal(token(), 'T');
   assert.equal(env.local.length, 0);
+  assert.equal(byId('password').value, '');  // Back would show the form as it was left
   assert.deepEqual(env.location.visits, ['/system.html']);
+});
+
+test('a login page the browser restores from its memory is loaded again', async () => {
+  const env = await loginPage();
+  env.window.dispatchEvent(new FakeEvent('pageshow', { persisted: false }));
+  assert.equal(env.location.reloads, 0);
+  env.window.dispatchEvent(new FakeEvent('pageshow', { persisted: true }));
+  assert.equal(env.location.reloads, 1);
 });
 
 test('a 401 says login failed, as the server words it', async () => {
@@ -108,6 +130,35 @@ test('a 429 is retried after its Retry-After, its text and the seconds left show
   assert.equal(token(), 'T');
   assert.deepEqual(env.location.visits, ['/playground.html']);
   assert.equal(env.clock.pending, 0);
+});
+
+test("a 429's retry waits its Retry-After plus the jitter", async () => {
+  const env = await loginPage({ random: 0.5 });
+  env.server.on('POST /api/auth/login', [429, { error: 'the server is busy: try again' }, { 'Retry-After': '3' }]);
+  fill();
+  submit(byId('login-form'));
+  await env.clock.advance(3249);
+  assert.equal(env.server.sent('POST /api/auth/login').length, 1);
+  await env.clock.advance(1);
+  assert.equal(env.server.sent('POST /api/auth/login').length, 2);
+});
+
+test('typing while a login is in flight stops the retry of its 429', async () => {
+  const env = await loginPage({ random: 0 });
+  fill('ADM001', 'wrong');
+  submit(byId('login-form'));
+  await flush();
+  type(byId('password'), 'cor');
+  env.server.pending('POST /api/auth/login')[0].answer(429, { error: 'the server is busy: try again' },
+    { 'Retry-After': '1' });
+  await env.clock.advance(60000);
+  assert.deepEqual(env.server.sent('POST /api/auth/login').map((sent) => sent.json.password), ['wrong']);
+  assert.equal(byId('status').textContent, 'the server is busy: try again.');
+  assert.equal(env.clock.pending, 0);
+  env.server.on('POST /api/auth/login', [429, { error: 'the server is busy: try again' }, { 'Retry-After': '1' }]);
+  submit(byId('login-form'));  // nothing typed since: its 429 is retried as ever
+  await env.clock.advance(1000);
+  assert.equal(env.server.sent('POST /api/auth/login').length, 3);
 });
 
 test('typing in a field cancels the pending retry', async () => {

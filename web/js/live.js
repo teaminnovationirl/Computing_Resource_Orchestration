@@ -1,7 +1,8 @@
 // The page's live socket (D-296; SUMMARY's E4-4 notes, D-237, D-238): one socket at a time, on the page's own host;
 // the auth message at open; at hello the retry count reset, each topic subscribed and onResync() called, since seq
 // restarts at 1 on every socket; ping answered with pong; onResync() at a seq that is not the topic's last + 1.
-// 4401 opens the login; 4409 (a newer page of the same user) waits until the user comes back to this page; every
+// 4401 opens the login; 4409 (a newer page of the same user) waits until the user comes back to this page (D-310: it
+// gets the focus, becomes visible, or is pressed or typed in, since the newer page may be on another device); every
 // other close is retried after min(8, 0.5 x 2^n) x uniform(0.5, 1.0) s for retry n from 0 (the owner's Must 1).
 import { runtime, toLogin, token } from './api.js';
 
@@ -10,6 +11,7 @@ export const BACKOFF_CAP_S = 8;
 const UNAUTHORIZED = 4401;
 const REPLACED = 4409;
 const CLOSING = 2;
+const BACK = ['focus', 'pointerdown', 'keydown'];  // the window's events that bring a replaced page's user back
 
 export function backoffMs(n, random) {
   return Math.round(Math.min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2 ** n) * (0.5 + 0.5 * random) * 1000);
@@ -46,7 +48,7 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
     stopped = true;
     if (timer !== null) runtime.clearTimeout(timer);
     timer = null;
-    window.removeEventListener('focus', back);
+    for (const type of BACK) window.removeEventListener(type, back);
     document.removeEventListener('visibilitychange', back);
     const ws = socket;
     socket = null;
@@ -132,7 +134,7 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
     }, delay);
   }
 
-  window.addEventListener('focus', back);
+  for (const type of BACK) window.addEventListener(type, back);
   document.addEventListener('visibilitychange', back);
   connect();
   return { close: stop };
