@@ -1,0 +1,90 @@
+// The frame of every page after login (D-293): GET /api/me first (no token, no request: the login, D-294), then the
+// header (the pages, the user and role as text, Log out), the one polite live status line, and main.
+import { api, runtime, toLogin, token } from './api.js';
+import { el, setText } from './dom.js';
+
+const PAGES = [['playground', '/playground.html', 'Playground'], ['system', '/system.html', 'System monitor']];
+const TONES = ['live', 'wait', 'error', 'info'];
+const LOGOUT_WAIT_S = 5;  // Log out's longest wait for its answer (a proposal); the login opens after it all the same
+
+export function statusLine() {
+  const node = el('p', { id: 'status', class: 'status tone-info', role: 'status',
+    aria: { live: 'polite', atomic: 'true' } });
+  return {
+    node,
+    set(text, tone = 'info') {
+      setText(node, text);
+      for (const name of TONES) node.classList.toggle(`tone-${name}`, name === tone);
+    },
+  };
+}
+
+// The status line's words for connectLive's onStatus (D-296): [text, tone].
+export function liveText(status, detail) {
+  switch (status) {
+    case 'live':
+      return ['Live', 'live'];
+    case 'reconnecting':
+      return [`Live updates lost. Trying again in ${detail} s.`, 'wait'];
+    case 'replaced':
+      return ['Paused: this account opened a newer page. Come back to this one to resume.', 'wait'];
+    case 'refused':
+      return [`Live updates for ${detail} were refused.`, 'error'];
+    case 'signed-out':
+      return ['Signed out.', 'error'];
+    default:
+      return ['Connecting to live updates.', 'info'];
+  }
+}
+
+// At Back a browser shows a page it kept in its memory as it was, its scripts not run again (D-310): when stale() says
+// so, the page is emptied and loaded again.
+export function reloadWhenRestored(stale) {
+  window.addEventListener('pageshow', (event) => {
+    if (!event.persisted || !stale()) return;
+    document.body.replaceChildren();
+    location.reload();
+  });
+}
+
+// {me, main, status} once GET /api/me answered, else null: no token or a 401 opened the login; any other answer is
+// said in the status line.
+export async function startPage(current) {
+  const status = statusLine();
+  const held = token();
+  if (held === null) {
+    toLogin();
+    return null;
+  }
+  reloadWhenRestored(() => token() !== held);  // logged out since, or another login
+  const me = await api('/api/me');
+  if (me.status !== 200 || me.data === null || typeof me.data !== 'object') {
+    if (me.status !== 401) {
+      document.body.replaceChildren(status.node);
+      status.set(me.status === 0 ? 'The server did not answer. Reload the page to try again.'
+        : (typeof me.data?.error === 'string' ? me.data.error : `The server answered ${me.status}.`), 'error');
+    }
+    return null;
+  }
+  const main = el('main', { id: 'main', class: `page page-${current}` });
+  document.body.replaceChildren(header(current, me.data), status.node, main);
+  return { me: me.data, main, status };
+}
+
+function header(current, me) {
+  const logout = el('button', { type: 'button', id: 'logout', class: 'quiet' }, 'Log out');
+  logout.addEventListener('click', async () => {
+    logout.disabled = true;
+    const late = new Promise((resolve) => { runtime.setTimeout(resolve, LOGOUT_WAIT_S * 1000); });
+    await Promise.race([api('/api/auth/logout', { method: 'POST' }), late]);
+    if (token() !== null) toLogin();  // whatever the answer, or none; a 401 or the hub's 4401 has done it already
+  });
+  const links = PAGES.map(([name, href, label]) => el('a', { href, aria: name === current ? { current: 'page' } : {} },
+    label));
+  return el('header', { class: 'site' },
+    el('p', { class: 'wordmark' }, 'CROsystem'),
+    el('nav', { aria: { label: 'Pages' } }, ...links),
+    el('p', { class: 'who' }, el('span', { class: 'who-user', text: me.user_id }), ' ',
+      el('span', { class: 'who-role', text: me.role })),
+    logout);
+}

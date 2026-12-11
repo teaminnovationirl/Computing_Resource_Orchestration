@@ -1,0 +1,141 @@
+// The page's live socket (D-296; SUMMARY's E4-4 notes, D-237, D-238): one socket at a time, on the page's own host;
+// the auth message at open; at hello the retry count reset, each topic subscribed and onResync() called, since seq
+// restarts at 1 on every socket; ping answered with pong; onResync() at a seq that is not the topic's last + 1.
+// 4401 opens the login; 4409 (a newer page of the same user) waits until the user comes back to this page (D-310: it
+// gets the focus, becomes visible, or is pressed or typed in, since the newer page may be on another device); every
+// other close is retried after min(8, 0.5 x 2^n) x uniform(0.5, 1.0) s for retry n from 0 (the owner's Must 1).
+import { runtime, toLogin, token } from './api.js';
+
+export const BACKOFF_BASE_S = 0.5;
+export const BACKOFF_CAP_S = 8;
+const UNAUTHORIZED = 4401;
+const REPLACED = 4409;
+const CLOSING = 2;
+const BACK = ['focus', 'pointerdown', 'keydown'];  // the window's events that bring a replaced page's user back
+
+export function backoffMs(n, random) {
+  return Math.round(Math.min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2 ** n) * (0.5 + 0.5 * random) * 1000);
+}
+
+// An event's or a history row's `at` (Python's isoformat with an offset, up to 6 fraction digits) as microseconds
+// since 1970, so two states compare to the microsecond (D-47); null when it is not one.
+const AT = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/;
+
+export function atMicros(at) {
+  const parts = typeof at === 'string' ? AT.exec(at) : null;
+  if (parts === null) return null;
+  const ms = Date.parse(`${parts[1]}${parts[3]}`);
+  return Number.isNaN(ms) ? null : ms * 1000 + Number((parts[2] ?? '').padEnd(6, '0'));
+}
+
+// onStatus(status, detail): 'connecting', 'live', 'reconnecting' (detail: seconds), 'replaced', 'refused' (detail:
+// the topic) or 'signed-out'. Returns {close()}.
+export function connectLive({ topics = [], onEvent = () => {}, onResync = () => {}, onStatus = () => {} } = {}) {
+  let socket = null;
+  let timer = null;
+  let retries = 0;
+  let waiting = false;  // after 4409, until the user comes back
+  let stopped = false;
+  let last = new Map();  // topic: the last seq seen on this socket
+
+  const back = () => {
+    if (stopped || !waiting || document.visibilityState !== 'visible') return;
+    waiting = false;
+    connect();
+  };
+
+  function stop() {
+    stopped = true;
+    if (timer !== null) runtime.clearTimeout(timer);
+    timer = null;
+    for (const type of BACK) window.removeEventListener(type, back);
+    document.removeEventListener('visibilitychange', back);
+    const ws = socket;
+    socket = null;
+    if (ws !== null && ws.readyState < CLOSING) ws.close(1000);
+  }
+
+  function connect() {
+    if (stopped || socket !== null) return;
+    const held = token();
+    if (held === null) {
+      stop();
+      toLogin();
+      return;
+    }
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${scheme}//${location.host}/ws/events`);
+    socket = ws;
+    onStatus('connecting');
+    ws.addEventListener('open', () => {
+      if (socket === ws) ws.send(JSON.stringify({ type: 'auth', token: held }));
+    });
+    ws.addEventListener('message', (event) => {
+      if (socket === ws) receive(ws, event.data);
+    });
+    ws.addEventListener('close', (event) => {
+      if (socket === ws) closed(event.code);
+    });
+  }
+
+  function receive(ws, data) {
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (message === null || typeof message !== 'object') return;
+    switch (message.type) {
+      case 'hello':
+        retries = 0;
+        last = new Map();
+        for (const topic of topics) ws.send(JSON.stringify({ type: 'subscribe', topic }));
+        onStatus('live');
+        onResync();
+        return;
+      case 'ping':
+        ws.send(JSON.stringify({ type: 'pong' }));
+        return;
+      case 'subscribed':
+        return;
+      case 'refused':
+        onStatus('refused', message.topic);
+        return;
+      default:
+        if (typeof message.topic !== 'string' || !Number.isInteger(message.seq)) return;
+    }
+    const expected = (last.get(message.topic) ?? 0) + 1;
+    last.set(message.topic, message.seq);
+    if (message.seq !== expected) onResync();
+    onEvent(message);
+  }
+
+  function closed(code) {
+    socket = null;
+    if (stopped) return;
+    if (code === UNAUTHORIZED) {
+      stop();
+      onStatus('signed-out');
+      toLogin();
+      return;
+    }
+    if (code === REPLACED) {
+      waiting = true;
+      onStatus('replaced');
+      return;
+    }
+    const delay = backoffMs(retries, runtime.random());
+    retries += 1;
+    onStatus('reconnecting', Math.max(1, Math.ceil(delay / 1000)));
+    timer = runtime.setTimeout(() => {
+      timer = null;
+      connect();
+    }, delay);
+  }
+
+  for (const type of BACK) window.addEventListener(type, back);
+  document.addEventListener('visibilitychange', back);
+  connect();
+  return { close: stop };
+}

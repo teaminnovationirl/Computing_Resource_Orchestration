@@ -55,7 +55,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 # C-1b's security review, finding 7: urlopen's opener takes proxies from the environment or the registry and follows
 # redirects; this one does neither.
-_OPENER: Final = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
+OPENER: Final = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 
 
 class StepFailed(Exception):
@@ -72,7 +72,7 @@ def _request(url: str, method: str, path: str, *, token: str | None = None, body
         headers["Content-Type"] = content_type
     request = urllib.request.Request(url + path, data=body, headers=headers, method=method)  # noqa: S310 (http only)
     try:
-        with _OPENER.open(request, timeout=HTTP_S) as reply:  # the scheme is checked in main
+        with OPENER.open(request, timeout=HTTP_S) as reply:  # the scheme is checked in main
             answer: dict[str, Any] = json.loads(reply.read())
             return answer
     except urllib.error.HTTPError as exc:
@@ -85,7 +85,7 @@ def _request(url: str, method: str, path: str, *, token: str | None = None, body
         raise StepFailed(f"{method} {path} failed: {type(exc).__name__}") from None
 
 
-def _multipart(fields: Sequence[tuple[str, str]], files: Sequence[tuple[str, str, bytes]]) -> tuple[bytes, str]:
+def multipart(fields: Sequence[tuple[str, str]], files: Sequence[tuple[str, str, bytes]]) -> tuple[bytes, str]:
     """A multipart/form-data body, the text fields first, as a page sends it; (body, content type)."""
     boundary = secrets.token_hex(16)
     parts: list[bytes] = []
@@ -149,8 +149,8 @@ def smoke(url: str, user: str, password: str) -> None:
             _hub(socket, token)
             print(f"{step}: ok")
             step = "3 submit"
-            body, content_type = _multipart([("workload_type", "code_run")],
-                                            [("source", "echo.c", SOURCE), ("input_1", "input_1.txt", INPUT)])
+            body, content_type = multipart([("workload_type", "code_run")],
+                                           [("source", "echo.c", SOURCE), ("input_1", "input_1.txt", INPUT)])
             job_id = int(_request(url, "POST", "/api/jobs", token=token, body=body, content_type=content_type)["job_id"])
             print(f"{step}: ok, job {job_id}")
             step = "4 events"

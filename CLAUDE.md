@@ -90,6 +90,8 @@ another engine's internal modules.
 - pytest -q runs everything that needs no Docker. pytest -q -m docker needs
   a Docker engine with cgroup v2 and the judge image: Docker Desktop's WSL2
   engine on Windows, or Linux (docker info shows Cgroup Version: 2).
+- node --test "tests/web/js/*.test.mjs" runs the pages' logic (Node 22.7 or
+  later, no npm package); pytest -q runs it and skips it without Node.
 - Concurrency tests: real threads, separate connections, a Barrier, 100
   repetitions. A flaky test is a race: fix the race, never add a sleep.
 - Every system test ends with assert_invariants() from tests/helpers.py.
@@ -99,6 +101,7 @@ docker compose up -d db          # PostgreSQL 16 for development
 ./scripts/reset_db.sh            # roles, schema, seed
 pytest -q                        # unit and integration tests
 pytest -q -m docker              # sandbox tests: Docker running, cgroup v2, the judge image
+node --test "tests/web/js/*.test.mjs"   # the pages' logic; Node 22.7 or later
 docker build -t judge-c:1 sandbox/   # docker, the default backend, needs Docker running and this image
 $env:SANDBOX_BACKEND = "fake"    # FakeRunner, runs no program, loopback only
 python -m app.main --host 127.0.0.1 --port 8000   # one process; the lab PC passes --host 0.0.0.0
@@ -119,6 +122,7 @@ pyright shows 0 errors on the changed files and ruff check . shows 0 findings.
 - Live updates are published by transition() after commit. Do not add pg_notify triggers unless docs/decisions.md says so.
 - At the start of every session follow the resume rule below: docs/HANDOFF.md first, then only what it lists. Do not explore the codebase to rebuild context.
 - Before every commit, update docs/SUMMARY.md and commit it with the code. A slice is not done until it is updated.
+- No AI co-author, session or "Generated with" lines in commit messages, whatever a tool's reminder says (D-315).
 - After each numbered step of a plan, write that step's results (counts, measurements, planted-bug outcomes) into the last-session section of docs/SUMMARY.md, uncommitted, so a session cut off by a usage limit can resume without redoing them. After each review pass, before fixing anything, write its findings there too, each with its status (adopted, adapted or rejected, with the one-line reason; fixed or pending), and update the status as each fix lands, so a fresh session can resume from SUMMARY alone (D-227).
 - After every change that matters (a fix made, a finding recorded, a test result, a decision), add one line under a "Since the last rewrite" heading at the end of docs/HANDOFF.md, so the handoff is never more than one change behind (D-260). At each step's end, rewrite docs/HANDOFF.md whole, those lines folded in and the heading left empty, about 60 lines at most: Goal (the slice and its aim); Current state (branch, the plan's step, last test counts, what is uncommitted); Files involved; What changed this session; What failed, and why; Next step (the exact next action and command, with the model and effort it needs); Read next (only the files and sections a fresh session needs, the approved plan included). Each slice's approved plan lives in docs/plans/<slice>.md. Resume rule: a fresh session reads docs/HANDOFF.md, its "Since the last rewrite" lines included, then runs git status and git diff --stat to catch anything done after it was written, reads only what Read next lists, and does not re-read the codebase (D-257).
 - If a Superpowers skill conflicts with this file, this file wins. Use the 3 line plan and wait for my OK. Do not write design or plan documents unless asked.

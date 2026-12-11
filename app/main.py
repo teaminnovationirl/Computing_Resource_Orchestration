@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import importlib
 import ipaddress
 import os
@@ -29,7 +30,10 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import TupleRow
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
+from starlette.responses import FileResponse, Response
+from starlette.staticfiles import NotModifiedResponse, PathLike
 from starlette.types import Scope
 
 import app.e3_allocation as e3
@@ -89,6 +93,9 @@ HUB_STOP_S: Final = 5.0
 # whose cost grows with the square of the path's length (C-1b's security review, finding 1; a proposal). The pages'
 # own paths are a few dozen characters.
 STATIC_PATH_MAX: Final = 255
+# The pages' types, pinned (D-300); Starlette adds charset=utf-8 to each. Every other type keeps Starlette's guess.
+PAGE_TYPES: Final = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
+NO_CACHE: Final = "no-cache"
 LOCK_FILE: Final = "server.lock"  # DATA_DIR's lock (C-1b's security review, finding 6)
 _REAL: Final = RealClock()  # the steps' times, whatever clock the engines run on
 
@@ -297,12 +304,33 @@ def _unlock(fd: int) -> None:
 
 class _Pages(StaticFiles):
     """web/ at /: a route path longer than STATIC_PATH_MAX is answered 404 in get_path, before any per-part work, so
-    neither realpath nor the API's threads ever see it (C-1b's security review, finding 1)."""
+    neither realpath nor the API's threads ever see it (C-1b's security review, finding 1). Pages, scripts and the
+    stylesheet get fixed types, never the OS's table (D-300: Windows reads it from the registry, and under nosniff a
+    script served as text/plain never runs); every file gets Cache-Control: no-cache, so a changed page reaches the
+    browser at its next load and an unchanged one costs a 304. A name Windows refuses is a file that is not there
+    (D-310)."""
 
     def get_path(self, scope: Scope) -> str:
         if len(scope["path"]) > STATIC_PATH_MAX:
             raise HTTPException(status_code=404)
         return super().get_path(scope)
+
+    def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
+        try:
+            return super().lookup_path(path)
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:  # < > ? * | " and control characters, on Windows
+                raise
+            return "", None
+
+    def file_response(self, full_path: PathLike, stat_result: os.stat_result, scope: Scope,
+                      status_code: int = 200) -> Response:
+        pinned = PAGE_TYPES.get(os.path.splitext(full_path)[1].lower())
+        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result, media_type=pinned)
+        response.headers["cache-control"] = NO_CACHE
+        if self.is_not_modified(response.headers, Headers(scope=scope)):
+            return NotModifiedResponse(response.headers)
+        return response
 
 
 # --- the lifespan --------------------------------------------------------------------------------------------------
