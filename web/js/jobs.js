@@ -7,7 +7,7 @@ import { api, download, runtime } from './api.js';
 import { append, attr, el, setText } from './dom.js';
 import { STAFF, startPage } from './page.js';
 import { drawRows, gauge, jobCell, table } from './table.js';
-import { KINDS, LANGUAGES, clock, moment, named, number, shown, verdictOf } from './words.js';
+import { KINDS, LANGUAGES, clock, moment, named, number, shown, timedOut, verdictOf } from './words.js';
 
 const JOBS_PAGE = 50;  // the server's page of GET /api/jobs (api.py's JOBS_PAGE)
 const PATH = '/jobs.html';
@@ -180,7 +180,10 @@ export async function start() {
   const jobs = done.data.filter((job) => job !== null && typeof job === 'object');
   const filtered = Object.values(asked).some((value) => value !== '');
   if (jobs.length > 0) {
-    setText(title, `${jobs.length} ${jobs.length === 1 ? 'job' : 'jobs'}${asked.user_id ? ` of ${asked.user_id}` : ''}`);
+    // Never read as the total: a full first page is the newest 50, and every page after it is older jobs
+    const counted = `${jobs.length} ${before === null ? '' : 'older '}${jobs.length === 1 ? 'job' : 'jobs'}`;
+    setText(title, `${before === null && jobs.length === JOBS_PAGE ? 'Newest ' : ''}${counted}`
+      + `${asked.user_id ? ` of ${asked.user_id}` : ''}`);
     setText(summary, `Newest first, read at ${clock(new Date(runtime.now()).toISOString())}.`);
     drawRows(document.getElementById('job-rows'), jobs, (job) => job.job_id, cellsOf);
     wrap.hidden = false;
@@ -215,7 +218,8 @@ function cellsOf(job) {
     { class: 'submitted', text: moment(job.submitted_at) }, moment(job.started_at, job.submitted_at) || 'not started',
     moment(job.ended_at, job.submitted_at) || 'not ended',
     { class: 'num', text: number(job.cpu_millicores) }, { class: 'num', text: number(job.vram_mib) },
-    { class: 'memory', node: gauge({ booked: job.ram_mib, peak: job.peak_ram_mib, endReason: job.end_reason }) }];
+    { class: 'memory', node: gauge({ booked: job.ram_mib, peak: job.peak_ram_mib, endReason: job.end_reason,
+      atLeast: timedOut(job.verdict) }) }];
   return values.map((value, n) => ({ ...(typeof value === 'object' ? value : { text: value }), label: HEADS[n][0] }));
 }
 

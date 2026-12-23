@@ -46,6 +46,8 @@ export async function start() {
 }
 
 function draw(main, id, job) {
+  const past = table('history-rows', 'History', [['Time'], ['State'], ['Engine'], ['Reason', 'reason']]);
+  past.classList.add('history');
   const attempts = Array.isArray(job.attempts) ? job.attempts : [];
   const history = Array.isArray(job.history) ? job.history : [];
   const ended = job.outcome !== null && job.outcome !== undefined;
@@ -66,10 +68,9 @@ function draw(main, id, job) {
       ['Kind', named(KINDS, job.type_code)], ['Language', named(LANGUAGES, job.language)],
       ['Problem', Number.isSafeInteger(job.problem_id)
         ? el('a', { href: `/jobs.html?problem_id=${job.problem_id}` }, problem) : problem],
-      ['State', String(job.state)], ['Submitted', moment(job.submitted_at)], ['Booked', booked.join(', ')],
+      ['State', job.state === 'released' ? 'released (its resources are returned)' : String(job.state)], ['Submitted', moment(job.submitted_at)], ['Booked', booked.join(', ')],
       ['Time limit', waited(job.time_limit_s)], ['Need class', number(job.need_class)], ['Retries', number(job.retry_count)]]),
-    el('section', { aria: { labelledby: 'history-title' } }, el('h2', { id: 'history-title' }, 'History'),
-      table('history-rows', 'History', [['Time'], ['State'], ['Engine'], ['Reason', 'reason']])),
+    el('section', { aria: { labelledby: 'history-title' } }, el('h2', { id: 'history-title' }, 'History'), past),
     el('section', { id: 'attempts', aria: { labelledby: 'attempts-title' } },
       el('h2', { id: 'attempts-title' }, 'Attempts'),
       attempts.length === 0 && el('p', { class: 'summary' }, 'No attempt yet.'), ...attempts.map((one) => attempt(job, one))));
@@ -87,12 +88,13 @@ function draw(main, id, job) {
 function attempt(job, one) {
   const name = `attempt-${one.attempt_no}`;
   const cases = Array.isArray(one.cases) && one.cases.length > 0;
+  const atLeast = cases && one.cases.some((row) => row.verdict === 'TLE');
   return el('section', { class: 'attempt', aria: { labelledby: `${name}-title` } },
     el('h3', { id: `${name}-title` }, `Attempt ${one.attempt_no}`),
     el('div', { id: name }, factList(undefined, [
       ['Started', moment(one.started_at) || 'not started'], ['Ended', moment(one.ended_at, one.started_at) || 'not ended'],
       ['Ending', named(ENDINGS, one.end_reason) || 'none yet'], ['Verdict', String(one.verdict ?? 'none')],
-      ['Memory', gauge({ booked: job.ram_mib, peak: one.peak_ram_mib, endReason: one.end_reason })]])),
+      ['Memory', gauge({ booked: job.ram_mib, peak: one.peak_ram_mib, endReason: one.end_reason, atLeast })]])),
     cases && table(`${name}-cases`, `Cases of attempt ${one.attempt_no}`, [['Case', 'num'], ['Verdict'],
       ['Time (ms)', 'num']]));
 }

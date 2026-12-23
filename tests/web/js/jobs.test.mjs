@@ -53,8 +53,18 @@ test('the address fills the form and becomes the request; the results take the f
     ['01FE24BCS901', 'py', '12', 'completed', '2026-12-11', '2026-12-12']);
   assert.deepEqual(env.asked(), [{ owner: 'all', user_id: '01FE24BCS901', language: 'py', problem_id: '12',
     state: 'completed', since: '2026-12-10T18:30:00.000Z', until: '2026-12-12T18:30:00.000Z', before: '90' }]);
-  assert.equal(heading(), '1 job of 01FE24BCS901');
+  assert.equal(heading(), '1 older job of 01FE24BCS901');
   assert.equal(focused(env), 'results-title');
+});
+
+test('the title of a full page, and of every page after the first, never reads as the total', async () => {
+  for (const [search, jobs, title] of [['', page50(180), 'Newest 50 jobs'], ['?before=131', page50(130), '50 older jobs'],
+    ['?user_id=01FE24BCS901', page50(180), 'Newest 50 jobs of 01FE24BCS901'],
+    ['?user_id=01FE24BCS901&before=131', page50(130), '50 older jobs of 01FE24BCS901'],
+    ['?before=9', [JOB(8), JOB(7)], '2 older jobs'], ['?state=completed', page50(180).slice(1), '49 jobs']]) {
+    await log(search, { reply: [200, jobs] });
+    assert.equal(heading(), title, search);
+  }
 });
 
 test('the results never take the focus from a user who is typing already', async () => {
@@ -174,6 +184,13 @@ test('a memory kill fills the gauge and says it reached its limit (D-331)', asyn
   assert.equal(texts()[11], '256 MiB, reached its limit');
   assert.equal(findAll(cells()[11], (node) => node.classList.contains('gauge-used'))[0].style.width, '100%');
   assert.equal(texts()[5], 'failedmemory limit');
+});
+
+test('a Submit with a case that timed out used at least the peak measured, since that case has none', async () => {
+  await log('', { reply: [200, [JOB(9, { verdict: 'Time Limit Exceeded 9/10', ram_mib: 1024, peak_ram_mib: 279 }),
+    JOB(8, { verdict: 'Time Limit Exceeded 0/10', peak_ram_mib: null }), JOB(7, { verdict: 'Wrong Answer 9/10' })]] });
+  assert.deepEqual([0, 1, 2].map((row) => texts(row)[11]),
+    ['at least 279 of 1,024 MiB', '256 MiB, not measured', '64 of 256 MiB']);
 });
 
 test('Older jobs keeps the filters and goes on after the last job shown', async () => {

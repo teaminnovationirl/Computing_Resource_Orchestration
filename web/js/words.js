@@ -8,6 +8,7 @@ export const LANGUAGES = { c: 'C', cpp: 'C++', java: 'Java', py: 'Python' };
 export const ENDINGS = { completed: 'completed', timeout: 'time limit', memory_limit: 'memory limit', crash: 'crash',
   cancelled: 'cancelled', worker_lost: 'worker lost', not_started: 'never started' };
 export const CASES = { AC: 'accepted', WA: 'wrong answer', TLE: 'time limit', RE: 'runtime error' };
+const TIME_LIMIT = 'Time Limit Exceeded';  // the judge's words for it, before the count of cases passed
 const WAITING = { admitted: 'queued', allocated: 'running' };
 
 export const named = (table, key) => (Object.hasOwn(table, key) ? table[key] : String(key ?? ''));
@@ -21,6 +22,9 @@ export function verdictOf(job) {
   if (job.verdict !== null && job.verdict !== undefined) return String(job.verdict);
   return ['completed', 'cancelled'].includes(job.end_reason) ? '' : named(ENDINGS, job.end_reason);
 }
+
+// A Submit's verdict that is a time limit: a case that timed out has no measured peak, so the job's is a least (D-340).
+export const timedOut = (verdict) => String(verdict ?? '').startsWith(TIME_LIMIT);
 
 export function waited(seconds) {
   if (!Number.isFinite(seconds)) return '';

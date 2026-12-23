@@ -42,7 +42,7 @@ test('the facts of a job, with links to the jobs of its student and of its probl
   assert.equal(env.document.title, 'Job 1234');
   assert.equal(byId('job-state').textContent, 'completed: Wrong Answer 1/3');
   assert.deepEqual(facts(byId('facts')), { Student: '01FE24BCS901', Kind: 'Submit', Language: 'C++', Problem: '12 Two Sum',
-    State: 'released', Submitted: '11 Dec 10:42:07', Booked: '1,000 millicores, 256 MiB, no GPU memory',
+    State: 'released (its resources are returned)', Submitted: '11 Dec 10:42:07', Booked: '1,000 millicores, 256 MiB, no GPU memory',
     'Time limit': '28 s', 'Need class': '2', Retries: '0' });
   const links = findAll(byId('facts'), (node) => node.tagName === 'A').map((a) => [a.textContent, a.href]);
   assert.deepEqual(links, [['01FE24BCS901', '/jobs.html?user_id=01FE24BCS901'], ['12 Two Sum', '/jobs.html?problem_id=12']]);
@@ -62,9 +62,24 @@ test('the history names each state, its engine and its reason; every state is sh
 test('an attempt has its times, ending, verdict, memory gauge and cases', async () => {
   await job();
   assert.deepEqual(facts(byId('attempt-1')), { Started: '11 Dec 10:42:09', Ended: '10:42:11', Ending: 'completed',
-    Verdict: 'Wrong Answer 1/3', Memory: '64 of 256 MiB' });
+    Verdict: 'Wrong Answer 1/3', Memory: 'at least 64 of 256 MiB' });  // case 3 timed out: it has no peak
   assert.deepEqual(rows('attempt-1-cases'), [['1', 'accepted', '41'], ['2', 'wrong answer', '1,040'],
     ['3', 'time limit', '2,000']]);
+});
+
+test('a peak is exact when no case timed out, and nothing is claimed when none was measured', async () => {
+  const [only] = DETAIL.attempts;
+  await job('?id=1234', { reply: [200, { ...DETAIL, attempts: [{ ...only, cases: only.cases.slice(0, 2) }] }] });
+  assert.equal(facts(byId('attempt-1')).Memory, '64 of 256 MiB');
+  await job('?id=1234', { reply: [200, { ...DETAIL, attempts: [{ ...only, peak_ram_mib: null }] }] });
+  assert.equal(facts(byId('attempt-1')).Memory, '256 MiB, not measured');
+});
+
+test('only the stored state released is explained', async () => {
+  for (const state of ['queued', 'running', 'completed']) {
+    await job('?id=1234', { reply: [200, { ...DETAIL, state }] });
+    assert.equal(facts(byId('facts')).State, state);
+  }
 });
 
 test('a job lost once: both attempts, the lost one without a verdict or a measured peak', async () => {

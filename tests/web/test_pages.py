@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match, Mount
 
 from app.config import Config
+from app.e1_execution.judge import _NAMES as VERDICT_WORDS
 from app.e4_monitoring.api import CSP, JOBS_PAGE, WORKERS_MAX
 from app.e4_monitoring.joblog import KINDS, LANGUAGES
 from app.main import WEB, create_app
@@ -259,6 +260,43 @@ def test_the_consoles_queue_is_its_last_row():
     areas = re.findall(r"\.console \{[^{}]*?grid-template-areas: ([^;]*);", stylesheet())
     assert areas == ['"capacity" "admission" "running" "workers" "queue"',
                      '"capacity capacity" "admission admission" "running workers" "queue queue"']
+
+
+def phone() -> dict[str, dict[str, str]]:
+    """The rules for a phone's width, by selector."""
+    block = re.search(r"@media \(max-width: 599\.98px\) \{(.*?)\n\}", stylesheet(), re.DOTALL)
+    assert block is not None
+    return {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", block.group(1))}
+
+
+def test_on_a_phone_the_history_has_its_reason_under_the_state():
+    """Catches the reasons out of sight past the edge of a phone (the owner's look, C-3): each row is a grid whose
+    second column is the state, and the reason starts in that column on a line of its own."""
+    rules = phone()
+    assert rules[".history tr"]["display"] == "grid" and len(rules[".history tr"]["grid-template-columns"].split()) >= 3
+    assert rules[".history .reason"]["grid-column"] == "2 / -1" and rules[".history .reason"]["min-width"] == "0"
+    assert "classList.add('history')" in (WEB / "js" / "job.js").read_text(encoding="utf-8")
+
+
+def test_a_table_wider_than_its_place_shows_there_is_more():
+    """Catches a table cut at the edge with no sign of it (the owner's look, C-3). A mark stands at each edge of the
+    region (scroll) under a cover that moves with the table (local), so an edge is marked only while more lies past it;
+    a cell with a background would hide both."""
+    rules = {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
+    wrap = rules[".table-wrap"]
+    assert wrap["overflow-x"] == "auto"
+    assert [part.strip() for part in wrap["background-attachment"].split(",")] == ["local", "local", "scroll", "scroll"]
+    assert [part.strip() for part in wrap["background-position"].split(",")] == ["left", "right", "left", "right"]
+    painted = [selector for selector, rule in rules.items() if re.search(r"(^|[\s,])(table|thead|tbody|tr|th|td)$", selector)
+               and {"background", "background-color"} & set(rule)]
+    assert painted == []
+
+
+def test_the_page_knows_a_time_limit_by_the_judges_own_words():
+    """Catches the verdict reworded on one side: the log would claim an exact peak for a job one of whose cases was
+    never measured (D-317, D-340)."""
+    text = (WEB / "js" / "words.js").read_text(encoding="utf-8")
+    assert re.findall(r"^const TIME_LIMIT = '([^']*)';", text, re.M) == [VERDICT_WORDS["TLE"]]
 
 
 def test_every_import_resolves_under_web_js_and_every_page_named_is_one_of_section_18s():

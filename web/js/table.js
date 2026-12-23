@@ -61,13 +61,14 @@ export function jobCell(id, label) {
 }
 
 // A bar as wide as what was booked, filled as far as it was used, and the same in words. Only an attempt that ended
-// completed has a measured peak (D-317); one the memory limit ended reached what was booked (D-331).
-export function gauge({ booked, peak, endReason }) {
+// completed has a measured peak (D-317); one the memory limit ended reached what was booked (D-331). atLeast: a case timed
+// out, so nobody measured what it used, and the peak is the highest of the others (D-340).
+export function gauge({ booked, peak, endReason, atLeast = false }) {
   const limit = endReason === 'memory_limit';
   const measured = Number.isFinite(peak);
   let words = `${number(booked)} MiB booked`;
   if (limit) words = `${number(booked)} MiB, reached its limit`;
-  else if (measured) words = `${number(peak)} of ${number(booked)} MiB`;
+  else if (measured) words = `${atLeast ? 'at least ' : ''}${number(peak)} of ${number(booked)} MiB`;
   else if (endReason !== null && endReason !== undefined) words = `${number(booked)} MiB, not measured`;
   const used = el('span', { class: 'gauge-used' });
   used.style.width = limit ? '100%' : `${measured ? Math.min(100, Math.max(0, (peak * 100) / booked)) : 0}%`;

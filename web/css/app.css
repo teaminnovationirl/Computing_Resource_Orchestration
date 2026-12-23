@@ -257,7 +257,20 @@ textarea { resize: vertical; }
 .choice input { width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--use); }
 
 .summary { color: var(--ink-2); }
-.table-wrap { overflow-x: auto; margin-bottom: 1.5rem; }
+/* A table wider than its place scrolls in it, and each edge with more past it carries a mark: an ink line and its shade.
+   The marks stand still under paper that moves with the table, so they show only while there is something to scroll to. */
+.table-wrap {
+  overflow-x: auto;
+  margin-bottom: 1.5rem;
+  background-image:
+    linear-gradient(to right, var(--paper) 60%, transparent), linear-gradient(to left, var(--paper) 60%, transparent),
+    linear-gradient(to right, var(--ink) 3px, rgb(23 32 42 / 0.28) 3px, transparent),
+    linear-gradient(to left, var(--ink) 3px, rgb(23 32 42 / 0.28) 3px, transparent);
+  background-position: left, right, left, right;
+  background-size: 2.5rem 100%, 2.5rem 100%, 1.25rem 100%, 1.25rem 100%;
+  background-repeat: no-repeat;
+  background-attachment: local, local, scroll, scroll;
+}
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 0.45rem 1rem 0.45rem 0; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
 th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink); }
@@ -339,6 +352,11 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
   .log .problem, .log .submitted, .log .memory { grid-column: 1 / -1; }
   .log .memory { margin-top: 0.3rem; }
   .log .memory::before { content: none; }
+  .history table, .history thead, .history tbody { display: block; }   /* a job's history: the reason under its state */
+  .history tr { display: grid; grid-template-columns: 7.25rem 5.5rem minmax(0, 1fr); gap: 0 0.75rem; padding: 0.45rem 0; border-bottom: 1px solid var(--line); }
+  .history thead tr { border-bottom: 2px solid var(--ink); }
+  .history th, .history td { padding: 0; border: 0; white-space: normal; }
+  .history .reason { grid-column: 2 / -1; min-width: 0; color: var(--ink-2); }
 }
 
 @media (max-width: 480px) {

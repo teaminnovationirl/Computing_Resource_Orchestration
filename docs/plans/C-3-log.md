@@ -80,7 +80,7 @@ A scratch database orch_c3_measure on the development PostgreSQL, dropped afterw
 - Tests, seen failing first: words 5, table 7, jobs 20, job 9, admin 10, and 6 more in api and page. Node: 139 before, 196 after. Changed: the landing pages (api, login 2) and the four monitor tests the plan names (the running list's three reads, "Evaluation" now "Submit"); 2 monitor tests are new. No other assertion changed. tests/web 36 passed; ruff 0, pyright 0.
 - Planted bug 8, a problem's title put into the page as markup: caught by jobs.test.mjs and by test_pages (innerHTML).
 
-## Review 1: the server's side, commit ed8a0e9 (2026-12-24)
+## Review 1: the server's side, commit de61ac5 (2026-12-24)
 
 pr-review-toolkit:code-reviewer on Opus, read only. Clean: roles and scope, the CSV guard (200,000 random titles read back under three separators), headers, SQL binding and limits, invariants, no weakened assertion. Its findings, with its confidence:
 
@@ -111,3 +111,10 @@ A throwaway database orch_c3 and a scratch DATA_DIR, the server with CAPACITY_PR
 - Working, 23 checks: every filter through the form, one whole day, a refusal beside its field, the second page, an address with a filter twice, the keyboard alone (filter, open a job, Back to the same list), the CSV read back (byte order mark, 15 columns, the hostile title harmless), the policy switch and a job link keeping the focus, an ended login (login page, no file). Each role lands on its own page; a student is told whom the pages are for. The browser logged only the deliberate 400 and 401.
 - No page scrolls sideways at 360, 1366 and 1920 px (the log also at 768, 1349 and 1350); at 360 px the wide tables scroll inside themselves.
 - Fixed on the way (app.css, two classes in jobs.js): the log is a table from 1350 px (it needs 1,271) and blocks below; student IDs and verdicts no longer break; the fields have one height; on a phone the filters stand two abreast inside the margin; the console's running table fits and its policy switch is on one row.
+
+## The owner's look (2026-12-24): the pages approved, with changes
+
+- Commit names: git's user.name was "Aniruddh Naik" from 2026-12-23, 23:00. Set back to InnovationIRL (D-315), and the author and committer of the three unpushed commits corrected; trees, dates, emails and messages are the same, compared one by one. ed8a0e9 is now de61ac5, ef92c45 is 3a6bbbb, 7509831 is 63d8a1e.
+- D-340: the titles of full and later pages, the reason under the state on a phone, a mark at the edge of every table that scrolls sideways, "released" explained, "at least" before a peak when a case timed out. The last page, which is seldom full, says "older" too.
+- Tests, seen failing first: 5 in Node (3 new; 2 changed because the words they pinned changed: a page after the first, and the peak and state of a job with a timed-out case) and 2 that pin what must not change; 3 in tests/web/test_pages.py (the phone's history, the mark, the judge's words for a time limit). In Edge, 10 checks: 7 failed before, none after; the mark is read from the pixels, at the start, part way and at the end of a table.
+- Run: Node 202 of 202, tests/web 39 passed; ruff 0, pyright 0.
