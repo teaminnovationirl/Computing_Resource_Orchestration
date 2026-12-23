@@ -71,8 +71,13 @@ TABLES: Final = frozenset({
     "users", "login_sessions", "workload_types", "lab_sessions", "problems", "problem_tags", "test_cases", "jobs",
     "job_state_history", "attempts", "worker_liveness", "test_results", "resources", "allocations",
     "allocation_items", "allocation_audit"})
+# The columns that a database made by an older db/schema.sql lacks (C-3, D-317): it is rebuilt, never upgraded (D-321).
+COLUMNS: Final = frozenset({"jobs.language", "attempts.peak_ram_mib"})
 _TABLES_SQL: Final = ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                       "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')")
+_COLUMNS_SQL: Final = ("SELECT c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+                       "WHERE c.relnamespace = 'public'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped "
+                       "AND c.relname || '.' || a.attname = ANY(%s)")
 # One server per database (advisory locks are per database): the key reads "CROSYS01" in ASCII.
 INSTANCE_LOCK_KEY: Final = 0x43524F5359533031
 # The main pool's bounds (C-1b, approved 2026-12-05): a transaction left open, a statement that hangs and a lock wait
@@ -235,13 +240,17 @@ def check_dsn(url: str) -> None:
 
 
 def check_schema() -> None:
-    """Exactly db/schema.sql's 16 tables (plan 12.1), or the server does not start."""
+    """Exactly db/schema.sql's 16 tables (plan 12.1) with C-3's columns (D-321), or the server does not start."""
     with tx("E4") as t:
         found = {name for (name,) in t.execute(_TABLES_SQL).fetchall()}
+        columns = {name for (name,) in t.execute(_COLUMNS_SQL, (sorted(COLUMNS),)).fetchall()}
     missing, extra = sorted(TABLES - found), sorted(found - TABLES)
     if missing or extra:
         raise StartRefused("schema_mismatch", f"the database does not hold db/schema.sql's 16 tables: missing "
                                               f"{', '.join(missing) or 'none'}; extra {', '.join(extra) or 'none'}")
+    if older := sorted(COLUMNS - columns):
+        raise StartRefused("schema_mismatch", f"the database is older than this server: missing column "
+                                              f"{', '.join(older)}; rebuild it with scripts/reset_db")
 
 
 def take_instance_lock(dsn: str) -> psycopg.Connection[TupleRow]:

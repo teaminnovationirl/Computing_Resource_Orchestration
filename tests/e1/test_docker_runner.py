@@ -318,6 +318,18 @@ def test_the_peak_is_the_commands_own_in_whole_mib(docker: DockerRunner, tmp_pat
     assert run(docker, tmp_path, "peak", "junk")[0].peak_ram_mib is None
 
 
+@pytest.mark.parametrize("ending", [("bytes", str(64 << 20)), ("errbytes", str(64 << 20)), ("sleep", "30")])
+def test_a_command_the_runner_killed_has_no_measured_peak(docker: DockerRunner, tmp_path: Path,
+                                                          ending: tuple[str, str]) -> None:
+    """D-342: the kill of a flood or of a timeout ends GNU time as well, so what the peak file holds then is what the
+    program wrote there itself. Catches a flood's forged number stored as measured."""
+    docker.start(spec(tmp_path))
+    result, _, _ = run(docker, tmp_path, "peak", "70416", *ending, timeout_s=1.0 if ending[0] == "sleep" else 30.0)
+    assert (result.output_truncated, result.timed_out) == (ending[0] != "sleep", ending[0] == "sleep")
+    assert result.peak_ram_mib is None
+    assert run(docker, tmp_path, "peak", "70416")[0].peak_ram_mib == 69  # the next command is measured again
+
+
 def test_at_pids_max_a_helper_kills_and_the_command_runs_once_more(docker: DockerRunner, state: Path,
                                                                    tmp_path: Path) -> None:
     docker.start(spec(tmp_path))

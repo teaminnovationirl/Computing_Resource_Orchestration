@@ -149,7 +149,7 @@ def _committed_job(owner: psycopg.Connection) -> int:
         owner.execute("SELECT set_config('app.actor', 'E2', true), set_config('app.reason', 'submitted', true)")
         row = owner.execute(
             "INSERT INTO jobs (user_id, type_code, cpu_millicores, ram_mib, vram_mib, time_limit_s, need_class, "
-            "payload_path) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 0, 5, 3, 'payloads/test') "
+            "payload_path, language) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 0, 5, 3, 'payloads/test', 'c') "
             "RETURNING job_id").fetchone()
         assert row is not None
         return row[0]

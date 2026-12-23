@@ -34,7 +34,7 @@ class ExecResult:
     oom_killed: bool                  # memory.events oom_kill rose during this command
     output_truncated: bool            # stdout (with stderr, when merged) went past cap_bytes
     stderr_truncated: bool = False    # the stderr file went past cap_bytes; False when there is none
-    peak_ram_mib: int | None = None   # peak memory of this command; None when not measured
+    peak_ram_mib: int | None = None   # this command's peak memory; None when not measured, as after a kill
 
 
 class SandboxRunner(Protocol):

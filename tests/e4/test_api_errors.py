@@ -3,8 +3,10 @@
 500 that never echoes the exception."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -168,6 +170,39 @@ def test_a_json_body_over_4_kib_is_413_before_it_is_parsed(app, staff):
     pieces = [login[i:i + 65536] for i in range(0, len(login), 65536)]
     reply = drive(app, "POST", "/api/auth/login", headers=[("content-type", "application/json")], chunks=pieces)
     assert reply.status == 413 and reply.pulled <= 2
+
+
+def test_a_long_query_string_is_400_before_anything_reads_it(app, staff):
+    """The hostile input budget (security pass of C-3): each of the 16,000 unknown names that fit in 64 KiB cost an
+    error object on the event loop, some of it before the login is checked. Counted: the parameters the server parses
+    and the requests that reach the app past the cap (none), and one at the cap."""
+    names = "&".join(f"a{n:05d}" for n in range(9000))
+    for token in (None, staff):
+        reply = drive(app, "GET", f"/api/jobs?{names}", headers=list(bearer(token).items()) if token else [])
+        assert (reply.status, reply.json()) == (400, {"error": "the address is too long"})
+        assert all(reply.headers[name] == value for name, value in HEADERS.items())
+    reached: list[int] = []
+
+    async def inner(scope, _receive, _send) -> None:
+        reached.append(len(scope["query_string"]))
+
+    async def nothing(*_args) -> None:
+        return None
+
+    edge = api.EdgeMiddleware(inner, 1 << 20)
+    for length in (api.QUERY_MAX, api.QUERY_MAX + 1, 65535):
+        asyncio.run(edge({"type": "http", "method": "GET", "path": "/api/jobs", "headers": [],
+                          "query_string": b"a" * length}, nothing, nothing))  # type: ignore[arg-type]
+    assert reached == [api.QUERY_MAX]
+
+
+def test_the_longest_query_the_pages_send_is_well_under_the_cap(app, staff):
+    """Catches a cap that refuses a real filter."""
+    query = urlencode({"owner": "all", "user_id": "x" * 32, "language": "java", "problem_id": 2**63 - 1,
+                       "state": "completed", "since": "2026-12-10T18:30:00.000Z", "until": "2026-12-12T18:30:00.000Z",
+                       "before": 2**63 - 1})
+    assert len(query) < api.QUERY_MAX // 3
+    assert drive(app, "GET", f"/api/jobs?{query}", headers=list(bearer(staff).items())).status == 200
 
 
 def test_a_chunked_1_mib_login_is_413_within_the_cap_and_closes_the_connection(app, checks):

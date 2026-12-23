@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 
@@ -28,6 +28,7 @@ from app.e1_execution.sandbox import SandboxRunner, SandboxSpec
 from app.e1_execution.service import E1Service
 from app.e1_execution.worker import Line
 from app.e2_scheduling.service import insert_job
+from app.e2_scheduling.validation import LANGUAGE_OF, FileName
 from app.e4_monitoring.state import transition
 from tests.e1.support import Recorder
 from tests.helpers import TempDb, advance, make_user
@@ -264,7 +265,7 @@ class Rig:
         request = SubmitRequest(type_code, vector.cpu_millicores, vector.ram_mib, vector.vram_mib, time_limit_s,
                                 problem_id=problem_id)
         with tx("E2") as t:
-            job_id, _ = insert_job(t, user, request, 3, ref)
+            job_id, _ = insert_job(t, user, request, 3, ref, LANGUAGE_OF[cast(FileName, source)])
         return Job(job_id, user, type_code, ref, source, vector, time_limit_s)
 
     # ---- running ---------------------------------------------------------------------------------------------

@@ -78,7 +78,8 @@ def store_job(user_id: str, state: JobState = "queued", type_code: str = "cpu_bo
     with tx("E2") as t:
         t.execute("INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) "
                   "VALUES (%s, 3, 600) ON CONFLICT DO NOTHING", (type_code,))
-        job_id, _ = insert_job(t, user_id, req, 3, "payloads/" + secrets.token_hex(16))
+        job_id, _ = insert_job(t, user_id, req, 3, "payloads/" + secrets.token_hex(16),
+                               "py" if type_code == "python_ml" else "c")
     if state != "queued":
         advance(job_id, state, STORED_VECTOR)
     return job_id

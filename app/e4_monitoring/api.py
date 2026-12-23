@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final
 
 from fastapi import APIRouter, FastAPI, Query, Request
 from fastapi import Path as PathParam
@@ -36,11 +36,13 @@ from app.common.logging import log
 from app.common.ports import engines
 from app.common.types import QueueEntry, RunInput, SubmitRequest, User
 from app.config import Config
-from app.e4_monitoring import schemas
+from app.e4_monitoring import joblog, schemas
 from app.e4_monitoring.auth import ADMINISTRATORS, ANYONE, STAFF, Auth, Caller, RouteClass, access, signed_in
 from app.e4_monitoring.auth import router as auth_router
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
+from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
+from app.e4_monitoring.schemas import ENDED
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
                                        disk_error, read_upload)
 
@@ -59,12 +61,15 @@ ALL_JOBS_STAFF_ONLY: Final = "only faculty and administrators list every job"
 QUEUE_BUSY: Final = "the queue is being read: try again"
 # Starlette's own refusals, by status: fixed texts, never its detail
 _REFUSALS: Final = {400: NOT_READ, 404: NOT_FOUND, 405: "method not allowed", 413: TOO_LARGE}
-_PLACES: Final = frozenset({"body", "query", "path", "header", "cookie"})
 # Section 19's headers on every answer; style-src is C-5a's to widen for the vendored CodeMirror
 CSP: Final = ("default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
               "img-src 'self' data:; style-src 'self'")
 SECURITY_HEADERS: Final = (("content-security-policy", CSP), ("x-content-type-options", "nosniff"),
                            ("referrer-policy", "no-referrer"))
+# A query string's bytes, checked before anything parses it: the job log's longest is about 250, and each unknown name
+# costs an error object on the event loop, 16,000 of them in the 64 KiB uvicorn lets through (D-342; a proposal)
+QUERY_MAX: Final = 1024
+QUERY_TOO_LONG: Final = "the address is too long"
 # Every /api answer is never stored by a browser or a proxy: lab PCs are shared (security review of E4-3; proposal)
 NO_STORE: Final = ("cache-control", "no-store")
 _SECURITY_RAW: Final = [(name.encode(), value.encode()) for name, value in SECURITY_HEADERS]
@@ -72,12 +77,10 @@ _SECURITY_NAMES: Final = frozenset(name.encode() for name, _ in SECURITY_HEADERS
 _NO_STORE_RAW: Final = (NO_STORE[0].encode(), NO_STORE[1].encode())
 _CLOSE_RAW: Final = (b"connection", b"close")
 JSON_BODY_MAX: Final = 4096          # every body but POST /api/jobs's (proposal)
-MAX_ID: Final = 2**63 - 1            # bigint: a larger id is a 400, never a database error
 JOBS_PAGE: Final = 50
 ML: Final = "python_ml"
 CODE_RUN: Final = "code_run"
 CODE_EVAL: Final = "code_eval"
-ENDED: Final = ("completed", "failed", "cancelled")
 # E2's, copied (no engine imports another) and compared with E2's in tests/e4/test_uploads.py (D-207)
 BENCHMARK_TYPES: Final = ("cpu_bound", "mem_bound", "gpu_bound", "mixed")
 STAFF_ONLY_TYPE: Final = "is for faculty and administrators only"
@@ -92,6 +95,11 @@ UPLOADS_RETRY_AFTER_S: Final = 1
 # Cancels waiting inside E2's lock at once (it has no timeout, and E2 answers every submit 503 once 8 calls wait for
 # it): past it 503 at once (security review of E4-3; proposal)
 E2_CALLS_MAX: Final = 4
+# Exports built at once: each holds its whole file and rows in memory (D-326; a proposal). The place is free once the
+# file is built: held while it is sent, one slow reader would block every other export
+EXPORTS_MAX: Final = 1
+EXPORT_BUSY: Final = "another export is being built: try again"
+EXPORT_RETRY_AFTER_S: Final = 2
 # A python_ml upload is refused with 507 unless DATA_DIR has its cap and this much more free (proposal)
 DISK_SPARE_BYTES: Final = 1073741824
 COMPILE_LOG_MAX: Final = 16384       # E1 keeps 8 KiB and its notes (judge.COMPILE_CAP_BYTES)
@@ -106,18 +114,13 @@ _BINARY: Final = getattr(os, "O_BINARY", 0)
 _REPARSE: Final = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 _IS_BANK: Final = "SELECT visibility = 'bank' FROM problems WHERE problem_id = %s"
-_JOBS_MINE: Final = ("SELECT j.job_id, j.user_id, j.type_code, j.problem_id, j.state, j.need_class, j.submitted_at, "
-                     "(SELECT a.verdict FROM attempts a WHERE a.job_id = j.job_id ORDER BY a.attempt_no DESC LIMIT 1) "
-                     "FROM jobs j WHERE j.user_id = %s AND j.job_id < %s ORDER BY j.job_id DESC LIMIT %s")
-_JOBS_ALL: Final = ("SELECT j.job_id, j.user_id, j.type_code, j.problem_id, j.state, j.need_class, j.submitted_at, "
-                    "(SELECT a.verdict FROM attempts a WHERE a.job_id = j.job_id ORDER BY a.attempt_no DESC LIMIT 1) "
-                    "FROM jobs j WHERE j.job_id < %s ORDER BY j.job_id DESC LIMIT %s")
-_JOB: Final = ("SELECT job_id, user_id, type_code, problem_id, lab_session_id, cpu_millicores, ram_mib, vram_mib, "
-               "time_limit_s, need_class, state, retry_count, submitted_at FROM jobs WHERE job_id = %s")
+_JOB: Final = ("SELECT j.job_id, j.user_id, j.type_code, j.language, j.problem_id, p.title, j.lab_session_id, "
+               "j.cpu_millicores, j.ram_mib, j.vram_mib, j.time_limit_s, j.need_class, j.state, j.retry_count, "
+               "j.submitted_at FROM jobs j LEFT JOIN problems p ON p.problem_id = j.problem_id WHERE j.job_id = %s")
 _HISTORY: Final = ("SELECT from_state, to_state, actor, reason, at FROM job_state_history WHERE job_id = %s "
                    "ORDER BY event_id")
-_ATTEMPTS: Final = ("SELECT attempt_id, attempt_no, started_at, ended_at, end_reason, verdict FROM attempts "
-                    "WHERE job_id = %s ORDER BY attempt_no")
+_ATTEMPTS: Final = ("SELECT attempt_id, attempt_no, started_at, ended_at, end_reason, verdict, peak_ram_mib "
+                    "FROM attempts WHERE job_id = %s ORDER BY attempt_no")
 _CASES: Final = ("SELECT r.attempt_id, r.case_no, r.verdict, r.time_ms FROM test_results r "
                  "JOIN attempts a USING (attempt_id) WHERE a.job_id = %s ORDER BY r.attempt_id, r.case_no")
 _RUN: Final = ("SELECT j.user_id, j.type_code, j.state, a.attempt_no, a.started_at FROM jobs j LEFT JOIN LATERAL "
@@ -130,6 +133,14 @@ _TAGS: Final = "SELECT tag FROM problem_tags WHERE problem_id = %s ORDER BY tag"
 _RESOURCES: Final = "SELECT resource_id, kind, gpu_index, total, reserved, allocated FROM resources ORDER BY resource_id"
 _COUNTS: Final = ("SELECT count(*) FILTER (WHERE state = 'queued'), count(*) FILTER (WHERE state = 'running') "
                   "FROM jobs WHERE state IN ('queued', 'running')")
+WORKERS_MAX: Final = 200             # shown at most (proposal): the live ones first, then the newest lost
+# The live workers and those last heard of in the hour before now (proposal) and then lost; one that finished is closed
+WORKERS: Final = (
+    "SELECT w.attempt_id, a.attempt_no, a.job_id, w.status, w.last_beat_at, "
+    "greatest(0, round(extract(epoch FROM clock_timestamp() - w.last_beat_at), 1))::float8 "
+    "FROM worker_liveness w JOIN attempts a ON a.attempt_id = w.attempt_id WHERE w.status = 'alive' "
+    "OR (w.status = 'lost' AND w.last_beat_at > (SELECT clock_timestamp()) - interval '1 hour') "
+    "ORDER BY w.status, w.attempt_id DESC LIMIT %s")
 
 
 # --- state, install ------------------------------------------------------------------------------------------------
@@ -167,7 +178,7 @@ class QueueView:
 @dataclass
 class E4State:
     """E4's per-process API state: logins, the students' request rate, the python_ml slots, the uploads being read,
-    the queue view, the upload bounds (tests change upload_s) and the hub."""
+    the exports being built, the queue view, the upload bounds (tests change upload_s) and the hub."""
     config: Config
     clock: Clock
     auth: Auth
@@ -178,6 +189,7 @@ class E4State:
     body_cap: int
     cancel_rate: RateLimit
     e2_calls: threading.BoundedSemaphore
+    exports: threading.BoundedSemaphore
     hub: Hub
     upload_s: float = UPLOAD_S
 
@@ -205,7 +217,8 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     body_cap = max(caps_for(kind, config).body_bytes for kind in (ML, CODE_RUN, CODE_EVAL))
     state = E4State(config, clock, auth if auth is not None else Auth(config, clock), RateLimit(clock),
                     MlSlots(ML_SLOTS), threading.BoundedSemaphore(UPLOADS_MAX), QueueView(clock), body_cap,
-                    RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX), Hub(clock))
+                    RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX),
+                    threading.BoundedSemaphore(EXPORTS_MAX), Hub(clock))
     app.state.e4 = state
     app.state.auth = state.auth
     app.state.hub = state.hub
@@ -232,7 +245,8 @@ class EdgeMiddleware:
     """Pure ASGI, so no body is buffered: section 19's headers on every answer it carries, and every request body
     capped: Content-Length over the cap answers 413 before the app runs; a body without one is counted as it is
     pulled, and passing the cap raises Starlette's 413. Either way the rest of the body is never read, so the answer
-    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s."""
+    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A query
+    string over QUERY_MAX answers 400 the same way, whoever sends it."""
 
     def __init__(self, app: ASGIApp, upload_cap: int) -> None:
         self.app = app
@@ -260,8 +274,10 @@ class EdgeMiddleware:
             await send(message)
 
         declared = _content_length(scope)
-        if declared is not None and declared > cap:
-            response = error_response(ApiError(413, TOO_LARGE))
+        refused = (ApiError(400, QUERY_TOO_LONG) if no_store and len(scope.get("query_string", b"")) > QUERY_MAX
+                   else ApiError(413, TOO_LARGE) if declared is not None and declared > cap else None)
+        if refused is not None:
+            response = error_response(refused)
             response.headers["Connection"] = "close"
             await response(scope, receive, secured)
             return
@@ -313,7 +329,7 @@ async def _invalid(_request: Request, exc: Exception) -> JSONResponse:
     Pydantic's message is shown, never the value it judged."""
     errors = exc.errors() if isinstance(exc, RequestValidationError) else []
     first = errors[0] if errors else {}
-    names = [str(part) for part in first.get("loc", ()) if isinstance(part, str) and part not in _PLACES]
+    names = [part for part in first.get("loc", ())[1:] if isinstance(part, str)]  # the first says where: query, body
     field = names[-1] if names else "body"
     return error_response(ApiError(400, str(first.get("msg", "is not valid")), field))
 
@@ -527,23 +543,51 @@ def _may_see(user: User, owner: str) -> bool:
     return user.role in STAFF or user.user_id == owner
 
 
+def _given_once(request: Request) -> None:
+    """ApiError(400) naming a query parameter given twice: the last would win and the other be dropped in silence."""
+    seen: set[str] = set()
+    for name, _ in request.query_params.multi_items():
+        if name in seen:
+            raise ApiError(400, "is given twice", name)
+        seen.add(name)
+
+
 JobId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 ProblemId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 
 
 @router.get("/jobs")
-def list_jobs(caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)], owner: Literal["me", "all"] = "me",
-              before: Annotated[int, Query(ge=1, le=MAX_ID)] = MAX_ID) -> list[dict[str, object]]:
-    """The caller's jobs, or every job for staff, newest first, JOBS_PAGE a page before the job_id given."""
+def list_jobs(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)],
+              want: Annotated[JobPage, Query()]) -> list[dict[str, object]]:
+    """The caller's jobs, or every job for staff, that match the filters given (joblog.py), newest first, JOBS_PAGE a
+    page before the job_id given."""
     user = signed_in(caller)
-    if owner == "all" and user.role not in STAFF:
+    _given_once(request)
+    if want.owner == "all" and user.role not in STAFF:
         raise ApiError(403, ALL_JOBS_STAFF_ONLY, "owner")
     with tx("E4") as t:
-        if owner == "all":
-            rows = t.execute(_JOBS_ALL, (before, JOBS_PAGE)).fetchall()
-        else:
-            rows = t.execute(_JOBS_MINE, (user.user_id, before, JOBS_PAGE)).fetchall()
+        rows = read_jobs(t, user, want.owner == "all", want, want.before, JOBS_PAGE)
     return [schemas.job_summary(row) for row in rows]
+
+
+@router.get("/jobs.csv")
+def export_jobs(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)],
+                want: Annotated[JobFilter, Query()]) -> Response:
+    """Every job that the filters match, as a CSV file (D-326): one export at a time, the next 503 with Retry-After
+    before it reads anything; more than EXPORT_MAX jobs is a 400 (D-323). Each is logged: who, which filters, how
+    many."""
+    user = signed_in(caller)
+    _given_once(request)
+    exports = state_of(request).exports
+    if not exports.acquire(blocking=False):
+        raise ApiError(503, EXPORT_BUSY, retry_after_s=EXPORT_RETRY_AFTER_S)
+    try:
+        made = joblog.export(user, want, joblog.server_zone())
+    finally:
+        exports.release()
+    log.info("jobs_exported", engine="E4", user_id=user.user_id, rows=made.rows,
+             filters=want.model_dump(mode="json", exclude_none=True))
+    return Response(made.data, media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="jobs.csv"'})
 
 
 @router.get("/jobs/{job_id}")
@@ -713,4 +757,15 @@ def get_status(caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> 
         row = t.execute(_COUNTS).fetchone()
     queued, running = (0, 0) if row is None else (row[0], row[1])
     return schemas.admission(admission, queued, running)
+
+
+@router.get("/admin/workers")
+def get_workers(request: Request,
+                caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, object]:
+    """The heartbeats (FR-12) for the administrator's console: the workers alive and those lost in the last hour, each
+    with its silence, and the silence after which a worker is lost."""
+    signed_in(caller)
+    with tx("E4") as t:
+        rows = t.execute(WORKERS, (WORKERS_MAX,)).fetchall()
+    return {"lost_after_s": state_of(request).config.lost_after_s, "workers": [schemas.worker(row) for row in rows]}
 

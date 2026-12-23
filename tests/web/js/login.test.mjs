@@ -23,9 +23,9 @@ function fill(user = 'ADM001', password = 'secret') {
   type(byId('password'), password);
 }
 
-test('a valid token goes straight to the landing page: students the playground, staff the monitor', async () => {
-  for (const [role, page] of [['student', '/playground.html'], ['faculty', '/system.html'],
-    ['administrator', '/system.html']]) {
+test('a valid token goes straight to the landing page of its role', async () => {
+  for (const [role, page] of [['student', '/playground.html'], ['faculty', '/jobs.html'],
+    ['administrator', '/admin.html']]) {
     const env = install({ path: '/', token: 't' });
     env.server.on('GET /api/me', [200, { user_id: 'u', role, ...ME }]);
     await start();
@@ -67,7 +67,7 @@ test('a good login keeps the token in this tab only, forgets the password and la
   assert.equal(token(), 'T');
   assert.equal(env.local.length, 0);
   assert.equal(byId('password').value, '');  // Back would show the form as it was left
-  assert.deepEqual(env.location.visits, ['/system.html']);
+  assert.deepEqual(env.location.visits, ['/admin.html']);
 });
 
 test('a login page the browser restores from its memory is loaded again', async () => {

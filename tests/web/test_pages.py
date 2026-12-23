@@ -20,15 +20,19 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match, Mount
 
 from app.config import Config
-from app.e4_monitoring.api import CSP, JOBS_PAGE
+from app.e1_execution.judge import _NAMES as VERDICT_WORDS
+from app.e4_monitoring.api import CSP, JOBS_PAGE, WORKERS_MAX
+from app.e4_monitoring.joblog import KINDS, LANGUAGES
 from app.main import WEB, create_app
 
 PINNED: Final = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".css": "text/css; charset=utf-8"}
 # The slice's files, part by part (D-225): A's base and login, B's playground, C's monitor
 SLICE: Final = ("index.html", "css/app.css", "js/api.js", "js/live.js", "js/dom.js", "js/page.js", "js/login.js",
-                 "playground.html", "js/playground.js", "system.html", "js/system.js")
-PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html"})  # section 18's names (D-293)
+                 "playground.html", "js/playground.js", "system.html", "js/system.js", "js/words.js", "js/table.js",
+                 "jobs.html", "js/jobs.js", "job.html", "js/job.js", "admin.html", "js/admin.js", "js/board.js")
+# Section 18's names (D-293, D-328)
+PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html", "jobs.html", "job.html", "admin.html"})
 # Sinks that parse markup or run text as code (C-5a's innerHTML check, D-292); a comment naming one fails too
 FORBIDDEN_JS: Final = {
     "innerHTML": re.compile(r"\binnerHTML\b"),
@@ -47,7 +51,8 @@ TEMPLATE_PART: Final = re.compile(r"\$\{[^}]*\}")
 IMPORT: Final = re.compile(r"""\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]""")
 PAGE_LITERAL: Final = re.compile(r"['\"`]/?([A-Za-z0-9_-]+\.html)\b")
 # The server's numbers a script holds a copy of, since no route serves them
-COPIED: Final = {("system.js", "JOBS_PAGE"): JOBS_PAGE,
+COPIED: Final = {("board.js", "JOBS_PAGE"): JOBS_PAGE, ("jobs.js", "JOBS_PAGE"): JOBS_PAGE,
+                 ("board.js", "WORKERS_MAX"): WORKERS_MAX,
                  ("playground.js", "SOURCE_MAX_BYTES"): Config.source_max_bytes,
                  ("playground.js", "STDIN_MAX_BYTES"): Config.stdin_max_bytes}
 
@@ -250,6 +255,63 @@ def test_a_long_queue_leaves_the_running_list_in_its_place():
     assert [row.endswith("fr") for row in rows] == [False, False, True], rows
 
 
+def test_the_consoles_queue_is_its_last_row():
+    """Catches a long queue that pushes the running jobs or the workers down the console (C-3, as D-312's above)."""
+    areas = re.findall(r"\.console \{[^{}]*?grid-template-areas: ([^;]*);", stylesheet())
+    assert areas == ['"capacity" "admission" "running" "workers" "queue"',
+                     '"capacity capacity" "admission admission" "running workers" "queue queue"']
+
+
+def phone() -> dict[str, dict[str, str]]:
+    """The rules for a phone's width, by selector."""
+    block = re.search(r"@media \(max-width: 599\.98px\) \{(.*?)\n\}", stylesheet(), re.DOTALL)
+    assert block is not None
+    return {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", block.group(1))}
+
+
+def test_on_a_phone_the_history_has_its_reason_under_the_state():
+    """Catches the reasons out of sight past the edge of a phone (the owner's look, C-3): each row is a grid whose
+    second column is the state, and the reason starts in that column on a line of its own."""
+    rules = phone()
+    assert rules[".history tr"]["display"] == "grid" and len(rules[".history tr"]["grid-template-columns"].split()) >= 3
+    assert rules[".history .reason"]["grid-column"] == "2 / -1" and rules[".history .reason"]["min-width"] == "0"
+    assert "classList.add('history')" in (WEB / "js" / "job.js").read_text(encoding="utf-8")
+
+
+def test_a_table_wider_than_its_place_shows_there_is_more():
+    """Catches a table cut at the edge with no sign of it (the owner's look, C-3). A mark stands at each edge of the
+    region (scroll) under a cover that moves with the table (local), so an edge is marked only while more lies past it;
+    a cell with a background would hide both. The marks stand two pixels inside their covers: with the same edge, a screen
+    at 125 % or a phone showed a hairline of the mark beside the cover (seen in Edge)."""
+    rules = {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
+    wrap = rules[".table-wrap"]
+    assert wrap["overflow-x"] == "auto"
+    assert [part.strip() for part in wrap["background-attachment"].split(",")] == ["local", "local", "scroll", "scroll"]
+    assert [part.strip() for part in wrap["background-position"].split(",")] == ["left", "right", "left 2px top",
+                                                                                  "right 2px top"]
+    painted = [selector for selector, rule in rules.items() if re.search(r"(^|[\s,])(table|thead|tbody|tr|th|td)$", selector)
+               and {"background", "background-color"} & set(rule)]
+    assert painted == []
+
+
+def test_a_link_in_a_table_keeps_its_whole_focus_ring():
+    """Catches a ring cut at the edge of a region that scrolls (review 2, C-3): the region has room for it at both
+    sides, and gives the room back in its margins, so that the table stands where it stood."""
+    rules = {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
+    ring = rules[":focus-visible"]
+    needed = int(ring["outline"].split("px")[0]) + int(ring["outline-offset"].removesuffix("px"))
+    room = rules[".table-wrap"]["padding-inline"]
+    assert int(room.removesuffix("px")) >= needed
+    assert rules[".table-wrap"]["margin-inline"] == f"-{room}"
+
+
+def test_the_page_knows_a_time_limit_by_the_judges_own_words():
+    """Catches the verdict reworded on one side: the log would claim an exact peak for a job one of whose cases was
+    never measured (D-317, D-340)."""
+    text = (WEB / "js" / "words.js").read_text(encoding="utf-8")
+    assert re.findall(r"^const TIME_LIMIT = '([^']*)';", text, re.M) == [VERDICT_WORDS["TLE"]]
+
+
 def test_every_import_resolves_under_web_js_and_every_page_named_is_one_of_section_18s():
     """Catches a module importing a file that is not there (the page dies at load) or anything from another site,
     and a link to a page name section 18 does not give (D-293)."""
@@ -302,3 +364,12 @@ def test_the_numbers_a_script_copies_are_the_servers(script: str, name: str):
     takes, or send what it refuses."""
     copies = re.findall(rf"^const {name} = (\d+);", (WEB / "js" / script).read_text(encoding="utf-8"), re.M)
     assert copies == [str(COPIED[script, name])]
+
+
+@pytest.mark.parametrize(("name", "words"), [("KINDS", KINDS), ("LANGUAGES", LANGUAGES)])
+def test_the_pages_and_the_csv_name_kinds_and_languages_alike(name: str, words: dict[str, str]):
+    """Catches a kind or a language called one thing on the page and another in the exported file (C-3)."""
+    text = (WEB / "js" / "words.js").read_text(encoding="utf-8")
+    table = re.search(rf"^export const {name} = \{{([^}}]*)\}};", text, re.M)
+    assert table is not None
+    assert dict(re.findall(r"(\w+): '([^']*)'", table.group(1))) == words

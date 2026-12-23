@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+Language = Literal["c", "cpp", "java", "py"]  # jobs.language (D-317)
+
 
 @dataclass(frozen=True)
 class Vector:

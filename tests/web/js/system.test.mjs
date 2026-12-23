@@ -69,8 +69,8 @@ const choose = (policy) => {
 // n jobs, newest first, the oldest `running` of them running and the rest queued; and the server's pages of them.
 const burst = (n, running) => Array.from({ length: n },
   (_, k) => SUMMARY(n - k, n - k <= running ? 'running' : 'queued'));
-const paged = (jobs) => (sent) => [200, jobs.filter((job) => job.job_id < Number(sent.query.before ?? Infinity))
-  .slice(0, 50)];
+const paged = (jobs) => (sent) => [200, jobs.filter((job) => sent.query.state !== 'running'
+  || ['allocated', 'running'].includes(job.state)).slice(0, 50)];
 
 test('one bar per resources row: allocated and the hatched reserve by width, ticks, the numbers as text', async () => {
   const env = await monitor('student');
@@ -273,26 +273,25 @@ test('the page subscribes to the system topic at hello, says Live, and labels ev
   assert.deepEqual(unlabelled(env.document.body), []);
 });
 
-test('a burst of 60: its running jobs are its oldest, so a full first page is followed by the next', async () => {
+test('a burst of 60: its running jobs are its oldest, and all of them are shown', async () => {
   const env = await monitor('administrator', { visible: false, routes: { 'GET /api/jobs': paged(burst(60, 5)) } });
   assert.deepEqual(jobsIn('running-rows'), ['5', '4', '3', '2', '1']);
   assert.equal(byId('running-summary').textContent, '5 running.');
   assert.deepEqual(env.server.sent('GET /api/jobs').slice(0, 2).map((sent) => sent.query),
-    [{ owner: 'all' }, { owner: 'all', before: '11' }]);
+    [{ owner: 'all', state: 'running' }, { owner: 'all', state: 'running' }]);  // the load and the hello
 });
 
-test('two full pages: the words say how many jobs were read', async () => {
-  for (const [n, running, words] of [[99, 5, '5 running.'], [150, 5, 'No job is running among the newest 100.'],
-    [150, 52, '2 running among the newest 100.']]) {
+test('a full page of running jobs: the words say that there may be more', async () => {
+  for (const [n, running, words] of [[99, 5, '5 running.'], [150, 5, '5 running.'], [150, 49, '49 running.'],
+    [150, 52, '50 running, the newest: there may be more.']]) {
     await monitor('administrator', { routes: { 'GET /api/jobs': paged(burst(n, running)) } });
     assert.equal(byId('running-summary').textContent, words, String(n));
   }
 });
 
-test('a second page that fails is a failed read: the list stays until the next refresh', async () => {
-  const pages = paged(burst(60, 5));
-  const env = await monitor('administrator', { routes: { 'GET /api/jobs': pages } });
-  env.server.on('GET /api/jobs', (sent) => (sent.query.before === undefined ? pages(sent) : DOWN));
+test('a failed read of the running jobs: the list stays until the next refresh', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/jobs': paged(burst(60, 5)) } });
+  env.server.on('GET /api/jobs', DOWN);
   await env.clock.advance(5000);
   assert.match(says(), /internal error/);
   assert.equal(jobsIn('running-rows').length, 5);
@@ -513,7 +512,30 @@ test('Apply waits for its answer: one PUT for two presses, and its words when no
   puts[0].fail();
   await flush();
   assert.match(says(), /did not answer\. Press Apply again/);
-  assert.equal(byId('apply').disabled, false);
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'false');
+  byId('apply').click();
+  await flush();
+  assert.equal(env.server.sent('PUT /api/admin/policy').length, 2);  // and it works again
+});
+
+test('Apply keeps the focus while it waits, and says that it does', async () => {
+  const env = await monitor();
+  env.server.on('PUT /api/admin/policy', undefined);
+  byId('apply').focus();
+  byId('apply').click();
+  await flush();
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'true');
+  assert.equal(env.document.activeElement === byId('apply'), true);
+  env.server.pending('PUT /api/admin/policy')[0].answer(200, { policy: 'fcfs' });
+  await flush();
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'false');
+  assert.equal(env.document.activeElement === byId('apply'), true);
+});
+
+test("the monitor's tables are regions of their own that take the focus", async () => {
+  await monitor('student');
+  assert.deepEqual(findAll(document.body, (node) => node.getAttribute('role') === 'region')
+    .map((node) => [node.getAttribute('aria-label'), node.tabIndex]), [['Queue table', 0], ['Running jobs table', 0]]);
 });
 
 test('the running table: type, state, time submitted and count; the words when nothing waits or runs', async () => {
@@ -521,7 +543,7 @@ test('the running table: type, state, time submitted and count; the words when n
     SUMMARY(10, 'completed'), SUMMARY(9, 'released')];
   await monitor('administrator', { routes: { 'GET /api/jobs': [200, jobs], 'GET /api/queue': [200, []] } });
   const cells = tagged(byId('running-rows'), 'tr').map((row) => row.children.map((cell) => cell.textContent));
-  assert.deepEqual(cells.map((row) => row.slice(0, 4)), [['12', '01FE24BCS904', 'Evaluation', 'running'],
+  assert.deepEqual(cells.map((row) => row.slice(0, 4)), [['12', '01FE24BCS904', 'Submit', 'running'],
     ['11', '01FE24BCS904', 'Run', 'allocated']]);
   assert.match(cells[0][4], /^\d\d:\d\d:\d\d$/);
   assert.equal(byId('running-summary').textContent, '2 running.');

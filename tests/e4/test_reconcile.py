@@ -120,7 +120,7 @@ def named_job(ref: str) -> int:
     make_job("queued")  # the workload type
     student = make_user("student")
     with tx("E2") as t:
-        job_id, _ = insert_job(t, student, SubmitRequest("cpu_bound", 1000, 512, 0, 5), 3, ref)
+        job_id, _ = insert_job(t, student, SubmitRequest("cpu_bound", 1000, 512, 0, 5), 3, ref, "c")
     return job_id
 
 

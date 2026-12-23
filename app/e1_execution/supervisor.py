@@ -26,7 +26,7 @@ import errno
 import threading
 import traceback
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Final, Literal, TypeVar
@@ -76,7 +76,7 @@ WAIT_S: Final = 0.2       # the longest single wait for a line (plan 9.5)
 WORKER_END_S: Final = 5.0  # after the confirmed stop, how long the worker gets to end, on the clock
 WORKER_JOIN_S: Final = 5.0  # real seconds: a bound on a thread or process that has ended, not a timer of the attempt
 
-_CLOSE: Final = ("UPDATE attempts SET ended_at = clock_timestamp(), end_reason = %s, verdict = %s "
+_CLOSE: Final = ("UPDATE attempts SET ended_at = clock_timestamp(), end_reason = %s, verdict = %s, peak_ram_mib = %s "
                  "WHERE attempt_id = %s AND ended_at IS NULL")
 # The owner's bound on results (D-215), as the code review of E1-2 corrected it: a user's jobs of one type are ranked
 # by job_id, newest first, among those that ran (that have an attempt; a Run a Submit replaced while queued never
@@ -243,6 +243,16 @@ class _Outcome:
     end_reason: str                 # attempts.end_reason
     verdict: str | None = None
     rows: tuple[CaseResult, ...] = ()
+    peak_ram_mib: int | None = None  # attempts.peak_ram_mib, only once completed (D-317)
+
+
+def stored_peak(results: Iterable[ExecResult], booked_mib: int) -> int | None:
+    """attempts.peak_ram_mib of an attempt that completed (D-317): the highest peak measured among its runs or cases,
+    None when none was measured. The program's own user writes the measurement (D-265), so what is stored is at most
+    the booked memory, and a run that timed out counts as not measured: the kill ends the measuring as well, and what is
+    read then is what the program wrote."""
+    peaks = [result.peak_ram_mib for result in results if result.peak_ram_mib is not None and not result.timed_out]
+    return min(max(peaks), booked_mib) if peaks else None
 
 
 class _Later(Exception):
@@ -432,7 +442,7 @@ class Supervisor:
                 return type_code, False
             if state not in ("allocated", "running"):
                 return None
-            t.execute(_CLOSE, ("crash", None, self.attempt_id))
+            t.execute(_CLOSE, ("crash", None, None, self.attempt_id))
             transition(t, self.job_id, "cancelled" if state == "allocated" else "failed", "E1", SERVER_FAILED,
                        expected=state)
             return type_code, True
@@ -479,7 +489,7 @@ class Supervisor:
                 raise NotFound(f"job {self.job_id}")
             state, type_code, problem_id, user_id = row
             if state != "allocated":
-                t.execute(_CLOSE, ("not_started", None, self.attempt_id))
+                t.execute(_CLOSE, ("not_started", None, None, self.attempt_id))
                 return None, state
             limit = None
             if problem_id is not None:
@@ -577,7 +587,7 @@ class Supervisor:
 
     def _close(self, end_reason: str, verdict: str | None) -> None:
         with tx("E1") as t:
-            t.execute(_CLOSE, (end_reason, verdict, self.attempt_id))
+            t.execute(_CLOSE, (end_reason, verdict, None, self.attempt_id))
 
     # ---- 4: watch ---------------------------------------------------------------------------------------------
 
@@ -762,13 +772,15 @@ class Supervisor:
                 judged = (judge_cases(run, self._cases, self._case_results) if self._compiled
                           else Judged(COMPILATION_ERROR, ()))
                 self._first_failing = write_cases(run, judged, self._case_results)
-                return replace(outcome, reason=judged.verdict, verdict=judged.verdict, rows=judged.cases)
+                return replace(outcome, reason=judged.verdict, verdict=judged.verdict, rows=judged.cases,
+                               peak_ram_mib=stored_peak(self._case_results.values(), self.limits.ram_mib))
             shown = self._shown(run)
             write_result(run, self._compiled, shown, self._ctx.config.output_cap_bytes, self.limits.ram_mib)
             if outcome.state != "completed":
                 return outcome
             verdict = self._verdict(shown)
-            return replace(outcome, reason=verdict, verdict=verdict)
+            ran = [item.ran for item in shown if item.ran is not None]
+            return replace(outcome, reason=verdict, verdict=verdict, peak_ram_mib=stored_peak(ran, self.limits.ram_mib))
         except (OSError, ValueError):
             log.exception("attempt_result_failed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id)
             return _Outcome("failed", "sandbox error", "crash")
@@ -836,7 +848,7 @@ class Supervisor:
                           "SELECT %s, c, v, m FROM unnest(%s::integer[], %s::text[], %s::integer[]) AS r(c, v, m)",
                           (self.attempt_id, [row.case_no for row in outcome.rows],
                            [row.verdict for row in outcome.rows], [row.time_ms for row in outcome.rows]))
-            t.execute(_CLOSE, (outcome.end_reason, outcome.verdict, self.attempt_id))
+            t.execute(_CLOSE, (outcome.end_reason, outcome.verdict, outcome.peak_ram_mib, self.attempt_id))
             # The verdict reaches the page in the end event (section 19's allow-list; owner decision h of D-237)
             transition(t, self.job_id, outcome.state, "E1", outcome.reason, {"verdict": outcome.verdict},
                        expected="running")
@@ -1006,7 +1018,7 @@ class Supervisor:
             row = t.execute("SELECT type_code FROM jobs WHERE job_id = %s", (self.job_id,)).fetchone()
             if row is None:
                 raise NotFound(f"job {self.job_id}")
-            t.execute(_CLOSE, (end_reason, None, self.attempt_id))
+            t.execute(_CLOSE, (end_reason, None, None, self.attempt_id))
             transition(t, self.job_id, "cancelled", "E1", reason, expected="allocated")
             type_code: str = row[0]
             return type_code

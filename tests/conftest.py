@@ -71,7 +71,8 @@ class OpenTx:
         """Insert a job the way E2 submits one (actor E2, reason 'submitted'); returns job_id."""
         row = {"user_id": "01FE24BCS901", "type_code": "cpu_bound", "cpu_millicores": 1000,
                "ram_mib": 512, "vram_mib": 0, "time_limit_s": 5, "need_class": 3,
-               "payload_path": "payloads/test"} | cols
+               "payload_path": "payloads/test",
+               "language": "py" if cols.get("type_code") == "python_ml" else "c"} | cols
         self.actor("E2", "submitted")
         query = sql.SQL("INSERT INTO jobs ({}) VALUES ({}) RETURNING job_id").format(
             sql.SQL(", ").join(map(sql.Identifier, row)),

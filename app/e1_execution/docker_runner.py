@@ -408,8 +408,10 @@ class DockerRunner:
         if control.jobs_left:  # none outlives its command: the next prologue is their user's (E13-SR-1, D-286)
             self._rescue(box, name)
         oom_killed = control.oom_kill is None or control.oom_kill > ran.oom_before
+        # The kill of a timeout or a flood ends GNU time too: the peak file then holds the program's own number (D-343).
+        peak_kib = None if ran.timed_out or ran.flooded else control.peak_kib
         return ExecResult(0 if ran.flooded else ran.exit_code, ran.wall_ms, ran.timed_out, oom_killed, truncated,
-                          err_truncated, None if control.peak_kib is None else -(-control.peak_kib // 1024))
+                          err_truncated, None if peak_kib is None else -(-peak_kib // 1024))
 
     def _command(self, box: str, argv: list[str], stdin: Path | None, out: _Sink, err: _Sink,
                  timeout_s: float) -> _Ran | None:
