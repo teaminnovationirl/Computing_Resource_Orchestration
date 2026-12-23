@@ -1,7 +1,7 @@
 // The frame of every page after login (D-293): GET /api/me first (no token, no request: the login, D-294), then the
 // header (the pages of the user's role, the user and role as text, Log out), the one polite live status line, and main.
 // Which pages a role sees is a convenience: the server's routes decide what it may read (PRODUCT_SPEC section 19).
-import { api, landing, runtime, toLogin, token } from './api.js';
+import { api, dropToken, landing, runtime, toLogin, token } from './api.js';
 import { el, setText } from './dom.js';
 
 export const ADMINISTRATORS = ['administrator'];
@@ -89,8 +89,10 @@ function header(current, me) {
   logout.addEventListener('click', async () => {
     logout.disabled = true;
     const late = new Promise((resolve) => { runtime.setTimeout(resolve, LOGOUT_WAIT_S * 1000); });
-    await Promise.race([api('/api/auth/logout', { method: 'POST' }), late]);
-    if (token() !== null) toLogin();  // whatever the answer, or none; a 401 or the hub's 4401 has done it already
+    const leaving = api('/api/auth/logout', { method: 'POST' });  // its header holds the token already
+    dropToken();  // at once: what arrives from here on, a file being built included, belongs to no login (D-342)
+    await Promise.race([leaving, late]);
+    if (document.body.contains(logout)) toLogin();  // whatever the answer, or none, unless a 401 or 4401 has done it
   });
   const links = PAGES.filter(([, , , roles]) => roles === null || roles.includes(me.role))
     .map(([name, href, label]) => el('a', { href, aria: name === current ? { current: 'page' } : {} }, label));

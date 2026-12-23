@@ -34,6 +34,14 @@ def test_the_stored_peak_is_the_highest_measured_at_most_the_booking(peaks: list
     assert stored_peak([result(peak) for peak in peaks], booked) == stored
 
 
+def test_a_run_that_timed_out_has_no_measured_peak():
+    """The kill ends the measuring too, so what is read then is the program's own number (security pass of C-3): a
+    program that writes one and loops past its limit must not have it stored as measured."""
+    late = ExecResult(-9, 5000, True, False, False, False, 200)
+    assert stored_peak([late], 256) is None
+    assert stored_peak([result(12), late], 256) == 12
+
+
 def test_a_run_of_three_inputs_stores_the_highest_peak(rig: Rig):
     job = rig.job("code_run", "prog.c", text("prog.c", "case 1 peak 10", "case 2 peak 35", "case 3 peak 20"),
                   inputs=[b"a", b"b", b"c"])

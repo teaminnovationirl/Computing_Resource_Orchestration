@@ -149,3 +149,28 @@ pr-review-toolkit:code-reviewer on Opus, read only, its probes on a copy. Nothin
 - Seen in a close picture while checking it: a hairline of the scroll mark beside its cover where nothing scrolls, on 14 of 20 pages at the densities of phones and of laptops at 125 and 150 %, none at 100 %, which is why the first check passed. The marks now stand two pixels inside their covers: 0 of 20.
 - In Edge: the log on a phone is one table with 51 rows and 600 cells to a screen reader; a job that ends hands its link's focus to the table; Log out during an export saves no file; the earlier page checks again, all passed.
 - Run: test_job_log, test_api_errors and tests/web 168 passed, then tests/web 40; Node 205 of 205; ruff 0, pyright 0.
+
+## Step 10, the security pass: the whole branch, commit 6b6fddb (2026-12-24)
+
+backend-design:security-reviewer on Opus, read only. No blocking finding: no way for a student to another user's job, none for faculty to an administrator's function, no injection that works, no grant widened. Sound in all seven areas asked.
+
+| # | Finding, with its confidence | Judged | Status |
+| --- | --- | --- | --- |
+| 1 | 85, low: Log out keeps the token until its answer (5 s at most), so an export that arrives in that window is still saved | adopted: review 2's fix 3 was incomplete | fixed |
+| 2 | 75, low to medium: a query string has no cap; 16,000 unknown names cost an error object each, on the event loop, before any login for a part of it | adopted: a gap in this slice's hostile input budget (D-156) | fixed |
+| 3 | 80, low: exports nobody reads stay in memory, 10 MB each, one more for each build | a note for C-1a, whose budget still names 3.9 MiB as the largest answer; a bound on the sending is the edge's to set | step 11 |
+| 4 | 70, low: one member of staff can hold the export place, or fill the log with small exports | rejected: staff only, each line names who, and the place is free after a second | closed |
+| 5 | 60, low: no rate on reads; the "completed" filter is linear when nothing completed | rejected: D-337 names it; ordinary data takes 45 ms at most | closed |
+| 6 | 75, informational: a program that writes its own number and then loops past its limit gets that number stored as measured | adopted: D-317 stores what was measured, and a run that timed out has nothing measured | fixed |
+| 7 | 60, low, older: a closed staff tab may come back with its login (Ctrl+Shift+T) | a line in DEMO.md, and a note for X-5: a shorter login for staff is the owner's to decide | step 11 |
+| 8 | 85, informational: student IDs and job numbers stay in the browser's history | adapted: the same line in DEMO.md | step 11 |
+| 9 | 80, informational: the exported file stays on the PC | adapted: the same line; the page stays as the owner approved it | step 11 |
+| 10 | 70, informational: an address can put its own words after "a filter the job log does not know" | rejected: text only, behind the page's own words, and it helps to see what was mistyped | closed |
+| 11 | 75, informational: only exports that succeed are logged; the pages of 50 are not | rejected: staff see every job (section 19) | closed |
+| 12 | 60, informational: the CHECK on the peak is weaker than D-317's rule | rejected: it is the approved plan's own constraint; E1's one UPDATE holds the rule and test_peak pins it | closed |
+| 13 | 90, low, older: every engine role can read the password and token hashes | a note for X-5; the grants are A-2's | step 11 |
+| 14 | 50, informational: a job's page receives the compile log and does not show it | rejected: C-2 shows it | closed |
+| 15 | 90, informational, older: no TLS on the LAN | known, X-5 | closed |
+
+- Fixes, each test seen failing first (D-342): 2 in Node (Log out while the file is being built, in both orders of the answers; the token gone at once), 3 in pytest (the query string's cap, counted by the requests that reach the app: 0 past it; the longest query the pages send; a peak read after a timeout). One more test pins that a read refused meanwhile opens the login once.
+- Run: test_api_errors, test_peak, test_job_log and tests/web 190 passed; Node 207 of 207; ruff 0, pyright 0.

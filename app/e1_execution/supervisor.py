@@ -249,8 +249,9 @@ class _Outcome:
 def stored_peak(results: Iterable[ExecResult], booked_mib: int) -> int | None:
     """attempts.peak_ram_mib of an attempt that completed (D-317): the highest peak measured among its runs or cases,
     None when none was measured. The program's own user writes the measurement (D-265), so what is stored is at most
-    the booked memory."""
-    peaks = [result.peak_ram_mib for result in results if result.peak_ram_mib is not None]
+    the booked memory, and a run that timed out counts as not measured: the kill ends the measuring as well, and what is
+    read then is what the program wrote."""
+    peaks = [result.peak_ram_mib for result in results if result.peak_ram_mib is not None and not result.timed_out]
     return min(max(peaks), booked_mib) if peaks else None
 
 

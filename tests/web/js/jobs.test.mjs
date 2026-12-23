@@ -247,6 +247,26 @@ test('Export CSV has the filters of the list shown, not of a form edited since',
   assert.equal(focused(env), 'export');
 });
 
+test('Log out while the file is being built: whatever arrives first, nothing is saved', async () => {
+  for (const first of ['the file', "the logout's answer"]) {
+    const env = await log();
+    env.server.on('GET /api/jobs.csv', undefined);
+    env.server.on('POST /api/auth/logout', undefined);
+    byId('export').click();
+    byId('logout').click();
+    await flush();
+    const [leaving] = env.server.pending('POST /api/auth/logout');
+    assert.equal(leaving.headers.authorization, 'Bearer t', first);  // the server still learns which login ended
+    const answers = [() => env.server.pending('GET /api/jobs.csv')[0].answer(200, 'job,student\r\n'), () => leaving.answer(204, '')];
+    for (const answer of first === 'the file' ? answers : answers.reverse()) {
+      answer();
+      await flush();
+    }
+    assert.equal(env.document.saved.length, 0, first);
+    assert.deepEqual(env.location.visits, ['/'], first);
+  }
+});
+
 test('an export refused, busy or unanswered is said, and the button works again', async () => {
   const env = await log();
   for (const [reply, words] of [[[400, { error: 'more than 10,000 jobs match: narrow the filters' }], /10,000 jobs match: narrow/],

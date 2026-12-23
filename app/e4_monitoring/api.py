@@ -66,6 +66,10 @@ CSP: Final = ("default-src 'self'; script-src 'self'; object-src 'none'; base-ur
               "img-src 'self' data:; style-src 'self'")
 SECURITY_HEADERS: Final = (("content-security-policy", CSP), ("x-content-type-options", "nosniff"),
                            ("referrer-policy", "no-referrer"))
+# A query string's bytes, checked before anything parses it: the job log's longest is about 250, and each unknown name
+# costs an error object on the event loop, 16,000 of them in the 64 KiB uvicorn lets through (D-342; a proposal)
+QUERY_MAX: Final = 1024
+QUERY_TOO_LONG: Final = "the address is too long"
 # Every /api answer is never stored by a browser or a proxy: lab PCs are shared (security review of E4-3; proposal)
 NO_STORE: Final = ("cache-control", "no-store")
 _SECURITY_RAW: Final = [(name.encode(), value.encode()) for name, value in SECURITY_HEADERS]
@@ -241,7 +245,8 @@ class EdgeMiddleware:
     """Pure ASGI, so no body is buffered: section 19's headers on every answer it carries, and every request body
     capped: Content-Length over the cap answers 413 before the app runs; a body without one is counted as it is
     pulled, and passing the cap raises Starlette's 413. Either way the rest of the body is never read, so the answer
-    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s."""
+    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A query
+    string over QUERY_MAX answers 400 the same way, whoever sends it."""
 
     def __init__(self, app: ASGIApp, upload_cap: int) -> None:
         self.app = app
@@ -269,8 +274,10 @@ class EdgeMiddleware:
             await send(message)
 
         declared = _content_length(scope)
-        if declared is not None and declared > cap:
-            response = error_response(ApiError(413, TOO_LARGE))
+        refused = (ApiError(400, QUERY_TOO_LONG) if no_store and len(scope.get("query_string", b"")) > QUERY_MAX
+                   else ApiError(413, TOO_LARGE) if declared is not None and declared > cap else None)
+        if refused is not None:
+            response = error_response(refused)
             response.headers["Connection"] = "close"
             await response(scope, receive, secured)
             return

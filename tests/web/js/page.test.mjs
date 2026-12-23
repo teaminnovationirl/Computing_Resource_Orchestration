@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeEvent, byId, find, flush, install, tagged } from './fakes.mjs';
-import { dropToken, keepToken, token } from '../../../web/js/api.js';
+import { api, dropToken, keepToken, token } from '../../../web/js/api.js';
 import { attr, el, setText } from '../../../web/js/dom.js';
 import { liveText, startPage, statusLine } from '../../../web/js/page.js';
 
@@ -169,12 +169,26 @@ test('Log out with no answer opens the login after 5 s, and a late answer change
   env.server.on('GET /api/me', [200, { user_id: 'ADM001', role: 'administrator', ...ME }]);
   await startPage('system');
   byId('logout').click();
+  assert.equal(token(), null);  // at once: what arrives from here on belongs to no login
   await env.clock.advance(4999);
   assert.deepEqual(env.location.visits, []);
   await env.clock.advance(1);
   assert.equal(token(), null);
   assert.deepEqual(env.location.visits, ['/']);
   env.server.pending('POST /api/auth/logout')[0].answer(401, { error: 'login required' });
+  await flush();
+  assert.deepEqual(env.location.visits, ['/']);
+});
+
+test('a read refused while Log out waits opens the login once', async () => {
+  const env = install({ path: '/system.html', token: 't' });
+  env.server.on('GET /api/me', [200, { user_id: 'ADM001', role: 'administrator', ...ME }]);
+  env.server.on('GET /api/queue', [401, { error: 'login required' }]);
+  await startPage('system');
+  byId('logout').click();
+  await api('/api/queue');
+  assert.deepEqual(env.location.visits, ['/']);
+  env.server.pending('POST /api/auth/logout')[0].answer(204, '');
   await flush();
   assert.deepEqual(env.location.visits, ['/']);
 });

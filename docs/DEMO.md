@@ -115,6 +115,8 @@ job, newest first, 50 a page. It is read when it opens, not live: reload it to s
 - **Export CSV** saves every job that matches, not only the page shown, at most 10,000. A title that starts like a formula
   opens as text. A spreadsheet reads a student ID of digits alone as a number (0012345 becomes 12345, 24E001 becomes 24):
   import that column as text.
+- **On a shared PC**: press Log out before leaving (a closed tab may be reopened with its login), and delete jobs.csv from
+  the downloads: it names every student it lists. The browser's history keeps the addresses, filters included, but no job.
 
 ## The status line
 
