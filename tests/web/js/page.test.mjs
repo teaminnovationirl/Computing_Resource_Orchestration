@@ -2,7 +2,7 @@
 // every attribute that loads or opens something and any href but a same-site path; the page's header names the user
 // and role as text and marks the current page; one polite live status line; Log out posts, then clears the token
 // whatever the answer, or with none after 5 s; a page the browser restores from its memory for another login is
-// loaded again; no token, no request.
+// loaded again; no token, no request; the menu by role, and a page for other roles.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FakeEvent, byId, find, flush, install, tagged } from './fakes.mjs';
@@ -103,6 +103,49 @@ test('the header names the user and role as text, marks the current page and off
   assert.ok(byId('logout') && byId('status'));
   assert.ok(env.document.body.contains(page.main));
   assert.equal(page.main.tagName, 'MAIN');
+});
+
+const menu = (env) => tagged(tagged(env.document.body, 'nav')[0], 'a').map((a) => [a.textContent, a.href]);
+const EVERYONE = [['Playground', '/playground.html'], ['System monitor', '/system.html']];
+const STAFF = [['Job log', '/jobs.html'], ...EVERYONE];
+const MENUS = { student: EVERYONE, faculty: STAFF, administrator: [['Console', '/admin.html'], ...STAFF],
+  'a role to come': EVERYONE };
+
+test("each role's menu has the pages it may use", async () => {
+  for (const [role, wanted] of Object.entries(MENUS)) {
+    const env = install({ path: '/system.html', token: 't' });
+    env.server.on('GET /api/me', [200, { user_id: 'u', role, ...ME }]);
+    assert.equal((await startPage('system')) === null, false, role);
+    assert.deepEqual(menu(env), wanted, role);
+  }
+});
+
+test("a page for other roles says whom it is for, with a link to the user's own, and asks nothing more", async () => {
+  for (const [role, name, roles, whom, href, label] of [
+    ['student', 'jobs', ['faculty', 'administrator'], 'faculty and administrators', '/playground.html', 'Playground'],
+    ['student', 'admin', ['administrator'], 'administrators', '/playground.html', 'Playground'],
+    ['faculty', 'admin', ['administrator'], 'administrators', '/jobs.html', 'Job log']]) {
+    const env = install({ path: `/${name}.html`, token: 't' });
+    env.server.on('GET /api/me', [200, { user_id: 'u1', role, ...ME }]);
+    assert.equal(await startPage(name, roles), null);
+    const main = tagged(env.document.body, 'main')[0];
+    assert.match(main.textContent, new RegExp(`This page is for ${whom}`), role);
+    assert.match(main.textContent, new RegExp(`u1, ${role}`), role);
+    assert.deepEqual(tagged(main, 'a').map((a) => [a.href, a.textContent]), [[href, `Go to ${label}`]], role);
+    assert.deepEqual(menu(env), MENUS[role], role);
+    assert.equal(env.server.requests.length, 1);
+    assert.deepEqual(env.location.visits, []);
+  }
+});
+
+test('a page for its roles starts for each of them', async () => {
+  for (const role of ['faculty', 'administrator']) {
+    const env = install({ path: '/jobs.html', token: 't' });
+    env.server.on('GET /api/me', [200, { user_id: 'u1', role, ...ME }]);
+    const page = await startPage('jobs', ['faculty', 'administrator']);
+    assert.equal(page.me.role, role);
+    assert.equal(find(env.document.body, (n) => n.getAttribute('aria-current') === 'page').textContent, 'Job log');
+  }
 });
 
 test('Log out posts, then clears the token whatever the answer and opens the login', async () => {

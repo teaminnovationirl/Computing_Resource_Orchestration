@@ -71,3 +71,11 @@ A scratch database orch_c3_measure on the development PostgreSQL, dropped afterw
 
 - Added while the pages were written, its test first (D-338): the list's 18th field, end_reason. A memory kill stores no verdict, so D-331's "read from the verdict" had nothing to read. test_job_log, test_roles and test_api_reads 103 passed.
 - Before the commit: tests/schema, tests/e4, test_startup, test_peak, test_language, test_student_limits and test_e1_cleanup 710 passed, 1 skipped (8 min 24 s). ruff 0, pyright 0.
+
+## Steps 6 to 8, tasks 6 to 8: the pages (2026-12-23 and 24)
+
+- Task 6: web/js/words.js, table.js (tables, a job's number as a link, the memory gauge); page.js (the menu by role, startPage(current, roles)); api.js (landing(), download()); dom.js (setHref(), saveFile()). tests/web/js/fakes.mjs is stricter, as a browser is: an element taken out, moved or disabled loses the focus.
+- Task 7: jobs.html and job.html with jobs.js and job.js. An address with a filter the page does not know, or a date that is none, asks nothing; a date half typed (the browser gives an empty value) is refused beside its field, never dropped.
+- Task 8: board.js takes over system.js's body; admin.html is the board with the running jobs in full and the workers. How long a job has run is counted by the server's clock (server_now of GET /api/me).
+- Tests, seen failing first: words 5, table 7, jobs 20, job 9, admin 10, and 6 more in api and page. Node: 139 before, 196 after. Changed: the landing pages (api, login 2) and the four monitor tests the plan names (the running list's three reads, "Evaluation" now "Submit"); 2 monitor tests are new. No other assertion changed. tests/web 36 passed; ruff 0, pyright 0.
+- Planted bug 8, a problem's title put into the page as markup: caught by jobs.test.mjs and by test_pages (innerHTML).

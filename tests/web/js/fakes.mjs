@@ -1,6 +1,7 @@
 // The browser the pages' modules see under Node (D-303): a small DOM with focus and visibility, a scripted fetch, a
-// WebSocket with a server side, sessionStorage and localStorage, location, timers and random. install() puts a fresh
-// set on globalThis and on api.js's runtime for one test; nothing is shared between tests.
+// WebSocket with a server side, sessionStorage and localStorage, location, timers, random and the files a page saves.
+// install() puts a fresh set on globalThis and on api.js's runtime for one test; nothing is shared between tests. As in
+// a browser, an element taken out of the page, moved in it or disabled loses the focus.
 import { keepToken, runtime } from '../../../web/js/api.js';
 
 export const HOST = '127.0.0.1:8000';
@@ -72,6 +73,16 @@ class FakeNode {
     return node;
   }
 
+  insertBefore(node, before) {
+    if (before === null) return this.appendChild(node);
+    if (before.parentNode !== this) throw new Error('NotFoundError: not a child of this node');
+    if (node === before) return node;
+    node.remove();
+    node.parentNode = this;
+    this.childNodes.splice(this.childNodes.indexOf(before), 0, node);
+    return node;
+  }
+
   append(...nodes) {
     for (const node of nodes) {
       this.appendChild(typeof node === 'string' ? this.ownerDocument.createTextNode(node) : node);
@@ -79,13 +90,14 @@ class FakeNode {
   }
 
   replaceChildren(...nodes) {
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
+    for (const child of [...this.childNodes]) child.remove();
     this.append(...nodes);
   }
 
   remove() {
     if (this.parentNode === null) return;
+    const { activeElement } = this.ownerDocument;
+    if (activeElement !== null && this.contains(activeElement)) this.ownerDocument.activeElement = null;
     const siblings = this.parentNode.childNodes;
     siblings.splice(siblings.indexOf(this), 1);
     this.parentNode = null;
@@ -165,9 +177,18 @@ export class FakeElement extends FakeNode {
     this.id = '';
     this.className = '';
     this.hidden = false;
-    this.disabled = false;
+    this.off = false;
     this.value = '';
     this.checked = false;
+  }
+
+  get disabled() {
+    return this.off;
+  }
+
+  set disabled(value) {
+    this.off = Boolean(value);
+    if (this.off && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
   }
 
   get children() {
@@ -209,6 +230,10 @@ export class FakeElement extends FakeNode {
     if (this.tagName === 'BUTTON' && (this.type ?? 'submit') === 'submit') {
       const form = this.closest('FORM');
       if (form !== null) form.dispatchEvent(new FakeEvent('submit'));
+    }
+    if (this.tagName === 'A' && this.download !== undefined) {
+      if (!this.ownerDocument.body.contains(this)) throw new Error('the link of a file is in the page');
+      this.ownerDocument.saved.push({ name: this.download, blob: this.ownerDocument.files.get(this.href) });
     }
   }
 
@@ -258,6 +283,8 @@ export class FakeDocument {
     this.listeners = new Listeners(this);
     this.visibilityState = 'visible';
     this.activeElement = null;
+    this.files = new Map();  // URL.createObjectURL's files by their URL, until it is revoked
+    this.saved = [];  // the files the page saved: {name, blob}
     this.title = '';
     this.body = new FakeElement(this, 'body');
   }
@@ -384,6 +411,7 @@ export function response(status, body, headers = {}) {
     ok: status >= 200 && status < 300,
     headers: { get: (name) => kept[String(name).toLowerCase()] ?? null },
     text: async () => text,
+    blob: async () => new Blob([text], { type: kept['content-type'] ?? '' }),
   };
 }
 
@@ -589,6 +617,12 @@ export function install({ path = '/', protocol = 'http:', token = null, random =
   Object.assign(globalThis, {
     document, window, location, sessionStorage: storage, localStorage: local, fetch: server.fetch, WebSocket: Socket,
   });
+  URL.createObjectURL = (blob) => {
+    const url = `blob:http://${HOST}/${document.files.size + 1}`;
+    document.files.set(url, blob);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => document.files.delete(url);
   Object.assign(runtime, {
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval,
     clearInterval: clock.clearInterval, now: clock.now, random: () => dice(),

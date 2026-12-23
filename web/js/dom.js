@@ -3,7 +3,7 @@
 // goes only to a path of this site.
 
 const PROPS = new Set(['id', 'type', 'name', 'value', 'hidden', 'disabled', 'checked', 'autocomplete', 'placeholder',
-  'rows', 'cols', 'spellcheck', 'required', 'tabIndex', 'title', 'colSpan', 'scope', 'wrap']);
+  'rows', 'cols', 'spellcheck', 'required', 'tabIndex', 'title', 'colSpan', 'scope', 'wrap', 'maxLength', 'inputMode']);
 const ATTRS = /^(aria-[a-z]+|data-[a-z-]+|role|novalidate|autocapitalize)$/;
 const SITE_PATH = /^\/(?!\/)[A-Za-z0-9._~/?=&%-]*$/;
 
@@ -15,6 +15,12 @@ export function attr(node, name, value) {
 
 export function setText(node, value) {
   node.textContent = value === null || value === undefined ? '' : String(value);
+  return node;
+}
+
+export function setHref(node, value) {
+  if (!SITE_PATH.test(value)) throw new Error(`refused link ${value}`);
+  node.href = value;
   return node;
 }
 
@@ -34,10 +40,8 @@ export function el(tag, props = {}, ...children) {
     if (key === 'class') node.className = value;
     else if (key === 'text') setText(node, value);
     else if (key === 'for') node.htmlFor = value;
-    else if (key === 'href') {
-      if (!SITE_PATH.test(value)) throw new Error(`refused link ${value}`);
-      node.href = value;
-    } else if (key === 'role') attr(node, 'role', value);
+    else if (key === 'href') setHref(node, value);
+    else if (key === 'role') attr(node, 'role', value);
     else if (key === 'aria') for (const [name, v] of Object.entries(value)) attr(node, `aria-${name}`, v);
     else if (key === 'data') for (const [name, v] of Object.entries(value)) attr(node, `data-${name}`, v);
     else if (key === 'attrs') for (const [name, v] of Object.entries(value)) attr(node, name, v);
@@ -46,4 +50,16 @@ export function el(tag, props = {}, ...children) {
     else throw new Error(`refused property ${key}`);
   }
   return append(node, ...children);
+}
+
+// The browser saves blob as a file called name; returns what gives the file's memory back, for once it is saved.
+export function saveFile(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  return () => URL.revokeObjectURL(url);
 }

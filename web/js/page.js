@@ -1,9 +1,14 @@
 // The frame of every page after login (D-293): GET /api/me first (no token, no request: the login, D-294), then the
-// header (the pages, the user and role as text, Log out), the one polite live status line, and main.
-import { api, runtime, toLogin, token } from './api.js';
+// header (the pages of the user's role, the user and role as text, Log out), the one polite live status line, and main.
+// Which pages a role sees is a convenience: the server's routes decide what it may read (PRODUCT_SPEC section 19).
+import { api, landing, runtime, toLogin, token } from './api.js';
 import { el, setText } from './dom.js';
 
-const PAGES = [['playground', '/playground.html', 'Playground'], ['system', '/system.html', 'System monitor']];
+export const ADMINISTRATORS = ['administrator'];
+export const STAFF = ['faculty', 'administrator'];
+const PAGES = [  // name, path, label, and the roles that have it in their menu: null is everyone (D-328)
+  ['admin', '/admin.html', 'Console', ADMINISTRATORS], ['jobs', '/jobs.html', 'Job log', STAFF],
+  ['playground', '/playground.html', 'Playground', null], ['system', '/system.html', 'System monitor', null]];
 const TONES = ['live', 'wait', 'error', 'info'];
 const LOGOUT_WAIT_S = 5;  // Log out's longest wait for its answer (a proposal); the login opens after it all the same
 
@@ -48,8 +53,8 @@ export function reloadWhenRestored(stale) {
 }
 
 // {me, main, status} once GET /api/me answered, else null: no token or a 401 opened the login; any other answer is
-// said in the status line.
-export async function startPage(current) {
+// said in the status line; a user whose role is not in roles is told whom the page is for.
+export async function startPage(current, roles = null) {
   const status = statusLine();
   const held = token();
   if (held === null) {
@@ -68,6 +73,14 @@ export async function startPage(current) {
   }
   const main = el('main', { id: 'main', class: `page page-${current}` });
   document.body.replaceChildren(header(current, me.data), status.node, main);
+  if (roles !== null && !roles.includes(me.data.role)) {
+    const own = landing(me.data.role);
+    main.append(
+      el('h1', {}, `This page is for ${roles.includes('faculty') ? 'faculty and administrators' : 'administrators'}`),
+      el('p', {}, `You are logged in as ${me.data.user_id}, ${me.data.role}.`),
+      el('p', {}, el('a', { href: own }, `Go to ${PAGES.find(([, href]) => href === own)[2]}`)));
+    return null;
+  }
   return { me: me.data, main, status };
 }
 
@@ -79,8 +92,8 @@ function header(current, me) {
     await Promise.race([api('/api/auth/logout', { method: 'POST' }), late]);
     if (token() !== null) toLogin();  // whatever the answer, or none; a 401 or the hub's 4401 has done it already
   });
-  const links = PAGES.map(([name, href, label]) => el('a', { href, aria: name === current ? { current: 'page' } : {} },
-    label));
+  const links = PAGES.filter(([, , , roles]) => roles === null || roles.includes(me.role))
+    .map(([name, href, label]) => el('a', { href, aria: name === current ? { current: 'page' } : {} }, label));
   return el('header', { class: 'site' },
     el('p', { class: 'wordmark' }, 'CROsystem'),
     el('nav', { aria: { label: 'Pages' } }, ...links),
