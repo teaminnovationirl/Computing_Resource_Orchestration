@@ -61,7 +61,6 @@ ALL_JOBS_STAFF_ONLY: Final = "only faculty and administrators list every job"
 QUEUE_BUSY: Final = "the queue is being read: try again"
 # Starlette's own refusals, by status: fixed texts, never its detail
 _REFUSALS: Final = {400: NOT_READ, 404: NOT_FOUND, 405: "method not allowed", 413: TOO_LARGE}
-_PLACES: Final = frozenset({"body", "query", "path", "header", "cookie"})
 # Section 19's headers on every answer; style-src is C-5a's to widen for the vendored CodeMirror
 CSP: Final = ("default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
               "img-src 'self' data:; style-src 'self'")
@@ -92,7 +91,8 @@ UPLOADS_RETRY_AFTER_S: Final = 1
 # Cancels waiting inside E2's lock at once (it has no timeout, and E2 answers every submit 503 once 8 calls wait for
 # it): past it 503 at once (security review of E4-3; proposal)
 E2_CALLS_MAX: Final = 4
-# Exports built at once: each holds its whole file and rows in memory (D-326; a proposal)
+# Exports built at once: each holds its whole file and rows in memory (D-326; a proposal). The place is free once the
+# file is built: held while it is sent, one slow reader would block every other export
 EXPORTS_MAX: Final = 1
 EXPORT_BUSY: Final = "another export is being built: try again"
 EXPORT_RETRY_AFTER_S: Final = 2
@@ -322,7 +322,7 @@ async def _invalid(_request: Request, exc: Exception) -> JSONResponse:
     Pydantic's message is shown, never the value it judged."""
     errors = exc.errors() if isinstance(exc, RequestValidationError) else []
     first = errors[0] if errors else {}
-    names = [str(part) for part in first.get("loc", ()) if isinstance(part, str) and part not in _PLACES]
+    names = [part for part in first.get("loc", ())[1:] if isinstance(part, str)]  # the first says where: query, body
     field = names[-1] if names else "body"
     return error_response(ApiError(400, str(first.get("msg", "is not valid")), field))
 
@@ -536,16 +536,26 @@ def _may_see(user: User, owner: str) -> bool:
     return user.role in STAFF or user.user_id == owner
 
 
+def _given_once(request: Request) -> None:
+    """ApiError(400) naming a query parameter given twice: the last would win and the other be dropped in silence."""
+    seen: set[str] = set()
+    for name, _ in request.query_params.multi_items():
+        if name in seen:
+            raise ApiError(400, "is given twice", name)
+        seen.add(name)
+
+
 JobId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 ProblemId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 
 
 @router.get("/jobs")
-def list_jobs(caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)],
+def list_jobs(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)],
               want: Annotated[JobPage, Query()]) -> list[dict[str, object]]:
     """The caller's jobs, or every job for staff, that match the filters given (joblog.py), newest first, JOBS_PAGE a
     page before the job_id given."""
     user = signed_in(caller)
+    _given_once(request)
     if want.owner == "all" and user.role not in STAFF:
         raise ApiError(403, ALL_JOBS_STAFF_ONLY, "owner")
     with tx("E4") as t:
@@ -560,6 +570,7 @@ def export_jobs(request: Request, caller: Annotated[Caller, access(RouteClass.BL
     before it reads anything; more than EXPORT_MAX jobs is a 400 (D-323). Each is logged: who, which filters, how
     many."""
     user = signed_in(caller)
+    _given_once(request)
     exports = state_of(request).exports
     if not exports.acquire(blocking=False):
         raise ApiError(503, EXPORT_BUSY, retry_after_s=EXPORT_RETRY_AFTER_S)

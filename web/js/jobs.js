@@ -58,7 +58,9 @@ export async function start() {
   const { main, status } = page;
   const query = new URLSearchParams(location.search);
   const names = FIELDS.map(([name]) => name);
-  const unknown = [...query.keys()].find((name) => name !== 'before' && !names.includes(name));
+  const given = [...query.keys()];
+  const unknown = given.find((name) => name !== 'before' && !names.includes(name));
+  const twice = given.find((name, at) => given.indexOf(name) !== at);
   const asked = Object.fromEntries(names.filter((name) => query.has(name)).map((name) => [name, query.get(name)]));
   const before = query.get('before');
 
@@ -80,7 +82,7 @@ export async function start() {
     Object.assign(input, { id: name, name, value: asked[name] ?? '' });
     attr(input, 'aria-describedby', `${name}-error`);
     errors[name] = el('p', { id: `${name}-error`, class: 'field-error' });
-    append(form, el('div', { class: `field field-${name}` }, el('label', { for: name }, label), input, errors[name]));
+    append(form, el('div', { class: 'field' }, el('label', { for: name }, label), input, errors[name]));
   }
   append(form, el('p', { class: 'actions' }, el('button', { type: 'submit', class: 'primary' }, 'Show jobs'),
     el('a', { href: PATH }, 'Clear filters')));
@@ -142,8 +144,9 @@ export async function start() {
     }
   });
 
-  if (unknown !== undefined) {
-    status.set(`This address has a filter the job log does not know: ${unknown}.`, 'error');
+  if (unknown !== undefined || twice !== undefined) {
+    status.set(unknown !== undefined ? `This address has a filter the job log does not know: ${unknown}.`
+      : `This address gives a filter twice: ${twice}.`, 'error');
     nothingShown('Choose the filters above, then press Show jobs.');
     return page;
   }
@@ -204,12 +207,12 @@ function said(done) {
 function cellsOf(job) {
   const state = shown(job);
   const note = verdictOf(job);
-  const values = [jobCell(job.job_id), { class: 'id', text: job.user_id }, named(KINDS, job.type_code),
-    named(LANGUAGES, job.language),
+  const values = [jobCell(job.job_id), { class: 'id', text: job.user_id }, { class: 'kind', text: named(KINDS, job.type_code) },
+    { class: 'language', text: named(LANGUAGES, job.language) },
     { class: 'problem', text: job.problem_id === null ? 'none' : `${job.problem_id} ${job.problem_title ?? ''}`.trim() },
     { class: 'state', node: el('div', {}, el('span', { class: `state-name state-${STATES.includes(state) ? state : 'other'}`,
       text: state }), note !== '' && el('span', { class: 'state-note', text: note })) },
-    moment(job.submitted_at), moment(job.started_at, job.submitted_at) || 'not started',
+    { class: 'submitted', text: moment(job.submitted_at) }, moment(job.started_at, job.submitted_at) || 'not started',
     moment(job.ended_at, job.submitted_at) || 'not ended',
     { class: 'num', text: number(job.cpu_millicores) }, { class: 'num', text: number(job.vram_mib) },
     { class: 'memory', node: gauge({ booked: job.ram_mib, peak: job.peak_ram_mib, endReason: job.end_reason }) }];

@@ -79,3 +79,35 @@ A scratch database orch_c3_measure on the development PostgreSQL, dropped afterw
 - Task 8: board.js takes over system.js's body; admin.html is the board with the running jobs in full and the workers. How long a job has run is counted by the server's clock (server_now of GET /api/me).
 - Tests, seen failing first: words 5, table 7, jobs 20, job 9, admin 10, and 6 more in api and page. Node: 139 before, 196 after. Changed: the landing pages (api, login 2) and the four monitor tests the plan names (the running list's three reads, "Evaluation" now "Submit"); 2 monitor tests are new. No other assertion changed. tests/web 36 passed; ruff 0, pyright 0.
 - Planted bug 8, a problem's title put into the page as markup: caught by jobs.test.mjs and by test_pages (innerHTML).
+
+## Review 1: the server's side, commit ed8a0e9 (2026-12-24)
+
+pr-review-toolkit:code-reviewer on Opus, read only. Clean: roles and scope, the CSV guard (200,000 random titles read back under three separators), headers, SQL binding and limits, invariants, no weakened assertion. Its findings, with its confidence:
+
+| # | Finding | Judged | Status |
+| --- | --- | --- | --- |
+| 1 | 95: since and until take plain digits as Unix time, so since=20261211 gives every job, not a 400 | adopted: breaks D-324 | fixed |
+| 2 | 75: a job lost, requeued, then cancelled while it waits shows the lost attempt's start, end reason and peak | adopted: it never ran again | fixed |
+| 3 | 60: a completed Submit with a timed-out case stores the highest peak of its other cases | the value is D-317's rule, so it is the owner's to change: asked at the end | with the owner |
+| 4 | 60: the one-export limit covers the building, not the sending | adapted: the comment says so; holding it while sending would let one slow reader block all | fixed |
+| 5 | 90 (15 that it can be used): the guard does not look behind U+00AD, U+034F, U+061C and others, nor know the small signs | adopted: two character classes | fixed |
+| 6 | 65: a repeated parameter is not refused, the last one wins | adopted: a filter given is dropped in silence, against D-324 | fixed |
+| 7 | 40: a spreadsheet reads an ID of digits, or 24E001, as a number | adapted: one line in docs/DEMO.md, no clean fix in CSV | step 11 |
+| 8 | 90: an unknown parameter named query, path or body is reported as the field body | adopted | fixed |
+| 9 | 30: a job's detail is three reads, so it can disagree with itself once | rejected: older than the slice, a reload corrects it | closed |
+| 10 | 35: between a lost worker's failure and the requeue the job is listed as failed | rejected: it is failed then (D-320) | closed |
+| 11 | 20: a title stays visible in a student's own jobs after the problem becomes private | a note for E2-8: today only bank problems take a Submit | step 11 |
+| 12 | 80: tests missing for 1, 2 and 6, for one statement at the cap, and for the detail's times, peak and end reason | adopted; the test comparing the words came with the pages | fixed |
+
+- Fixes, each test seen failing first: 16 in test_job_log.py, 1 in job.test.mjs and 1 in jobs.test.mjs. Finding 2 also changed job.js, whose state line named the lost attempt's ending, and finding 6 jobs.js, whose address can give a filter twice.
+- Finding 12's two tests of what was right already (one statement at the cap; the detail's times, peak and end reason) passed at once.
+- After the fixes: test_job_log, test_api_errors, test_roles, test_api_reads and tests/web 180 passed; Node 198 of 198; ruff 0, pyright 0. The list's plan on 150 jobs: at most one attempt and one ending looked up per job shown.
+
+## Step 9: Edge on Docker (2026-12-24)
+
+A throwaway database orch_c3 and a scratch DATA_DIR, the server with CAPACITY_PROFILE host, headless Edge driven through DevTools. Real jobs of two students: Runs and Submits in C, C++, Java and Python, a memory kill, a crash, a wrong answer; 140 older jobs written in bulk for the pages.
+
+- Measured peaks 1 to 64 MiB; the memory kill is "256 MiB, reached its limit". A Run ended by its time limit is "completed, Ran 1" with no peak. db/invariants.sql 0 rows after the real jobs.
+- Working, 23 checks: every filter through the form, one whole day, a refusal beside its field, the second page, an address with a filter twice, the keyboard alone (filter, open a job, Back to the same list), the CSV read back (byte order mark, 15 columns, the hostile title harmless), the policy switch and a job link keeping the focus, an ended login (login page, no file). Each role lands on its own page; a student is told whom the pages are for. The browser logged only the deliberate 400 and 401.
+- No page scrolls sideways at 360, 1366 and 1920 px (the log also at 768, 1349 and 1350); at 360 px the wide tables scroll inside themselves.
+- Fixed on the way (app.css, two classes in jobs.js): the log is a table from 1350 px (it needs 1,271) and blocks below; student IDs and verdicts no longer break; the fields have one height; on a phone the filters stand two abreast inside the margin; the console's running table fits and its policy switch is on one row.

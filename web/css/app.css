@@ -267,6 +267,9 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
    moves nothing (one column in the same order under 960 px) */
 .console { grid-template-areas: "capacity" "admission" "running" "workers" "queue"; }
 .workers { grid-area: workers; }
+.console .policy-form, .console .policy-form fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1.5rem; }
+.console .policy-form .primary { margin-bottom: 1rem; }
+.console th { white-space: normal; vertical-align: bottom; }
 .worker-silent { color: var(--bad); font-weight: 600; }
 @media (min-width: 960px) {
   .console {
@@ -280,6 +283,7 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
    drawn as the capacity bars are: the outline is what the job booked, the blue what it used (D-329). */
 .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0 1.25rem; align-items: start; }
 .filters .field { max-width: none; }
+.filters input, .filters select { height: 2.75rem; }
 .filters .field-error:empty { min-height: 0; margin: 0; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem 1.5rem; }
 .filters .actions { grid-column: 1 / -1; }
@@ -300,17 +304,19 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
 .attempt table { width: auto; }
 .reason { white-space: normal; overflow-wrap: anywhere; min-width: 14rem; }
 
-@media (min-width: 1200px) {
+@media (min-width: 1350px) {      /* the widest real row fits a 1,366 px laptop: the problem gets the room that is left */
   .log table { font-size: 16px; }
   .log th { white-space: normal; vertical-align: bottom; }
-  .log th, .log td { padding-right: 0.9rem; }
+  .log th, .log td { padding-right: 0.7rem; }
   .log td { vertical-align: top; }
-  .log .problem, .log .state { white-space: normal; max-width: 13rem; overflow-wrap: anywhere; }
-  .log .id { white-space: normal; max-width: 9rem; overflow-wrap: anywhere; }
+  .log .id { min-width: 7.2rem; max-width: 9rem; white-space: normal; overflow-wrap: anywhere; }
+  .log .problem { width: 100%; min-width: 9rem; white-space: normal; overflow-wrap: anywhere; }
+  .log .state { min-width: 7.5rem; white-space: normal; }
+  .log .memory { white-space: normal; }
 }
-@media (max-width: 1199.98px) {  /* each job a block of its own, every value with its heading */
+@media (max-width: 1349.98px) {   /* each job a block of its own, every value with its heading */
   .log table, .log tbody { display: block; }
-  .log thead { display: none; }
+  .log thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .log tr {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
@@ -321,6 +327,18 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
   .log tr:first-child { border-top: 2px solid var(--ink); }
   .log td { padding: 0; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
   .log td::before { content: attr(data-label); display: block; color: var(--ink-2); font-size: 0.875rem; }
+}
+@media (max-width: 599.98px) {    /* a phone: the number, the state and who on top, the rest a line each */
+  .filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 0.75rem; }
+  .filters input, .filters select { min-width: 0; padding-inline: 0.5rem; }
+  .log tr { grid-template-columns: 1fr 1fr; gap: 0.15rem 1rem; }
+  .log td::before { display: inline; margin-right: 0.5em; }
+  .log td:first-child { font-size: var(--step-1); font-weight: 600; }
+  .log .state { grid-row: 1 / span 2; grid-column: 2; text-align: right; }
+  .log .state::before, .log .id::before, .log .kind::before, .log .language::before { content: none; }
+  .log .problem, .log .submitted, .log .memory { grid-column: 1 / -1; }
+  .log .memory { margin-top: 0.3rem; }
+  .log .memory::before { content: none; }
 }
 
 @media (max-width: 480px) {

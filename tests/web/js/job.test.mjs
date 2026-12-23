@@ -97,6 +97,17 @@ test('a memory kill reached its limit; a job that waits has no attempt, no probl
   assert.equal(/null|undefined|NaN/.test(document.body.textContent), false);
 });
 
+test('a job lost once, then cancelled while it waited: its state does not say what the lost attempt ended with', async () => {
+  const lost = { attempt_no: 1, started_at: AT(1), ended_at: AT(8), end_reason: 'worker_lost', verdict: null,
+    peak_ram_mib: null, cases: [] };
+  const again = [['running', 'failed'], ['failed', 'released'], ['released', 'queued'], ['queued', 'cancelled']]
+    .map(([from, to], n) => ({ from, to, actor: 'E2', reason: 'x', at: AT(10 + n) }));
+  await job('?id=1234', { reply: [200, { ...DETAIL, outcome: 'cancelled', state: 'cancelled', verdict: null,
+    history: [...HISTORY.slice(0, 4), ...again], attempts: [lost] }] });
+  assert.equal(byId('job-state').textContent, 'cancelled');
+  assert.equal(facts(byId('attempt-1')).Ending, 'worker lost');
+});
+
 test('an address without a job number asks nothing', async () => {
   for (const search of ['', '?id=', '?id=0', '?id=12a', '?id=-1', '?id=../me', '?id=99999999999999999999']) {
     const env = await job(search);

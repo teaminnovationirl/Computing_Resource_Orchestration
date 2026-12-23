@@ -19,7 +19,7 @@ from typing import Annotated, Final, Literal
 
 from psycopg import sql
 from psycopg.rows import TupleRow
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field
 from pydantic_core import PydanticCustomError
 
 from app.common.db import Tx, tx
@@ -29,6 +29,7 @@ from app.e4_monitoring.auth import STAFF
 
 MAX_ID: Final = 2**63 - 1            # bigint: a larger id is a 400, never a database error
 _USER_ID: Final = re.compile(r"[A-Za-z0-9._-]{3,32}")  # users.user_id's CHECK
+_DATED: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]")
 Shown = Literal["queued", "running", "completed", "failed", "cancelled"]
 EXPORT_MAX: Final = 10_000           # jobs in one file: one more is refused, never cut (D-323)
 TOO_MANY: Final = f"more than {EXPORT_MAX:,} jobs match: narrow the filters"
@@ -37,15 +38,26 @@ KINDS: Final = {"code_run": "Run", "code_eval": "Submit", "python_ml": "Python M
 LANGUAGES: Final[dict[Language, str]] = {"c": "C", "cpp": "C++", "java": "Java", "py": "Python"}
 # Control characters and the two Unicode line breaks: a space each, so a text keeps its one line
 _BREAKS: Final = dict.fromkeys([*range(32), *range(127, 160), 0x2028, 0x2029], " ")
-# What a spreadsheet reads as a formula, full-width forms too, at the start of a text or after a semicolon, which starts
+# What a spreadsheet reads as a formula, full-width and small forms too, at the start of a text or after a semicolon, which starts
 # a cell where the list separator is one. Spaces, quotes and characters that show nothing do not hide it. Possessive,
 # so the text is read once.
-_FORMULA: Final = re.compile("(^|;)([\\s\"\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]*+)([=+\\-@\uff1d\uff0b\uff0d\uff20])")
+_HIDDEN: Final = ("\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
+                  "\ufe00-\ufe0f\ufeff\uffa0")
+_SIGNS: Final = "=+\\-@\uff1d\uff0b\uff0d\uff20\ufe66\ufe62\ufe63\ufe6b"
+_FORMULA: Final = re.compile(f"(^|;)([\\s\"{_HIDDEN}]*+)([{_SIGNS}])")
 
 
 def _user_id(value: str) -> str:
     if _USER_ID.fullmatch(value) is None:
         raise PydanticCustomError("user_id", "must be 3 to 32 letters, digits, dots, hyphens or underscores")
+    return value
+
+
+def _dated(value: object) -> object:
+    """A time in a query string starts with its date: digits alone would be read as seconds since 1970, and a mistyped
+    since=20261211 would then match every job."""
+    if isinstance(value, str) and _DATED.match(value) is None:
+        raise PydanticCustomError("time", "must be a date and a time with its zone, as 2026-12-11T00:00:00Z")
     return value
 
 
@@ -57,7 +69,7 @@ def _utc(value: datetime) -> datetime:
         raise PydanticCustomError("time", "is not a time") from None
 
 
-When = Annotated[AwareDatetime, AfterValidator(_utc)]
+When = Annotated[AwareDatetime, BeforeValidator(_dated), AfterValidator(_utc)]
 
 
 class JobFilter(BaseModel):
@@ -77,18 +89,20 @@ class JobPage(JobFilter):
     before: Annotated[int, Field(ge=1, le=MAX_ID)] = MAX_ID
 
 
-# The latest attempt of a job that has started, and the last ending of a job that has ended: a job that waits again
-# after a lost worker shows neither the lost attempt nor its failure. The columns are schemas.job_summary()'s.
+# The last ending of a job that has ended, and the latest attempt of a job that has started: a job that waits again after
+# a lost worker shows neither the lost attempt nor its failure, and one cancelled while it waited (from queued) no
+# attempt. The columns are schemas.job_summary()'s.
 _JOBS: Final = sql.SQL(
     "SELECT j.job_id, j.user_id, j.type_code, j.language, j.problem_id, p.title, j.state, e.to_state, j.need_class, "
     "j.submitted_at, a.started_at, e.at, j.cpu_millicores, j.ram_mib, j.vram_mib, a.peak_ram_mib, "
     "a.end_reason, a.verdict "
     "FROM jobs j LEFT JOIN problems p ON p.problem_id = j.problem_id "
-    "LEFT JOIN LATERAL (SELECT x.started_at, x.peak_ram_mib, x.end_reason, x.verdict FROM attempts x "
-    "WHERE x.job_id = j.job_id ORDER BY x.attempt_no DESC LIMIT 1) a ON j.state NOT IN ('queued', 'admitted', 'allocated') "
-    "LEFT JOIN LATERAL (SELECT h.to_state, h.at FROM job_state_history h WHERE h.job_id = j.job_id "
+    "LEFT JOIN LATERAL (SELECT h.from_state, h.to_state, h.at FROM job_state_history h WHERE h.job_id = j.job_id "
     "AND h.to_state IN ('completed', 'failed', 'cancelled') ORDER BY h.event_id DESC LIMIT 1) e "
     "ON j.state IN ('completed', 'failed', 'cancelled', 'released') "
+    "LEFT JOIN LATERAL (SELECT x.started_at, x.peak_ram_mib, x.end_reason, x.verdict FROM attempts x "
+    "WHERE x.job_id = j.job_id ORDER BY x.attempt_no DESC LIMIT 1) a ON j.state NOT IN ('queued', 'admitted', 'allocated') "
+    "AND e.from_state IS DISTINCT FROM 'queued' "
     "WHERE {} ORDER BY j.job_id DESC LIMIT %s")
 # Failed and cancelled jobs are few among many, so those two also name the state on its own: history_ended_idx then
 # finds the jobs that ever ended so, and e that it was their last ending (D-337).

@@ -49,7 +49,9 @@ function draw(main, id, job) {
   const attempts = Array.isArray(job.attempts) ? job.attempts : [];
   const history = Array.isArray(job.history) ? job.history : [];
   const ended = job.outcome !== null && job.outcome !== undefined;
-  const note = ended ? verdictOf({ verdict: job.verdict, end_reason: attempts.at(-1)?.end_reason }) : '';
+  // A job lost once and cancelled while it waited never ran again: how the lost attempt ended is not how the job did.
+  const waiting = history.filter((row) => row.to === job.outcome).at(-1)?.from === 'queued';
+  const note = ended && !waiting ? verdictOf({ verdict: job.verdict, end_reason: attempts.at(-1)?.end_reason }) : '';
   const who = String(job.user_id ?? '');
   const problem = job.problem_id === null ? 'none' : `${job.problem_id} ${job.problem_title ?? ''}`.trim();
   const booked = [`${number(job.cpu_millicores)} millicores`, `${number(job.ram_mib)} MiB`,

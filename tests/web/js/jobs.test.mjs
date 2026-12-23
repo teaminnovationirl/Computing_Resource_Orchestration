@@ -133,6 +133,15 @@ test('an address with a filter this page does not know asks nothing and says whi
   assert.equal(heading(), 'No jobs shown');
 });
 
+test('an address that gives a filter twice asks nothing and says which', async () => {
+  for (const [search, name] of [['?state=failed&state=cancelled', 'state'], ['?language=c&before=9&before=8', 'before']]) {
+    const env = await log(search);
+    assert.deepEqual(env.asked(), [], search);
+    assert.match(says(), new RegExp(`twice: ${name}`), search);
+    assert.equal(heading(), 'No jobs shown', search);
+  }
+});
+
 test('a job in a row: its number a link, then who, what, when and how much', async () => {
   await log();
   assert.deepEqual(texts(), ['7', '01FE24BCS901', 'Submit', 'Python', '12 Two Sum', 'completedAccepted 10/10',
