@@ -1,6 +1,6 @@
 # Summary
 
-The current state of the build on 2026-12-23. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
+The current state of the build on 2026-12-24. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
 
 - Where work stands: docs/HANDOFF.md. Open notes, by the slice that needs them: docs/NOTES.md. Decisions, by number: docs/decisions.md.
 - The long version of 2026-12-11 (step records, a detailed code map, the decisions by status): docs/archive/SUMMARY-2026-12-11.md. Where a comment or an older document cites a SUMMARY note, look in docs/NOTES.md, then there.
@@ -35,6 +35,7 @@ All on main, in merge order, each with its merge commit.
 - C-1b (9c951a8): one server, end to end on FakeRunner.
 - E1-3a (e7ee4be): DockerRunner and the judge image, real code in real containers.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
+- C-3 (built on slice/C-3, waiting for the owner's merge): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 
 ## Code map
 
@@ -82,25 +83,30 @@ app/e4_monitoring/
 - `auth.py`: login, sessions, the login throttle, access() on every route.
 - `api.py`: the REST routes, the error map, the edge middleware.
 - `uploads.py`: the streamed upload into the spool, the request rate.
+- `joblog.py`: the job log's one read, its filters and its CSV export.
 - `schemas.py`: request models and response shapes.
 - `hub.py`: WS /ws/events, topics, queues and caps.
 - `liveness.py`: heartbeats, E4Service (the E4Port), LivenessSweep.
 - `recovery.py`: recover(), the 30 s pass, reconcile() at startup.
 
 web/
-- `index.html`, `playground.html`, `system.html`: a head, a noscript line and one module script each.
-- `js/api.js`: every request, the token, landing(role).
+- `index.html`, `playground.html`, `system.html`, `jobs.html`, `job.html`, `admin.html`: a head, a noscript line and one module script each.
+- `js/api.js`: every request and download, the token, landing(role).
 - `js/dom.js`: the one element builder, text only.
-- `js/page.js`: the frame of every page after login.
+- `js/page.js`: the frame of every page after login, and which roles each page is for.
+- `js/words.js`: the words, numbers and times the pages share.
+- `js/table.js`: every table, a job's number as a link, the memory gauge.
 - `js/live.js`: the live socket and its reconnects.
 - `js/login.js`: the login page.
 - `js/playground.js`: a Run with one input.
-- `js/system.js`: the system monitor and the policy switch.
+- `js/board.js`: the live board: capacity, admission with the policy switch, the queue, the running jobs, the workers.
+- `js/system.js`, `js/admin.js`: the board as the system monitor and as the administrators' console.
+- `js/jobs.js`, `js/job.js`: the job log for staff, and one job.
 - `css/app.css`: the one stylesheet.
 
 db/, seed_data/ and sandbox/
 - `db/roles.sql`: the engine roles and the login orch_app.
-- `db/schema.sql`: the 16 tables, checks, triggers and grants.
+- `db/schema.sql`: the 16 tables, checks, triggers and grants. A database older than C-3 is refused at the start: rebuild it.
 - `db/seed.sql`: workload types, demo users, lab sessions 7 and 8, problem 12, the S0 capacity.
 - `db/invariants.sql`: the invariants and leaks queries; each row is a violation.
 - `seed_data/problems/12/`: 10 cases of "Sum of N integers".
@@ -157,7 +163,7 @@ docker build -t judge-c:1 sandbox/                                 # the judge i
 $env:SANDBOX_BACKEND = "fake"                                      # set first: FakeRunner instead, loopback only
 $env:SMOKE_PASSWORD = "..."; .venv\Scripts\python -m scripts.smoke --url http://127.0.0.1:8000 --user USER
 .venv\Scripts\pytest -q tests\e4                                   # one engine
-.venv\Scripts\pytest -q                                            # all but Docker's, needs the db service, about 17 min
+.venv\Scripts\pytest -q                                            # all but Docker's, needs the db service, about 19 min
 .venv\Scripts\pytest -q -m docker                                  # real containers, about 5 min
 node --test "tests/web/js/*.test.mjs"                              # the pages' logic, Node 22.7 or later
 .venv\Scripts\ruff check .
@@ -167,20 +173,21 @@ Get-Content -Raw db\invariants.sql | docker compose exec -T db psql -U postgres 
 
 The demo students, the burst and the review's walk: docs/DEMO.md. Linux: `. .venv/bin/activate` and `./scripts/reset_db.sh`; the suite has not run there yet (C-4).
 
-Last full results (2026-12-11, Python 3.13.5, PostgreSQL 16.16):
-- `pytest -q`: 2321 passed, 14 skipped, 85 deselected in 1058 s. D-318 then removed the usage guard's 44 tests, so the next full run starts from 2277.
-- `pytest -q -m docker`: 85 passed in 312 s (E1-3a's step 10). Node: 139 of 139.
-- pyright and ruff: 0. db/invariants.sql on orch: 0 rows.
+Last full results (2026-12-24, slice C-3 at its close, Python 3.13.5, PostgreSQL 16.16):
+- `pytest -q`: 2464 passed, 14 skipped, 86 deselected in 1133 s.
+- `pytest -q -m docker`: 86 passed in 335 s. Node: 207 of 207.
+- pyright and ruff: 0. db/invariants.sql on C-3's test database of 210 real jobs: 0 rows.
+- A clean checkout: reset_db.ps1, the server and smoke.py, every step passed.
 
 ## Build order
 
 D-316, the owner's order of 2026-12-11. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-3 (next): the admin console, the job log, each role on its own page.
-2. C-1a, C-1c, E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
+1. C-3 (built, to be merged): the admin console, the job log, each role on its own page.
+2. C-1a (next), C-1c, E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
 3. X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2.
 4. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.
 
-- The owner's amendments of 2026-12-23 (the end of docs/plans/C-3.md) propose I-1, interactive Runs, after C-2 and before N-1; C-3's step 0 logs them.
+- I-1, interactive Runs (proposal, D-336), after C-2 and before N-1.
 - E1-3b (the ML image, python_ml's zip, the GPU) comes after the in-semester review, with its own plan (D-262).
 - After Q-3: the end-semester review, then L-1 to L-3 and B-1 to B-6.

@@ -176,3 +176,10 @@ backend-design:security-reviewer on Opus, read only. No blocking finding: no way
 - Run: test_api_errors, test_peak, test_job_log and tests/web 190 passed; Node 207 of 207; ruff 0, pyright 0.
 - In Edge, on the fixed code: after Log out the token is gone at once while the page still waits, no file arrives and a plain export is saved; the page says a too long address in words; each role lands on its own page; the console shows only the deliberate 400.
 - An automatic check of commit a5ab44a found one more (medium): finding 6's fix covered a timeout and not a flood, whose kill ends GNU time too, so a program that wrote its own number and then flooded had it stored as measured. Adopted: seen in a real container (100 MiB stored for `cat /dev/zero`) and fixed in DockerRunner.exec for both kills, which covers cases.json as well (D-343). 3 tests with the docker stand-in and 1 with real containers, all seen failing first. The full suite had just started and was started again after it.
+
+## Step 11, the closing checks (2026-12-24), on commit 11a2e2c
+
+- `pytest -q`: 2464 passed, 14 skipped, 86 deselected in 1133 s (before the slice: 2277 passed, 14 skipped). `pytest -q -m docker`: 86 passed, 2478 deselected in 335 s, no container left. Node 207 of 207 (before: 139). ruff 0; pyright 0, the hooks included.
+- db/invariants.sql on orch_c3 with its 210 real jobs, all released: 0 rows in both queries; on orch_clean after the smoke run: 0 rows.
+- A clean checkout (a local clone of the branch, its own database orch_clean and its own DATA_DIR): reset_db.ps1 rebuilt the database, app.main started on Docker, scripts/smoke.py passed its five steps, the six pages were served; as faculty the log lists the smoke's job with its peak (2 of 256 MiB), a student gets 403 for every job and for the CSV and 404 for another's job. CAPACITY_PROFILE=host is for Linux only: on Windows reset_db.ps1 stops with it and says so, so the default s0 was used.
+- Cleaned up: both servers stopped, orch_c3 and orch_clean dropped; orch (1 job) and ./data untouched. The scratch files stay in the session's temporary folder.
