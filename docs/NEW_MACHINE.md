@@ -54,6 +54,11 @@ Success: `Database orch rebuilt from db\roles.sql, db\schema.sql and db\seed.sql
 `Data folders ready under <DATA_DIR>, with the problems of seed_data\problems.`, then the capacity rows written. On
 Docker the server replaces those rows from docker info at each start (step 7).
 
+A database made before slice C-3 (2026-12-24) must be rebuilt once with the same two commands: it lacks the columns for
+a job's language and its peak memory. Until then the server refuses to start, and server.log's schema_mismatch line ends
+with `rebuild it with scripts/reset_db`. The rebuild deletes every account and every job: make the demo students of
+docs/DEMO.md again afterwards.
+
 ## 5. The tests on Docker
 
     .venv\Scripts\pytest -q -m docker

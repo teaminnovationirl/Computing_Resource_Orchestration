@@ -1,11 +1,11 @@
 // The one element builder (D-292): every text reaches the page as a text node or through textContent, never as
 // markup; attr() sets only the attributes named here, none of which loads, opens or runs anything (D-310), and a link
-// goes only to a path of this site.
+// goes only to a path of this site, saveFile()'s own aside.
 
 const PROPS = new Set(['id', 'type', 'name', 'value', 'hidden', 'disabled', 'checked', 'autocomplete', 'placeholder',
   'rows', 'cols', 'spellcheck', 'required', 'tabIndex', 'title', 'colSpan', 'scope', 'wrap', 'maxLength', 'inputMode']);
 const ATTRS = /^(aria-[a-z]+|data-[a-z-]+|role|novalidate|autocapitalize)$/;
-const SITE_PATH = /^\/(?!\/)[A-Za-z0-9._~/?=&%-]*$/;
+const SITE_PATH = /^\/(?!\/)[A-Za-z0-9._~/?=&%+*-]*$/;  // + and *: URLSearchParams writes them so
 
 export function attr(node, name, value) {
   if (!ATTRS.test(name)) throw new Error(`refused attribute ${name}`);

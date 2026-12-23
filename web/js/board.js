@@ -63,16 +63,16 @@ export function board(page, { title, console: full = false }) {
   const workerSummary = el('p', { id: 'worker-summary', class: 'summary' });
   const queue = el('section', { class: 'queue', aria: { labelledby: 'queue-title' } },
     el('h2', { id: 'queue-title' }, 'Queue'), queueSummary,
-    table('queue-rows', 'Queue', [['Position', 'num'], ['Job', 'num'], ['User'], ['Need class', 'num'],
+    table('queue-rows', 'Queue table', [['Position', 'num'], ['Job', 'num'], ['User'], ['Need class', 'num'],
       ['Waiting', 'num'], ['CPU (millicores)', 'num'], ['RAM (MiB)', 'num']]));
   const running = el('section', { class: 'running', aria: { labelledby: 'running-title' } },
     el('h2', { id: 'running-title' }, 'Running jobs'), runningSummary,
-    table('running-rows', 'Running jobs', full ? [['Job', 'num'], ['Student'], ['Kind'], ['Language'],
+    table('running-rows', 'Running jobs table', full ? [['Job', 'num'], ['Student'], ['Kind'], ['Language'],
       ['CPU (millicores)', 'num'], ['Memory (MiB)', 'num'], ['GPU memory (MiB)', 'num'], ['Running for', 'num']]
       : [['Job', 'num'], ['User'], ['Type'], ['State'], ['Submitted']]));
   const workers = full && el('section', { class: 'workers', aria: { labelledby: 'workers-title' } },
     el('h2', { id: 'workers-title' }, 'Workers'), workerSummary,
-    table('worker-rows', 'Workers', [['Job', 'num'], ['Attempt', 'num'], ['Status'], ['Last heartbeat']]));
+    table('worker-rows', 'Workers table', [['Job', 'num'], ['Attempt', 'num'], ['Status'], ['Last heartbeat']]));
   append(main, el('h1', {}, title),
     append(el('div', { class: full ? 'monitor console' : 'monitor' },
       el('section', { class: 'capacity', aria: { labelledby: 'capacity-title' } },

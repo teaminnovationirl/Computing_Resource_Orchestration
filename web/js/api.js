@@ -70,10 +70,13 @@ export function api(path, options = {}) {
 }
 
 // One file: the answer to GET path saved whole as name, data null; any other answer, and one that broke off, saves
-// nothing and comes back as api()'s. The token goes in the header as always, never in a link's address (D-326).
+// nothing and comes back as api()'s. The token goes in the header as always, never in a link's address (D-326). A file
+// that arrives once the login that asked for it has ended is not saved, and is a 401 like any other: the PCs are shared.
 export async function download(path, name) {
+  const asker = token();
   const done = await request(path, { file: true });
   if (done.file === undefined) return done;
+  if (token() !== asker) return { status: 401, data: null, retryAfterS: null };
   runtime.setTimeout(saveFile(done.file, name), SAVED_S * 1000);
   return { status: done.status, data: null, retryAfterS: done.retryAfterS };
 }

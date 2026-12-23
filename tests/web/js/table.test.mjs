@@ -27,6 +27,14 @@ test('a table is a labelled region that takes the focus, with a header for each 
     [['Job', 'col', 'num'], ['Student', 'col', '']]);
 });
 
+test('its parts keep their roles when a narrow screen lays them out as blocks', () => {
+  const { wrap, body } = drawn(JOB(7));
+  const roles = (tag) => [...new Set(tagged(wrap, tag).map((node) => node.getAttribute('role')))];
+  assert.deepEqual(['table', 'thead', 'tbody', 'tr', 'th', 'td'].map((tag) => roles(tag).join()),
+    ['table', 'rowgroup', 'rowgroup', 'row', 'columnheader', 'cell']);
+  assert.equal(body.children.length, 1);
+});
+
 test('a cell is a text or a link, with its class and its label', () => {
   const { body, links } = drawn(JOB(7, '<b>u</b>'));
   const [job, student] = body.children[0].children;
@@ -37,7 +45,7 @@ test('a cell is a text or a link, with its class and its label', () => {
 });
 
 test('a row that stays keeps its focused link, wherever the others go', () => {
-  const { env, body, links, texts } = drawn(JOB(3), JOB(2), JOB(1));
+  const { env, wrap, body, links, texts } = drawn(JOB(3), JOB(2), JOB(1));
   const link = links()[1];
   link.focus();
   for (const jobs of [[JOB(3), JOB(2, 'u2'), JOB(1)], [JOB(4), JOB(3), JOB(2)], [JOB(2), JOB(5)], [JOB(5), JOB(4), JOB(2)]]) {
@@ -46,7 +54,7 @@ test('a row that stays keeps its focused link, wherever the others go', () => {
     assert.equal(env.document.activeElement === link, true, texts().join());
   }
   drawRows(body, [JOB(5)], keyOf, cellsOf);
-  assert.equal(env.document.activeElement === null, true);  // its job is gone, and so is the focus
+  assert.equal(env.document.activeElement === wrap, true);  // its job is gone: the table takes the focus, not the page
 });
 
 test('drawing never takes the focus from elsewhere', () => {

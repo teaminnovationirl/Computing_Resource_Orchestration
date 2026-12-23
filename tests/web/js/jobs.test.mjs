@@ -207,6 +207,13 @@ test('Older jobs keeps the filters and goes on after the last job shown', async 
   assert.equal(link(none, 'Newest jobs'), '/jobs.html');
 });
 
+test('an address with a space or a sign in a value still gets its links and its focus', async () => {
+  const link = (env, words) => findAll(env.document.body, (n) => n.tagName === 'A' && n.textContent === words)[0]?.href;
+  const env = await log('?problem_id=+12&user_id=a*b', { reply: [200, page50(180)] });
+  assert.equal(link(env, 'Older jobs'), '/jobs.html?user_id=a*b&problem_id=+12&before=131');
+  assert.equal(focused(env), 'results-title');
+});
+
 test('an empty list says what to do', async () => {
   await log('?user_id=01fe24bcs901', { reply: [200, []] });
   assert.equal(heading(), 'No job matches these filters');

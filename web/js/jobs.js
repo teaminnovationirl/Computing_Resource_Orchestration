@@ -1,8 +1,8 @@
 // The job log for faculty and administrators (C-3; D-320, D-324 to D-329): every job, newest first, 50 a page, read
 // when the page opens and never by itself (D-327). The address holds the filters: it fills the form and becomes the
-// request, so Back, a reload and a kept link give the same list. A filter that cannot be read is said beside its field
-// and nothing is asked, since a dropped one would give a wider list; the server refuses the rest by name. From and To
-// are whole days of the browser's zone. The export has the filters of the list shown, whatever the form says since.
+// request, so Back, a reload and a kept link give the same list (in a tab that is logged in: the login page opens the
+// role's own page, D-294). A filter that cannot be read is said beside its field and nothing is asked, since a dropped
+// one would give a wider list; the server refuses the rest by name. From and To are whole days of the browser's zone. The export has the filters of the list shown, whatever the form says since.
 import { api, download, runtime } from './api.js';
 import { append, attr, el, setText } from './dom.js';
 import { STAFF, startPage } from './page.js';
@@ -90,7 +90,7 @@ export async function start() {
   const title = el('h2', { id: 'results-title', tabIndex: -1 }, 'Reading the log');
   const summary = el('p', { id: 'results-summary', class: 'summary' });
   const save = el('button', { type: 'button', id: 'export', class: 'quiet', hidden: true }, 'Export CSV');
-  const wrap = table('job-rows', 'Jobs', HEADS);
+  const wrap = table('job-rows', 'Jobs table', HEADS);
   wrap.classList.add('log');
   const more = el('p', { id: 'more', class: 'actions' });
   main.append(el('h1', {}, 'Job log'), form, el('section', { class: 'results', aria: { labelledby: 'results-title' } },

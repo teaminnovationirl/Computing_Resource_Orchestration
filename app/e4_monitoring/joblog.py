@@ -29,6 +29,7 @@ from app.e4_monitoring.auth import STAFF
 
 MAX_ID: Final = 2**63 - 1            # bigint: a larger id is a 400, never a database error
 _USER_ID: Final = re.compile(r"[A-Za-z0-9._-]{3,32}")  # users.user_id's CHECK
+_DIGITS: Final = re.compile(r"[0-9]{1,19}")  # MAX_ID's length
 _DATED: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]")
 Shown = Literal["queued", "running", "completed", "failed", "cancelled"]
 EXPORT_MAX: Final = 10_000           # jobs in one file: one more is refused, never cut (D-323)
@@ -42,7 +43,8 @@ _BREAKS: Final = dict.fromkeys([*range(32), *range(127, 160), 0x2028, 0x2029], "
 # a cell where the list separator is one. Spaces, quotes and characters that show nothing do not hide it. Possessive,
 # so the text is read once.
 _HIDDEN: Final = ("\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
-                  "\ufe00-\ufe0f\ufeff\uffa0")
+                  "\u2800\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+                  "\U000e0000-\U000e0fff")
 _SIGNS: Final = "=+\\-@\uff1d\uff0b\uff0d\uff20\ufe66\ufe62\ufe63\ufe6b"
 _FORMULA: Final = re.compile(f"(^|;)([\\s\"{_HIDDEN}]*+)([{_SIGNS}])")
 
@@ -50,6 +52,13 @@ _FORMULA: Final = re.compile(f"(^|;)([\\s\"{_HIDDEN}]*+)([{_SIGNS}])")
 def _user_id(value: str) -> str:
     if _USER_ID.fullmatch(value) is None:
         raise PydanticCustomError("user_id", "must be 3 to 32 letters, digits, dots, hyphens or underscores")
+    return value
+
+
+def _digits(value: object) -> object:
+    """A number in a query string is digits alone: 1_2, +12 and 12.0 would be read as another number than was typed."""
+    if isinstance(value, str) and _DIGITS.fullmatch(value) is None:
+        raise PydanticCustomError("id", "must be a whole number, in digits")
     return value
 
 
@@ -69,6 +78,7 @@ def _utc(value: datetime) -> datetime:
         raise PydanticCustomError("time", "is not a time") from None
 
 
+Id = Annotated[int, BeforeValidator(_digits), Field(ge=1, le=MAX_ID)]
 When = Annotated[AwareDatetime, BeforeValidator(_dated), AfterValidator(_utc)]
 
 
@@ -77,7 +87,7 @@ class JobFilter(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     user_id: Annotated[str, AfterValidator(_user_id)] | None = None
     language: Language | None = None
-    problem_id: Annotated[int, Field(ge=1, le=MAX_ID)] | None = None
+    problem_id: Id | None = None
     state: Shown | None = None
     since: When | None = None   # included
     until: When | None = None   # not included
@@ -86,7 +96,7 @@ class JobFilter(BaseModel):
 class JobPage(JobFilter):
     """GET /api/jobs: whose jobs, and the page before a job_id."""
     owner: Literal["me", "all"] = "me"
-    before: Annotated[int, Field(ge=1, le=MAX_ID)] = MAX_ID
+    before: Id = MAX_ID
 
 
 # The last ending of a job that has ended, and the latest attempt of a job that has started: a job that waits again after

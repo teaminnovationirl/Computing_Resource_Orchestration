@@ -281,15 +281,28 @@ def test_on_a_phone_the_history_has_its_reason_under_the_state():
 def test_a_table_wider_than_its_place_shows_there_is_more():
     """Catches a table cut at the edge with no sign of it (the owner's look, C-3). A mark stands at each edge of the
     region (scroll) under a cover that moves with the table (local), so an edge is marked only while more lies past it;
-    a cell with a background would hide both."""
+    a cell with a background would hide both. The marks stand two pixels inside their covers: with the same edge, a screen
+    at 125 % or a phone showed a hairline of the mark beside the cover (seen in Edge)."""
     rules = {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
     wrap = rules[".table-wrap"]
     assert wrap["overflow-x"] == "auto"
     assert [part.strip() for part in wrap["background-attachment"].split(",")] == ["local", "local", "scroll", "scroll"]
-    assert [part.strip() for part in wrap["background-position"].split(",")] == ["left", "right", "left", "right"]
+    assert [part.strip() for part in wrap["background-position"].split(",")] == ["left", "right", "left 2px top",
+                                                                                  "right 2px top"]
     painted = [selector for selector, rule in rules.items() if re.search(r"(^|[\s,])(table|thead|tbody|tr|th|td)$", selector)
                and {"background", "background-color"} & set(rule)]
     assert painted == []
+
+
+def test_a_link_in_a_table_keeps_its_whole_focus_ring():
+    """Catches a ring cut at the edge of a region that scrolls (review 2, C-3): the region has room for it at both
+    sides, and gives the room back in its margins, so that the table stands where it stood."""
+    rules = {selector.strip(): declarations(body) for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
+    ring = rules[":focus-visible"]
+    needed = int(ring["outline"].split("px")[0]) + int(ring["outline-offset"].removesuffix("px"))
+    room = rules[".table-wrap"]["padding-inline"]
+    assert int(room.removesuffix("px")) >= needed
+    assert rules[".table-wrap"]["margin-inline"] == f"-{room}"
 
 
 def test_the_page_knows_a_time_limit_by_the_judges_own_words():

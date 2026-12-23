@@ -228,7 +228,7 @@ textarea { resize: vertical; }
   background: var(--paper);
   overflow: hidden;
 }
-.bar::after {           /* a tick every 1,000 millicores or 1,024 MiB: --tick, set by system.js through the CSSOM */
+.bar::after {           /* a tick every 1,000 millicores or 1,024 MiB: --tick, set by board.js through the CSSOM */
   content: "";
   position: absolute;
   inset: 0;
@@ -262,11 +262,13 @@ textarea { resize: vertical; }
 .table-wrap {
   overflow-x: auto;
   margin-bottom: 1.5rem;
+  margin-inline: -6px;           /* room for a link's focus ring, which the region would cut */
+  padding-inline: 6px;
   background-image:
     linear-gradient(to right, var(--paper) 60%, transparent), linear-gradient(to left, var(--paper) 60%, transparent),
     linear-gradient(to right, var(--ink) 3px, rgb(23 32 42 / 0.28) 3px, transparent),
     linear-gradient(to left, var(--ink) 3px, rgb(23 32 42 / 0.28) 3px, transparent);
-  background-position: left, right, left, right;
+  background-position: left, right, left 2px top, right 2px top;   /* the marks two pixels inside, or a hairline shows */
   background-size: 2.5rem 100%, 2.5rem 100%, 1.25rem 100%, 1.25rem 100%;
   background-repeat: no-repeat;
   background-attachment: local, local, scroll, scroll;
@@ -353,7 +355,13 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
   .log .memory { margin-top: 0.3rem; }
   .log .memory::before { content: none; }
   .history table, .history thead, .history tbody { display: block; }   /* a job's history: the reason under its state */
-  .history tr { display: grid; grid-template-columns: 7.25rem 5.5rem minmax(0, 1fr); gap: 0 0.75rem; padding: 0.45rem 0; border-bottom: 1px solid var(--line); }
+  .history tr {
+    display: grid;
+    grid-template-columns: 7.25rem 5.5rem minmax(0, 1fr);
+    gap: 0 0.75rem;
+    padding: 0.45rem 0;
+    border-bottom: 1px solid var(--line);
+  }
   .history thead tr { border-bottom: 2px solid var(--ink); }
   .history th, .history td { padding: 0; border: 0; white-space: normal; }
   .history .reason { grid-column: 2 / -1; min-width: 0; color: var(--ink-2); }

@@ -118,3 +118,34 @@ A throwaway database orch_c3 and a scratch DATA_DIR, the server with CAPACITY_PR
 - D-340: the titles of full and later pages, the reason under the state on a phone, a mark at the edge of every table that scrolls sideways, "released" explained, "at least" before a peak when a case timed out. The last page, which is seldom full, says "older" too.
 - Tests, seen failing first: 5 in Node (3 new; 2 changed because the words they pinned changed: a page after the first, and the peak and state of a job with a timed-out case) and 2 that pin what must not change; 3 in tests/web/test_pages.py (the phone's history, the mark, the judge's words for a time limit). In Edge, 10 checks: 7 failed before, none after; the mark is read from the pixels, at the start, part way and at the end of a table.
 - Run: Node 202 of 202, tests/web 39 passed; ruff 0, pyright 0.
+
+## Step 10, review 2: the whole branch, commit 8a27145 (2026-12-24)
+
+pr-review-toolkit:code-reviewer on Opus, read only, its probes on a copy. Nothing critical or important. Clean in all nine areas asked: markup and links, the token in the download, the CSV guard, the roles, the focus, the monitor against main's line by line, review 1's fixes, the five cases of the review focus, the server.
+
+| # | Finding, with its confidence | Judged | Status |
+| --- | --- | --- | --- |
+| 1 | 95, low: an address with a space in the problem number (`?problem_id=+12`) throws at the Older jobs link, after the rows | adopted: `+` and `*` are safe in a path of this site | fixed |
+| 2 | 85, low: `1_2`, `+12`, `12.0` and ` 12` are read as numbers, so a mistyped problem lists another one's jobs | adopted: breaks D-324; digits only | fixed |
+| 3 | 60, low: an export answered after Log out was pressed is still saved | adopted: the PCs are shared | fixed |
+| 4 | 75, low: when the job of a focused link ends, the focus falls to the page's body | adopted: the table's region takes it; one pinned assertion changes | fixed |
+| 5 | 55: a Run of several inputs with one timed out still shows an exact peak | a note for C-2: no page sends several inputs yet, and the list has nothing to tell it by. The Submit whose verdict is a wrong answer follows D-340's words | step 11 |
+| 6 | 30: a job lost, requeued, then cancelled from allocated before its new attempt was written shows the lost one | rejected: it needs a crash in that moment with the retries used up | closed |
+| 7 | 60: a kept link works only in a tab that is logged in | adapted: the comment says so; returning after the login is a note for C-2 | fixed |
+| 8 | 60: a section and the table's region in it have the same name, read twice | adopted: the region is "Queue table" and so on | fixed |
+| 9 | 45: the focus ring of a link at a table's left edge is cut | adopted | fixed |
+| 10 | 40: older Safari drops a table's meaning once CSS lays it out as blocks | adopted: explicit roles in table.js, since phones open these pages | fixed |
+| 11 | 50: the scroll marks vanish in Windows' high contrast mode | rejected: no table scrolls sideways at a desktop's width | closed |
+| 12 | 70: with 51 to 100 jobs running the monitor shows 50 | rejected: the plan's three reads; the words say there may be more | closed |
+| 13 | 80 (no way to use it known): the CSV guard's characters that show nothing are not all of them | adopted: six more ranges | fixed |
+| 14 | 85: "Apply waits for its answer" checks a property nothing sets any more | adopted | fixed |
+| 15 | 80: "the list is one statement" would miss a read of attempts per row | adopted | fixed |
+| 16 | 95: two comments that are not true (app.css, dom.js) | adopted | fixed |
+| 17 | 70: about 40 lines under web/ and tests/web over 120 characters | adapted: no rule asks for it; the two longest are wrapped | fixed |
+| 18 | 40: `job.html?id=1&id=2` shows job 1 | rejected: the page's title names the job shown | closed |
+
+- Fixes, each test seen failing first: 6 in Node, 9 in pytest. Changed on purpose: the regions' names in two tests (finding 8) and where the focus goes when a row leaves (finding 4). The tests of findings 14 and 15 passed at once, so a bug was planted for each and caught: Apply left aria-disabled, and a read of the history per row.
+- Finding 9's first fix, a ring drawn inward, crowded the job's number: the region now has 6 px of room for it instead.
+- Seen in a close picture while checking it: a hairline of the scroll mark beside its cover where nothing scrolls, on 14 of 20 pages at the densities of phones and of laptops at 125 and 150 %, none at 100 %, which is why the first check passed. The marks now stand two pixels inside their covers: 0 of 20.
+- In Edge: the log on a phone is one table with 51 rows and 600 cells to a screen reader; a job that ends hands its link's focus to the table; Log out during an export saves no file; the earlier page checks again, all passed.
+- Run: test_job_log, test_api_errors and tests/web 168 passed, then tests/web 40; Node 205 of 205; ruff 0, pyright 0.

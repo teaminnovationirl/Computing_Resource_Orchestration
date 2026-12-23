@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import io
 import itertools
+import re
 import sys
 import threading
 from collections.abc import Sequence
@@ -180,7 +181,9 @@ def test_pages_of_a_filtered_list_repeat_and_skip_nothing(client, people):
     ("since=0", "since"), ("since=-1", "since"), ("since=1786406400.5", "since"), ("until=20261211", "until"),
     ("since=2026-12-11T05:30:00%2B05:30", None), ("since=2026-12-11%2000:00:00Z", None),
     ("state=failed&state=cancelled", "state"), ("owner=me&owner=all", "owner"), ("before=9&language=c&before=9", "before"),
-    ("query=1", "query"), ("body=1", "body"), ("path=1", "path"),
+    ("problem_id=1_2", "problem_id"), ("problem_id=%2B12", "problem_id"), ("problem_id=12.0", "problem_id"),
+    ("problem_id=+12", "problem_id"), ("problem_id=12%0A", "problem_id"), ("problem_id=%D9%A1%D9%A2", "problem_id"),
+    ("before=1_000", "before"), ("problem_id=012", None), ("query=1", "query"), ("body=1", "body"), ("path=1", "path"),
 ])
 def test_an_unknown_or_malformed_parameter_is_a_400_that_names_it(client, people, query: str, field: str | None):
     """D-324: a mistyped filter must never give a wider list. The zone +23:59 is a time (None: it is served), which
@@ -394,8 +397,7 @@ def test_the_list_is_one_statement(client, people, monkeypatch):
     token = session_for(people[0])
     ran = counted_statements(monkeypatch)
     assert len(ids(client, token)) == 5
-    assert len([query for query in ran if "FROM jobs" in query]) == 1 and not [q for q in ran if "FROM attempts a" in q
-                                                                               and "FROM jobs" not in q]
+    assert len([query for query in ran if re.search("jobs|attempts|job_state_history|problems", query)]) == 1
 
 
 # ---- the paths (D-332, D-337): what a page costs, and that a kept index can serve it --------------------------------
@@ -488,12 +490,14 @@ def test_a_rare_ending_can_be_read_through_history_ended_idx(db, state: str):
 INDIA = timezone(timedelta(hours=5, minutes=30))
 SIGNS = "=+-@\uff1d\uff0b\uff0d\uff20\ufe66\ufe62\ufe63\ufe6b"  # and their full-width and small forms
 HIDDEN = " \t\r\n\xa0\u200b\u2028\ufeff\u00ad\u034f\u061c\u115f\u180e\u3164\ufe0f"  # nothing, or a space, on the screen
+HIDDEN += "\u2800\ufff9\U00013430\U0001bca0\U0001d173\U000e0001\U000e0100"
 HOSTILE = [
     "=1+1", "+1+1", "-1+1", "@SUM(A1:A9)", "=cmd|' /C calc'!A0", "  =1+1", "\t=1+1", "\r=1+1", "\n=1+1",
     "Sum;=1+1", "Sum; +1", "Sum;;-1;@x", '"=1+1"', 'Sum;"=1+1"', 'Sum;""=1+1', "\uff1d1+1", "Sum;\uff20x",
     '=HYPERLINK("http://x/?"&A1,"y")', "a,=1+1", "a\r\n=1+1", "\x00=1", "\u2028=1", "\u200b=1", "Sum;\ufeff=1", "\xa0=1",
     "\x85=1+1", "';=1", "<img src=x onerror=alert(1)>;=1", "\u00ad=1+1", "\u034f=1", "\u061c-1", "\u115f=1", "\u180e=1",
     "\u3164=1", "Sum;\ufe0f@x", "\ufe661+1", "Sum;\ufe621", "\ufe631", "\ufe6bx",
+    "\u2800=1", "\ufff9=1", "Sum;\U00013430+1", "\U0001bca0=1", "\U0001d173=1", "\U000e0001=1", "\U000e0100@x",
 ]
 
 
@@ -626,7 +630,7 @@ def test_ten_thousand_jobs_pass_and_one_more_is_refused(client, db, people, monk
     assert joblog.EXPORT_MAX == 10_000
     reply = client.get("/api/jobs.csv", headers=bearer(token))
     assert (reply.status_code, len(rows_of(reply.content))) == (200, 10_001)
-    assert len([query for query in ran if "FROM jobs" in query or "FROM attempts" in query]) == 1
+    assert len([query for query in ran if re.search("jobs|attempts|job_state_history|problems", query)]) == 1
     extra = store(people[0])
     refused = client.get("/api/jobs.csv", headers=bearer(token))
     assert (refused.status_code, refused.json()) == (400, {"error": joblog.TOO_MANY})

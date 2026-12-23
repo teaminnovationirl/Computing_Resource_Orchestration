@@ -512,7 +512,10 @@ test('Apply waits for its answer: one PUT for two presses, and its words when no
   puts[0].fail();
   await flush();
   assert.match(says(), /did not answer\. Press Apply again/);
-  assert.equal(byId('apply').disabled, false);
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'false');
+  byId('apply').click();
+  await flush();
+  assert.equal(env.server.sent('PUT /api/admin/policy').length, 2);  // and it works again
 });
 
 test('Apply keeps the focus while it waits, and says that it does', async () => {
@@ -532,7 +535,7 @@ test('Apply keeps the focus while it waits, and says that it does', async () => 
 test("the monitor's tables are regions of their own that take the focus", async () => {
   await monitor('student');
   assert.deepEqual(findAll(document.body, (node) => node.getAttribute('role') === 'region')
-    .map((node) => [node.getAttribute('aria-label'), node.tabIndex]), [['Queue', 0], ['Running jobs', 0]]);
+    .map((node) => [node.getAttribute('aria-label'), node.tabIndex]), [['Queue table', 0], ['Running jobs table', 0]]);
 });
 
 test('the running table: type, state, time submitted and count; the words when nothing waits or runs', async () => {

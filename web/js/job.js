@@ -46,7 +46,7 @@ export async function start() {
 }
 
 function draw(main, id, job) {
-  const past = table('history-rows', 'History', [['Time'], ['State'], ['Engine'], ['Reason', 'reason']]);
+  const past = table('history-rows', 'History table', [['Time'], ['State'], ['Engine'], ['Reason', 'reason']]);
   past.classList.add('history');
   const attempts = Array.isArray(job.attempts) ? job.attempts : [];
   const history = Array.isArray(job.history) ? job.history : [];
@@ -68,7 +68,8 @@ function draw(main, id, job) {
       ['Kind', named(KINDS, job.type_code)], ['Language', named(LANGUAGES, job.language)],
       ['Problem', Number.isSafeInteger(job.problem_id)
         ? el('a', { href: `/jobs.html?problem_id=${job.problem_id}` }, problem) : problem],
-      ['State', job.state === 'released' ? 'released (its resources are returned)' : String(job.state)], ['Submitted', moment(job.submitted_at)], ['Booked', booked.join(', ')],
+      ['State', job.state === 'released' ? 'released (its resources are returned)' : String(job.state)],
+      ['Submitted', moment(job.submitted_at)], ['Booked', booked.join(', ')],
       ['Time limit', waited(job.time_limit_s)], ['Need class', number(job.need_class)], ['Retries', number(job.retry_count)]]),
     el('section', { aria: { labelledby: 'history-title' } }, el('h2', { id: 'history-title' }, 'History'), past),
     el('section', { id: 'attempts', aria: { labelledby: 'attempts-title' } },

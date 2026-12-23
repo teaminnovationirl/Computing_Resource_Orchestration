@@ -1,24 +1,26 @@
 // Tables (C-3): each in a region of its own that takes the focus, so a wide one scrolls there, by keyboard too, and
-// never the page. drawRows() keeps a row whose key stays: a refresh leaves a focused link and a selected text alone.
+// never the page. The roles are written out, since a browser may drop a table's own once CSS lays it out as blocks.
+// drawRows() keeps a row whose key stays: a refresh leaves a focused link and a selected text alone.
 // jobCell() is a job's number as a link to its page, gauge() the memory it used of what it booked (D-329).
 import { attr, el, setHref, setText } from './dom.js';
 import { number } from './words.js';
 
-// heads: [text, class] of each column; the rows go in the tbody with this id.
+// label: the region's name, not its section's, which would be read twice. heads: [text, class] of each column; the rows
+// go in the tbody with this id.
 export function table(id, label, heads) {
-  return el('div', { class: 'table-wrap', role: 'region', tabIndex: 0, aria: { label } }, el('table', {},
-    el('thead', {}, el('tr', {}, ...heads.map(([head, kind]) => el('th', { scope: 'col', class: kind ?? '' }, head)))),
-    el('tbody', { id })));
+  const head = heads.map(([text, kind]) => el('th', { role: 'columnheader', scope: 'col', class: kind ?? '' }, text));
+  return el('div', { class: 'table-wrap', role: 'region', tabIndex: 0, aria: { label } }, el('table', { role: 'table' },
+    el('thead', { role: 'rowgroup' }, el('tr', { role: 'row' }, ...head)), el('tbody', { id, role: 'rowgroup' })));
 }
 
 // One row an item, in the items' order. cellsOf(item) gives a text for each cell, or {text, class, label, href} (label
 // is the cell's heading where the row is shown as a block), or {node} for an element made anew each time.
 export function drawRows(body, items, keyOf, cellsOf) {
-  const held = document.activeElement;
+  const held = body.contains(document.activeElement) ? document.activeElement : null;
   const kept = new Map([...body.children].map((row) => [row.getAttribute('data-key'), row]));
   const rows = items.map((item) => {
     const key = String(keyOf(item));
-    const row = kept.get(key) ?? el('tr', { data: { key } });
+    const row = kept.get(key) ?? el('tr', { role: 'row', data: { key } });
     kept.delete(key);  // a key that comes twice gets a second row
     cellsOf(item).forEach((cell, n) => fill(row, n, typeof cell === 'object' && cell !== null ? cell : { text: cell }));
     return row;
@@ -28,14 +30,16 @@ export function drawRows(body, items, keyOf, cellsOf) {
   rows.forEach((row, n) => {
     if (body.children[n] !== row) body.insertBefore(row, body.children[n] ?? null);
   });
-  // A row that had to move took the focus of its link away with it
-  if (held !== null && held !== document.activeElement && body.contains(held)) held.focus({ preventScroll: true });
+  // A row that had to move took the focus of its link away with it; a row that is gone leaves it to the table's region
+  if (held !== null && held !== document.activeElement) {
+    (body.contains(held) ? held : body.parentNode.parentNode).focus({ preventScroll: true });
+  }
 }
 
 function fill(row, n, { text = '', class: name = '', label, href, node }) {
   let cell = row.children[n];
   if (cell === undefined) {
-    cell = el('td');
+    cell = el('td', { role: 'cell' });
     row.append(cell);
   }
   cell.className = name;

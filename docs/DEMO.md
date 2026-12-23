@@ -1,7 +1,11 @@
 # The review demo
 
-One student's Runs in the playground, the system monitor beside it, then a burst of Runs from a terminal that fills
-the CPU and queues the rest (D-302). Everything runs on Docker in real containers.
+One student's Runs in the playground, the administrator's console beside it, a burst of Runs from a terminal that fills
+the CPU and queues the rest (D-302), then the job log, where faculty find each of them again. Everything runs on Docker
+in real containers.
+
+After login each role lands on its own page: a student on the playground, faculty on the job log, an administrator on the
+console. The menu holds only the pages of that role; another page's address says whom it is for and reads nothing.
 
 ## Before (once)
 
@@ -51,15 +55,21 @@ status line says Live.
 - **HTML is text**: in Python, `print("<b>bold</b><script>alert(1)</script>")`. The output shows the tags as typed;
   nothing is bold and nothing runs.
 
-## Tab 2: the monitor
+## Tab 2: the console
 
 Open a second tab at http://127.0.0.1:8000/ and log in as ADM001 (password demo-admin). A tab is one login, so both
-tabs stay signed in side by side. The system monitor shows:
+tabs stay signed in side by side. The console opens and shows:
 
 - one bar each for CPU and memory: blue is in use, the amber hatching at the end is the reserve (10% of the total,
   never allocated), white is free, with the numbers beside each bar;
 - Admission: admitting or paused (with the reason), the policy, and the switch;
-- the queue in the order admission tries it, and the running jobs.
+- the running jobs in full: whose, which language, what each has booked and for how long it has run;
+- the workers: one for each running job with its last heartbeat, and those lost in the last hour;
+- the queue in the order admission tries it.
+
+A job's number opens its page: every state with its time, engine and reason, each attempt, its memory and its cases. The
+System monitor in the menu is the same board without the workers and the links; students see it too, without other
+students' names.
 
 ## The burst
 
@@ -69,14 +79,14 @@ In the second terminal:
 
 It prints how many Runs fit now and sends three times that many at once (on the laptop: `5 Runs fit now: sending
 15.`), one line a Run, then `15 of 15 Runs accepted.` Each Run sleeps 3 s and prints a line, in C, C++, Java and
-Python in turn; the laptop needs about 25 s for the 15. On the monitor:
+Python in turn; the laptop needs about 25 s for the 15. On the console:
 
 - the CPU bar fills until no further Run fits, and never enters the reserve: on the laptop five Runs of 1,000
   millicores hold 5,000 of the 5,400 that may be given, and the 400 left are too few for a sixth;
 - the Runs that do not fit wait in the queue, in order;
 - each release frees its share of the bar and admits the next Run in the queue.
 
-Before the next burst, wait until the monitor says both "No job is waiting" and "No job is running". When the queue
+Before the next burst, wait until the console says both "No job is waiting" and "No job is running". When the queue
 empties, the last Runs still hold the CPU: a burst sent then is smaller, and a student whose Run is still active gets
 a 409, reported and skipped.
 
@@ -85,15 +95,31 @@ with `students --count 60` and the same BURST_PASSWORD, then add `--students 60`
 
 ## The policy switch
 
-On the monitor, choose "By need class" under Policy and press Apply. The status line says `Policy set: by need
+On the console, choose "By need class" under Policy and press Apply. The status line says `Policy set: by need
 class.` and the admission line shows the new policy. Need class 1 belongs to the jobs of an open exam; outside a
 sitting every Run has the same need class, so a burst keeps its order under either policy. Switch back to "First
 come, first served" afterwards.
 
+## Tab 3: the job log
+
+Open a third tab at http://127.0.0.1:8000/ and log in as FAC001 (password demo-faculty). The job log opens with every
+job, newest first, 50 a page. It is read when it opens, not live: reload it to see new jobs.
+
+- **One student**: type 01FE24BCS901 in Student ID and press Show jobs. Only that student's jobs remain, the compile error
+  and the crash among them. The address holds the filters, so Back and a kept link give the same list.
+- **The memory gauge**: the outline is what the job booked, the blue what it used at its peak. The Run that asked for a
+  gigabyte says "reached its limit". A Submit with a case that timed out says "at least", since that case has no
+  measurement.
+- **Filters together**: language, problem, state and dates narrow the list further. A value that cannot be read is said
+  beside its field and nothing is listed.
+- **Export CSV** saves every job that matches, not only the page shown, at most 10,000. A title that starts like a formula
+  opens as text. A spreadsheet reads a student ID of digits alone as a number (0012345 becomes 12345, 24E001 becomes 24):
+  import that column as text.
+
 ## The status line
 
-- **Live**: the page has its live connection; states, capacity and the queue change as they happen. The monitor
-  also reads the queue and the running jobs every 5 s while it is visible (D-304).
+- **Live**: the page has its live connection; states, capacity and the queue change as they happen. The console and the
+  monitor also read the queue and the running jobs every 5 s while they are visible (D-304).
 - **Live updates lost. Trying again in N s.**: the connection dropped (the server restarted, or the network). The
   page reconnects by itself, waiting at most 8 s between tries, then reads everything again. Nothing is lost: while
   the network is down a Run keeps running on the server, and a server that stopped or crashed queues its running jobs

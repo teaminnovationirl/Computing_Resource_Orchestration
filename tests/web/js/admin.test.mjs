@@ -128,7 +128,7 @@ test('the console has the policy switch, the bars, and its queue last', async ()
   assert.deepEqual(tagged(document.body, 'h2').map((node) => node.textContent),
     ['Capacity', 'Admission', 'Running jobs', 'Workers', 'Queue']);
   assert.deepEqual(findAll(document.body, (node) => node.getAttribute('role') === 'region')
-    .map((node) => node.getAttribute('aria-label')), ['Running jobs', 'Workers', 'Queue']);
+    .map((node) => node.getAttribute('aria-label')), ['Running jobs table', 'Workers table', 'Queue table']);  // not their sections' names again
 });
 
 test('hostile texts are text, and a number that is none makes no link', async () => {

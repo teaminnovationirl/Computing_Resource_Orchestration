@@ -4,7 +4,7 @@
 // only, a file downloaded with the token in the header and saved only whole, and each role's landing page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { install, tagged } from './fakes.mjs';
+import { flush, install, tagged } from './fakes.mjs';
 import { api, download, dropToken, keepToken, landing, retryAfter, retryWaitMs, toLogin, token } from '../../../web/js/api.js';
 
 test('a request carries the token as a Bearer header and comes back as status, data and retryAfterS', async () => {
@@ -169,6 +169,20 @@ test('a download the server refuses, does not answer or breaks off saves nothing
     assert.deepEqual(await download('/api/jobs.csv', 'jobs.csv'), wanted);
     assert.equal(env.document.saved.length, 0);
     assert.deepEqual(env.location.visits, []);
+  }
+});
+
+test('a file that arrives after its login has ended is not saved', async () => {
+  for (const end of [dropToken, () => keepToken('of-the-next-user')]) {
+    const env = install({ path: '/jobs.html', token: 't' });
+    env.server.on('GET /api/jobs.csv', undefined);
+    const asked = download('/api/jobs.csv', 'jobs.csv');
+    await flush();
+    end();  // Log out was pressed while the file was being built
+    env.server.pending('GET /api/jobs.csv')[0].answer(200, 'job,student\r\n');
+    assert.deepEqual(await asked, { status: 401, data: null, retryAfterS: null });
+    assert.equal(env.document.saved.length, 0);
+    assert.equal(env.document.files.size, 0);
   }
 });
 
