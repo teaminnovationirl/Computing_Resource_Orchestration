@@ -102,3 +102,12 @@ def test_a_fifo_or_a_link_at_the_peak_path_gives_no_peak_and_no_hang(box: Box) -
     link = box.sh("rm -f /tmp/.orch-peak; ln -s /proc/self/status /tmp/.orch-peak", timeout_s=10)
     assert (link.result.exit_code, link.result.timed_out, link.result.peak_ram_mib) == (0, False, None)
     assert box.run("true").result.peak_ram_mib is not None  # the next command's prologue clears the path
+
+
+def test_a_number_the_program_wrote_before_it_was_killed_is_no_measured_peak(box: Box) -> None:
+    """D-342: the kill ends GNU time too, so nothing writes over the program's own number."""
+    forge = "rm -f /tmp/.orch-peak; echo 102400 >/tmp/.orch-peak; "
+    flood = box.sh(forge + "exec cat /dev/zero", timeout_s=60)
+    assert (flood.result.output_truncated, flood.result.timed_out, flood.result.peak_ram_mib) == (True, False, None)
+    late = box.sh(forge + "exec sleep 30", timeout_s=2)
+    assert (late.result.timed_out, late.result.peak_ram_mib) == (True, None)

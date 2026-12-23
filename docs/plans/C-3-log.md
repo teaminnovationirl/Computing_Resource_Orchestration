@@ -92,11 +92,11 @@ pr-review-toolkit:code-reviewer on Opus, read only. Clean: roles and scope, the 
 | 4 | 60: the one-export limit covers the building, not the sending | adapted: the comment says so; holding it while sending would let one slow reader block all | fixed |
 | 5 | 90 (15 that it can be used): the guard does not look behind U+00AD, U+034F, U+061C and others, nor know the small signs | adopted: two character classes | fixed |
 | 6 | 65: a repeated parameter is not refused, the last one wins | adopted: a filter given is dropped in silence, against D-324 | fixed |
-| 7 | 40: a spreadsheet reads an ID of digits, or 24E001, as a number | adapted: one line in docs/DEMO.md, no clean fix in CSV | step 11 |
+| 7 | 40: a spreadsheet reads an ID of digits, or 24E001, as a number | adapted: one line in docs/DEMO.md, no clean fix in CSV | done |
 | 8 | 90: an unknown parameter named query, path or body is reported as the field body | adopted | fixed |
 | 9 | 30: a job's detail is three reads, so it can disagree with itself once | rejected: older than the slice, a reload corrects it | closed |
 | 10 | 35: between a lost worker's failure and the requeue the job is listed as failed | rejected: it is failed then (D-320) | closed |
-| 11 | 20: a title stays visible in a student's own jobs after the problem becomes private | a note for E2-8: today only bank problems take a Submit | step 11 |
+| 11 | 20: a title stays visible in a student's own jobs after the problem becomes private | a note for E2-8: today only bank problems take a Submit | done |
 | 12 | 80: tests missing for 1, 2 and 6, for one statement at the cap, and for the detail's times, peak and end reason | adopted; the test comparing the words came with the pages | fixed |
 
 - Fixes, each test seen failing first: 16 in test_job_log.py, 1 in job.test.mjs and 1 in jobs.test.mjs. Finding 2 also changed job.js, whose state line named the lost attempt's ending, and finding 6 jobs.js, whose address can give a filter twice.
@@ -129,7 +129,7 @@ pr-review-toolkit:code-reviewer on Opus, read only, its probes on a copy. Nothin
 | 2 | 85, low: `1_2`, `+12`, `12.0` and ` 12` are read as numbers, so a mistyped problem lists another one's jobs | adopted: breaks D-324; digits only | fixed |
 | 3 | 60, low: an export answered after Log out was pressed is still saved | adopted: the PCs are shared | fixed |
 | 4 | 75, low: when the job of a focused link ends, the focus falls to the page's body | adopted: the table's region takes it; one pinned assertion changes | fixed |
-| 5 | 55: a Run of several inputs with one timed out still shows an exact peak | a note for C-2: no page sends several inputs yet, and the list has nothing to tell it by. The Submit whose verdict is a wrong answer follows D-340's words | step 11 |
+| 5 | 55: a Run of several inputs with one timed out still shows an exact peak | a note for C-2: no page sends several inputs yet, and the list has nothing to tell it by. The Submit whose verdict is a wrong answer follows D-340's words | done |
 | 6 | 30: a job lost, requeued, then cancelled from allocated before its new attempt was written shows the lost one | rejected: it needs a crash in that moment with the retries used up | closed |
 | 7 | 60: a kept link works only in a tab that is logged in | adapted: the comment says so; returning after the login is a note for C-2 | fixed |
 | 8 | 60: a section and the table's region in it have the same name, read twice | adopted: the region is "Queue table" and so on | fixed |
@@ -158,19 +158,21 @@ backend-design:security-reviewer on Opus, read only. No blocking finding: no way
 | --- | --- | --- | --- |
 | 1 | 85, low: Log out keeps the token until its answer (5 s at most), so an export that arrives in that window is still saved | adopted: review 2's fix 3 was incomplete | fixed |
 | 2 | 75, low to medium: a query string has no cap; 16,000 unknown names cost an error object each, on the event loop, before any login for a part of it | adopted: a gap in this slice's hostile input budget (D-156) | fixed |
-| 3 | 80, low: exports nobody reads stay in memory, 10 MB each, one more for each build | a note for C-1a, whose budget still names 3.9 MiB as the largest answer; a bound on the sending is the edge's to set | step 11 |
+| 3 | 80, low: exports nobody reads stay in memory, 10 MB each, one more for each build | a note for C-1a, whose budget still names 3.9 MiB as the largest answer; a bound on the sending is the edge's to set | done |
 | 4 | 70, low: one member of staff can hold the export place, or fill the log with small exports | rejected: staff only, each line names who, and the place is free after a second | closed |
 | 5 | 60, low: no rate on reads; the "completed" filter is linear when nothing completed | rejected: D-337 names it; ordinary data takes 45 ms at most | closed |
 | 6 | 75, informational: a program that writes its own number and then loops past its limit gets that number stored as measured | adopted: D-317 stores what was measured, and a run that timed out has nothing measured | fixed |
-| 7 | 60, low, older: a closed staff tab may come back with its login (Ctrl+Shift+T) | a line in DEMO.md, and a note for X-5: a shorter login for staff is the owner's to decide | step 11 |
-| 8 | 85, informational: student IDs and job numbers stay in the browser's history | adapted: the same line in DEMO.md | step 11 |
-| 9 | 80, informational: the exported file stays on the PC | adapted: the same line; the page stays as the owner approved it | step 11 |
+| 7 | 60, low, older: a closed staff tab may come back with its login (Ctrl+Shift+T) | a line in DEMO.md, and a note for X-5: a shorter login for staff is the owner's to decide | done |
+| 8 | 85, informational: student IDs and job numbers stay in the browser's history | adapted: the same line in DEMO.md | done |
+| 9 | 80, informational: the exported file stays on the PC | adapted: the same line; the page stays as the owner approved it | done |
 | 10 | 70, informational: an address can put its own words after "a filter the job log does not know" | rejected: text only, behind the page's own words, and it helps to see what was mistyped | closed |
 | 11 | 75, informational: only exports that succeed are logged; the pages of 50 are not | rejected: staff see every job (section 19) | closed |
 | 12 | 60, informational: the CHECK on the peak is weaker than D-317's rule | rejected: it is the approved plan's own constraint; E1's one UPDATE holds the rule and test_peak pins it | closed |
-| 13 | 90, low, older: every engine role can read the password and token hashes | a note for X-5; the grants are A-2's | step 11 |
+| 13 | 90, low, older: every engine role can read the password and token hashes | a note for X-5; the grants are A-2's | done |
 | 14 | 50, informational: a job's page receives the compile log and does not show it | rejected: C-2 shows it | closed |
 | 15 | 90, informational, older: no TLS on the LAN | known, X-5 | closed |
 
 - Fixes, each test seen failing first (D-342): 2 in Node (Log out while the file is being built, in both orders of the answers; the token gone at once), 3 in pytest (the query string's cap, counted by the requests that reach the app: 0 past it; the longest query the pages send; a peak read after a timeout). One more test pins that a read refused meanwhile opens the login once.
 - Run: test_api_errors, test_peak, test_job_log and tests/web 190 passed; Node 207 of 207; ruff 0, pyright 0.
+- In Edge, on the fixed code: after Log out the token is gone at once while the page still waits, no file arrives and a plain export is saved; the page says a too long address in words; each role lands on its own page; the console shows only the deliberate 400.
+- An automatic check of commit a5ab44a found one more (medium): finding 6's fix covered a timeout and not a flood, whose kill ends GNU time too, so a program that wrote its own number and then flooded had it stored as measured. Adopted: seen in a real container (100 MiB stored for `cat /dev/zero`) and fixed in DockerRunner.exec for both kills, which covers cases.json as well (D-343). 3 tests with the docker stand-in and 1 with real containers, all seen failing first. The full suite had just started and was started again after it.
