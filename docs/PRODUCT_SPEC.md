@@ -1148,7 +1148,7 @@ C-5a, C-5b, C-2, C-3.
 - A lab evaluation takes only private problems that no practice evaluation holds, and a problem of a lab evaluation
   whose cases are hidden joins no practice evaluation and not the bank (EV003, section 16); E1's publish_problems
   refuses it too. (owner decision for private problems only; the mechanism proposal)
-- Case files and run outputs are read under DATA_DIR with a byte cap, never through a link (SUMMARY's note on
+- Case files and run outputs are read under DATA_DIR with a byte cap, never through a link (docs/NOTES.md, the note on
   reading out/): a program that links its output file to a file under DATA_DIR/problems gets WA and shows nothing, on
   the judge's compare path and on every display, a regression test of E1-2 and E1-3. (proposal)
 
@@ -1226,7 +1226,7 @@ failure.
 | Input | Cap | Worst case at the cap | Bounded by | Slice | Tag |
 | --- | --- | --- | --- | --- | --- |
 | Run inputs | 5, each 1 MiB, spooled file parts | 5 MiB of disk; 5 execs; 5 host compares of at most OUTPUT_CAP_BYTES; removed after the COMMIT that ends the Run, so at most 5 MiB live a student (10 MiB while a released Run waits for its requeue) | the caps, checked before any work; linear | E2-7, E4-2+3, E1-2 | owner decision (5, the stdin cap, the removal, D-199); proposal (1 MiB) |
-| python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by X-7 | the cap before the parse; E4's bound on concurrent python_ml validations (SUMMARY, D-155); a child process with OS limits if X-7's measure exceeds the budget | X-7 (D-197), E4-2+3 | proposal |
+| python_ml import scan | the first 1 MiB of prog.py or of main.py, inflated at most 1 MiB + 1 | one ast tree of 1 MiB; CPU and memory measured by X-7 | the cap before the parse; E4's bound on concurrent python_ml validations (docs/NOTES.md, D-155); a child process with OS limits if X-7's measure exceeds the budget | X-7 (D-197), E4-2+3 | proposal |
 | python_ml archive | PYTHON_ML_UPLOAD_MAX_BYTES (1 GiB) | removed after the COMMIT that ends the job, so at most 1 GiB live a student (2 GiB while a released one waits for its requeue) | whoever ends the job: E2 (E2-7), E1-2, X-1 | E2-7, E1-2, X-1 | owner decision (D-199) |
 | Draft save | 64 KiB a file, 5 MiB a sitting, the evaluation's problems and languages only, one save per 5 s a student | 5 MiB a sitting; at most 13 KiB/s a student | caps and rate before the write; write and rename | E4-8 | proposal |
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
@@ -1275,7 +1275,7 @@ failure.
 | 14 | administrators run evaluation controls | plan 10.3: administrator 403 on lab sessions | administrators run every control; owning an evaluation stays faculty only (FA001) | E4-8 | owner decision |
 | 15 | exam admission | seed session 7 is an exam open from now minus 1 h to now plus 12 h, so exam admission would be live in every seeded test database and on every development server | exam admission needs a published evaluation; seed 7 is a draft that tests and the demo script publish | E2-8, E2-9 | proposal |
 | 16 | hidden cases shown after a bank Submit or a practice sitting | a problem reused from an unreleased lab evaluation would leak its cases | section 19's rules: a lab evaluation takes only private problems that no practice evaluation holds, and its problems stay out of practice evaluations and the bank while their cases are hidden | E2-8, E1-4 | owner decision |
-| 17 | joins inside the window, early ends, invariant 3 | none: every event and push goes through after_commit, and the monitor feed runs outside transactions and never calls E2 (SUMMARY, D-104, D-123) | stated as rules in sections 13 and 15 | E2-8, E4-8 | owner decision |
+| 17 | joins inside the window, early ends, invariant 3 | none: every event and push goes through after_commit, and the monitor feed runs outside transactions and never calls E2 (docs/NOTES.md, D-104, D-123) | stated as rules in sections 13 and 15 | E2-8, E4-8 | owner decision |
 | 18 | a failed sandbox start ends its job | D-06 (plan 17.1) ends it cancelled with no requeue; D-72 tells E1-2 to "stop, confirm, release, requeue" | keep D-06, since the baseline requeues only lost workers; E1-2 corrects D-72's wording; the breaker of section 20 stops a cascade | E1-2 | proposal |
 
 ## 23. Baseline deviations

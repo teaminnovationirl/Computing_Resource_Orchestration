@@ -69,8 +69,9 @@ deprecation notice and does no harm.
 
 It times 50 commands that do nothing through the server's DockerRunner, in a box of its own on a temporary DATA_DIR.
 Success: one line with the p50, the p95 and the slowest, then `EXEC_ALLOWANCE_S=<value>`, the p95 rounded up to
-0.05 s. Record both lines in docs/SUMMARY.md. The setting stays 0.5 unless the value is above it; then the owner
-decides first, since it moves the time limits of spec section 12. The laptop: p95 0.380 s, value 0.4.
+0.05 s. Record both lines in the slice's log (docs/plans/<slice>-log.md). The setting stays 0.5 unless the value is
+above it; then the owner decides first, since it moves the time limits of spec section 12. The laptop: p95 0.380 s,
+value 0.4.
 
 ## 7. The server
 
@@ -108,5 +109,5 @@ language, first on an idle machine, then with the queue full (design 15):
 
 BUSY_RUNS is the number of judge slots less one: (cpu total less reserved) / 1000 from step 7's line, 11 on a 16-thread
 desktop with the default headrooms, 4 on the laptop. Success: `4 passed` each time and one `submit_timing` line per
-language, which says how many busy Runs ran beside it. Record the lines in docs/SUMMARY.md against the spec's p95 of
+language, which says how many busy Runs ran beside it. Record the lines in the slice's log against the spec's p95 of
 10 s for a Submit. The laptop, idle: C 5.28 s, C++ 5.78 s, Java 8.36 s, Python 5.57 s.
