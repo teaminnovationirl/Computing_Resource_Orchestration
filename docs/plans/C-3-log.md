@@ -1,0 +1,73 @@
+# Slice C-3: log
+
+Each step's results and each review pass's findings (CLAUDE.md, Planning and records; D-318). The plan is docs/plans/C-3.md; where it says "to SUMMARY", this file is meant.
+
+## Step 0: the records (2026-12-23)
+
+- docs/decisions.md: D-317 (the baseline change) and D-319 to D-336 (the plan's decisions and the owner's seven amendments; the effort is xhigh, D-330).
+- docs/PRODUCT_SPEC.md: sections 9 (C-3's row, I-1), 10 (the order since D-316), 16 (the two columns), 17 (the list, the export, the workers), 18 (jobs.html, job.html, system.html, admin.html, the landing pages), 19 (one first condition for list and export) and 23 (row 12).
+- Before: `pytest -q` 2277 passed expected (2321 of 2026-12-11 less the usage guard's 44), 14 skipped; Node 139 of 139.
+
+## Step 1, task 1: the two columns (2026-12-23)
+
+- db/schema.sql: jobs.language (NOT NULL, jobs_language_ck, jobs_ml_language_ck), attempts.peak_ram_mib (attempts_peak_ck). E2's insert_job() takes the language, submit() reads it from LANGUAGE_OF by the stored name; E1's `_CLOSE` writes the peak that stored_peak() gives; check_schema() refuses a database without either column.
+- New tests, seen failing first: tests/schema/test_job_log_ddl.py (16), tests/e1/test_peak.py (19), tests/e2/test_language.py (26), two rows in tests/system/test_startup.py.
+- The ten test inserts gained a language and nothing else: tests/conftest.py, tests/helpers.py, tests/e1/rig.py, tests/e1/test_e1_cleanup.py, tests/e2/test_student_limits.py, tests/e4/support.py, tests/e4/test_reconcile.py, tests/schema/test_capacity.py, test_grants.py, test_state_trigger.py. No assertion changed.
+- Runs: schema, peak, language and startup 168 passed, 1 skipped; the affected E1, E2 and E4 files 379 passed, 3 skipped. ruff 0, pyright 0.
+
+## Step 2, task 2: the list (2026-12-23)
+
+- New app/e4_monitoring/joblog.py: JobFilter, JobPage, read_jobs(). GET /api/jobs reads through it; job_summary() has the 17 fields. A time is sent to PostgreSQL in UTC: a zone that Python takes and PostgreSQL refuses (+23:59) would have been a 500 (found while writing the tests).
+- New tests, seen failing first: tests/e4/test_job_log.py (39), three rows and one test in tests/e4/test_roles.py.
+- One request adapted in tests/e4/test_api_reads.py: the job whose verdict the list shows is now a completed one, since a job that waits no longer shows its last attempt's verdict (the plan's statement). No assertion changed.
+- Run: test_job_log, test_roles and test_api_reads 59 passed. ruff 0, pyright 0.
+
+## Step 3, task 3: the measurement (2026-12-23)
+
+A scratch database orch_c3_measure on the development PostgreSQL, dropped afterwards: 200,000 jobs over 200 days (97.4 % completed, 2.5 % failed, 0.1 % cancelled, 24 active), 1.2 million history rows, 200,000 attempts and liveness rows, 2,000 students, 300 problems. Medians of 5 through read_jobs(), warm cache. The bar (proposals): a page in 300 ms, an export in 2 s.
+
+| Filter | Page, no new index | Page, with it | Export, no new index | Export, with it |
+| --- | --- | --- | --- | --- |
+| none | 7 ms | 7 ms | 150 ms (10,001 rows) | 152 ms |
+| user_id, a student's 100 jobs | 7 ms | 7 ms | 8 ms | 8 ms |
+| queued, running | 7 ms | 7 ms | 7 ms | 7 ms |
+| failed (2.5 %) | 18 ms | 10 ms | 1,016 ms | 155 to 173 ms |
+| cancelled (0.1 %) | 252 ms | 25 ms | 949 ms | 11 ms |
+| cancelled in C++ | **346 ms** | 10 ms | 334 ms | 9 ms |
+| language | 11 ms | 7 ms | 167 ms | 154 ms |
+| a problem with 3 old jobs, with none | 27, 37 ms | 7, 6 ms (jobs_problem_idx) | 36, 37 ms | 6, 6 ms |
+| one day, first or in the middle | 45, 28 ms | 45, 28 ms (jobs_submitted_idx not used) | 67, 59 ms | 58, 58 ms |
+| the last week | 7 ms | 7 ms | 159 ms (8,001 rows) | 141 ms |
+| the workers read | 32 ms | 1.2 ms (liveness_lost_idx) | | |
+
+- Kept: history_ended_idx (the only filter over the bar) and liveness_lost_idx (a read each open console repeats). Dropped: jobs_problem_idx, jobs_submitted_idx (D-337).
+- history_ended_idx did nothing for the query as the plan wrote it (the ending is looked up per job): the two rare endings now also say EXISTS (... to_state = 'failed'), and the planner starts from the index.
+- Generic plans (plan_cache_mode forced) are no trap: worst page 59 ms, worst export 173 ms.
+- Over the bar and left as it is: "completed" when no job of 200,000 completed, 965 ms for a page (199,976 probes, one a job), the linear worst case of the hostile input budget.
+- Tests, seen failing first: the probe counts (6 rows) and that history_ended_idx can serve each rare ending (2 rows; a filter that no longer matches the index's condition fails it, tried by hand). test_job_log 47 passed.
+
+## Step 4, task 4: the export (2026-12-23)
+
+- app/e4_monitoring/joblog.py: cell(), export(), EXPORT_MAX. GET /api/jobs.csv in api.py: staff only, one at a time (E4State.exports), logged as jobs_exported. The rows are read in one statement and the file is built after the transaction.
+- cell() also looks behind spaces, quotes and characters that show nothing, and keeps them: a title in an Indic script keeps its joiners.
+- New tests, seen failing first (32 failed for want of the code): test_job_log.py's export part and three role rows in test_roles.py. Run: test_job_log and test_roles 84 passed. ruff 0, pyright 0.
+- The worst case, 10,000 jobs with titles of 200 four-byte characters: a file of 10.06 MB, 70 MiB at the peak of the building (tracemalloc, the rows included; the plan estimated 60 MB), 0.65 s. Titles of only ASCII: 4.1 MB, 24 MiB, 0.36 s.
+
+## Step 5, task 5: the workers, a job's detail, planted bugs 1 to 7 (2026-12-23)
+
+- GET /api/admin/workers (administrators; the live workers, then those last heard of in the hour before and lost, 200 at most) and liveness_lost_idx, which D-337 kept. GET /api/jobs/{id} gains language, problem_title, outcome (from the history it already reads) and each attempt's peak.
+- New tests, seen failing first: 4 in tests/e4/test_api_reads.py, 2 in tests/e4/test_job_log.py, a row and a DECLARED entry in tests/e4/test_roles.py. Run: the three files 102 passed. ruff 0, pyright 0.
+- Seen on the way, older than this slice and left for C-2: GET /api/jobs/{id}/run says "no longer kept" only for the states completed, failed and cancelled, but every job that ran is stored as released in the end, so a removed result is answered as "no result yet".
+
+| Planted bug | File run | Outcome |
+| --- | --- | --- |
+| 1 a user_id filter replaces the own-jobs condition | test_job_log | caught, 2 failed |
+| 2 the export declared for every role | test_roles | caught, 3 failed |
+| 3 the guard checks only the start of a cell | test_job_log | caught, 2 failed |
+| 4 the export drops the language filter | test_job_log | caught, 2 failed |
+| 5 the outcome read from the first ending | test_job_log | caught, 2 failed |
+| 6 the peak stored without the booking's limit | test_peak | caught, 3 failed |
+| 7 jobs_ml_language_ck removed | test_job_log_ddl | caught, 3 failed |
+
+- Added while the pages were written, its test first (D-338): the list's 18th field, end_reason. A memory kill stores no verdict, so D-331's "read from the verdict" had nothing to read. test_job_log, test_roles and test_api_reads 103 passed.
+- Before the commit: tests/schema, tests/e4, test_startup, test_peak, test_language, test_student_limits and test_e1_cleanup 710 passed, 1 skipped (8 min 24 s). ruff 0, pyright 0.

@@ -25,7 +25,7 @@ PATH = {
 }
 
 INSERT_JOB = ("INSERT INTO jobs (user_id, type_code, cpu_millicores, ram_mib, time_limit_s, need_class, "
-              "payload_path) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 5, 3, 'payloads/test')")
+              "payload_path, language) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 5, 3, 'payloads/test', 'c')")
 HISTORY = ("SELECT from_state, to_state, reason, actor FROM job_state_history "
            "WHERE job_id = %s ORDER BY event_id")
 SET_STATE = "UPDATE jobs SET state = %s WHERE job_id = %s"

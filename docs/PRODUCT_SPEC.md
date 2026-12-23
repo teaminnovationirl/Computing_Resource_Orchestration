@@ -225,7 +225,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | 15 | X-1 | cancel (FR-10, plan 9.7) | C-4 | S | full | 17, 19, 20 |
 | 16 | E4-9 | the bank API (filters, status, submissions, GET /api/jobs/{id}/first_failing) and the practice sittings view | E4-8 | M | full | 6, 7, 14, 16, 17, 19 |
 | 17 | C-2 | bank list, problem page, playground, practice pages, my jobs and job detail, on C-5a's workspace; split like C-5 if it cannot hold to about a day | E4-9 | L | light | 6, 7, 11, 14, 18, 19 |
-| 18 | C-3 | system monitor and admin console | E4-2+3, E4-4 | M | light | 15, 18, 19 |
+| 18 | C-3 | the admin console; the job log for faculty and administrators with its filters and its CSV export, and a job's page; each role on its own page after login; jobs.language and attempts.peak_ram_mib (D-316, D-317; the system monitor came with the review pages) | E4-2+3, E4-4 | L | full | 15, 16, 17, 18, 19 |
 | 19 | X-4+6 | one KPI run per NFR (plan 13, trimmed), the simulated lab evaluation of section 15 (300 students, a last-minute burst, a reconnect storm), the report | C-4 | M | light | 15, 20 |
 | 20 | Q-3 | the final audit, mainly security | 1 to 19 | M | full | all |
 | | **Final demo** (20 slices) | | | | | |
@@ -235,6 +235,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | Slice | Builds | Needs | Size | Rigor | Reads |
 | --- | --- | --- | --- | --- | --- |
 | X-3 | faculty authoring: problems (statement, samples, cases, limits, tags, difficulty, a reference solution with suggested limits) and evaluation setup (problems with points and order, window, languages, roster, IP range, preview as a student, publish); until then scripts/add_problem.py and scripts/add_evaluation.py | C-4 | L | full | 6, 12, 13, 14, 16, 17, 18, 19 |
+| I-1 | interactive Runs: a live terminal in the playground over a WebSocket of its own, the program under a pseudo-terminal in the same sandbox; one session a student, an idle timeout, a session cap, CPU time limited apart from waiting time, a small CPU booking that may use idle cores and never more than one; own work only, never in evaluations (D-336, proposal) | C-2 | L | full | 7, 12, 17, 18, 19 |
 | N-1 | the notebook, simplest version (section 8) | C-4 | L | light | 3, 8, 12, 17, 18, 19 |
 | N-2 | figures, log streaming, .ipynb, dataset upload and output download | N-1 | M | light | 3, 8, 12, 17, 18, 19 |
 | X-7 | GPU jobs on the lab PC: the GPU profile and pinning; the python_ml import scan of section 12, moved from E2-7 (D-197) | E1-3 | M | full | 3, 12, 21 |
@@ -268,6 +269,11 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
+- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-4, E2-8, E4-8, the rest of C-5a,
+  C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2; X-4+6 and Q-3 last. (owner decision)
+- I-1 comes after C-2 and before N-1 (D-336), and E2-8 also builds the playground memory of D-335. (proposal)
+- The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
+  colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
 
 ## 11. Modes and sittings
 
@@ -545,13 +551,15 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 
 ## 16. Data model draft
 
-Built by: E2-7 (problems' columns, problem_tags, the seed maxima), E2-8 (the evaluation tables, jobs' columns and
+Built by: E2-7 (problems' columns, problem_tags, the seed maxima), C-3 (jobs.language, attempts.peak_ram_mib and the
+job log's indexes, already in db/schema.sql, not in the DDL below), E2-8 (the evaluation tables, jobs' columns and
 indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
 
 | Tables | Owner (writes) | Tag |
 | --- | --- | --- |
 | lab_sessions (extended), evaluation_problems, evaluation_languages, evaluation_roster, sittings, evaluation_events; jobs.sitting_id and jobs.rejudge_of | E2 | proposal |
 | problems (memory_limit_mib, difficulty, visibility), problem_tags | E1 | proposal |
+| jobs.language (E2), attempts.peak_ram_mib (E1) | E2, E1 | owner decision (D-317) |
 | none: drafts are files under DATA_DIR/drafts, and the monitor's per-sitting fields live in memory | E4 | proposal |
 
 - E2 owns the evaluation tables because a submit locks its sitting row FOR SHARE, which needs UPDATE privilege, and a
@@ -587,6 +595,10 @@ indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
   rejudge per problem at a time (E2, under its lock), at most 20 announcements an evaluation. A sitting job's
   language is its payload's file name, so "the evaluation allows the language" is E2's check at submit, tested in
   E2-8. (proposal)
+- jobs.language is c, cpp, java or py, never empty, and py for a python_ml job; E2 writes it at submit from the stored
+  file's name. attempts.peak_ram_mib is the highest measured memory among the runs or cases of an attempt that ended
+  completed, in whole MiB rounded up and at most the booked memory; it is empty otherwise, and nothing is decided by
+  it. (owner decision, D-317, D-319)
 - Setup rewrites an evaluation's problem list by deleting and reinserting it in one transaction, so
   evaluation_problems_position_uk stays non-deferrable. (proposal)
 - Publication to the bank is two writes by two engines: E4 calls e2.record_publication(), which writes one
@@ -973,7 +985,8 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | POST /api/auth/logout | any; always | ends the login session | 204; 409 while a lab sitting is open | E4-2+3 | proposal |
 | GET /api/me | any; always | the user and the open sitting | 200 {user_id, role, sitting (sitting_id, lab_session_id, kind, deadline) or null, server_now} | E4-2+3, E4-8 | proposal |
 | POST /api/jobs | any; blocked, evaluation with sitting_id | e2.active_job before any file part is read (409 at once), then e2.submit; multipart: workload_type before the file parts, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
-| GET /api/jobs?owner=me or all&before= | own; faculty and administrators all; blocked | 50 a page, newest first | 200 | E4-2+3 | proposal |
+| GET /api/jobs?owner=me or all&before= and the filters user_id, language, problem_id, state, since, until | own; faculty and administrators all; blocked | 50 a page, newest first, each with its language, problem title, outcome, times, resources, peak memory and why its last attempt ended; an unknown or malformed parameter is refused (D-324) | 200; 400; 403 owner=all for a student | E4-2+3, C-3 | owner decision (D-316); the shape proposal |
+| GET /api/jobs.csv with the same filters | faculty and administrators; blocked | the jobs the filters match, newest first, as a file (D-326) | 200 text/csv; 400 over 10,000 jobs; 403; 503 with Retry-After while another export runs | C-3 | owner decision (D-316); the caps proposal |
 | GET /api/jobs/{id} | owner, faculty, administrators; evaluation for the open sitting's jobs | the job with history, attempts, case verdicts and compile log | 200; 404 | E4-2+3 | proposal |
 | GET /api/jobs/{id}/first_failing | the job's owner; blocked | for the owner's own bank job outside a sitting that was not accepted: the first failing case and the program's output, from the job's own test results, each cut at 4 KiB | 200; 404 | E4-9 | proposal |
 | GET /api/jobs/{id}/run | as above | result.json of section 7, only once the attempt has started (D-150) | 200; 404 | E4-2+3 | proposal |
@@ -982,6 +995,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | GET /api/problems/{id}/submissions | own; blocked | own code_eval jobs outside sittings | 200 | E4-9 | proposal |
 | GET /api/problems/{id}/cases/{case_no} | section 19's practice, lab and staff rows | input and expected output, each cut at 4 KiB | 200; 404 for every refusal | E4-8 | proposal |
 | GET /api/resources, GET /api/queue | any; blocked | plan 10.2 | 200 | E4-2+3 | proposal |
+| GET /api/admin/workers | administrators; blocked | every live worker and those lost in the last hour: job, attempt, last heartbeat, status; at most 200 | 200; 403 | C-3 | proposal (D-322) |
 | PUT /api/admin/policy, GET /api/admin/status | administrators; faculty for the status; blocked | e2.set_policy, e2.admission_state() | 200; 400; 403 | E4-2+3 | proposal |
 | POST /api/jobs/{id}/cancel | owner, administrators; blocked | plan 10.2 | 202; 403; 404; 409 | X-1 | proposal |
 | GET /api/evaluations | everyone; evaluation (only the open one while a lab sitting is open) | students: published evaluations they may join or start; faculty: their own; administrators: all | 200 [{lab_session_id, title, kind, opens_at, closes_at, duration_s, status, my_sitting}] | E4-8 | proposal |
@@ -1034,12 +1048,15 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 | monitor.html?evaluation= | its faculty, administrators | rows with each student's active job and its age, solve counts, queue wait, jobs still judging, the board's age, and every control of section 13, each with a confirmation naming the new deadline and the sittings it touches | C-5b | owner decision; the ages and the confirmation's content proposal |
 | exam.html in practice mode, sittings.html?evaluation= | students; faculty and administrators | the practice sitting with its timer; every sitting, the first and the best marked | C-2 | owner decision |
 | problems.html, problem.html?id=, playground.html | everyone outside a lab sitting | section 6 | C-2 | owner decision |
-| jobs.html, job.html?id= | everyone outside a lab sitting | own jobs (all for faculty and administrators); a job with history, verdicts, compile log and Run results | C-2 | owner decision |
-| system.html, admin.html | everyone, students seeing only their own jobs; administrators for the console | capacity bars with the reserve, queue in policy order, running jobs, admission and exam mode, alerts, event delays; policy switch and cancel | C-3 | owner decision |
+| jobs.html, job.html?id= | everyone outside a lab sitting; until C-2 faculty and administrators only | own jobs (all for faculty and administrators, with filters and the CSV export, read on demand); a job with its facts, history, attempts and verdicts; from C-2 also the students' own jobs, the compile log, the Run results and the first failing case | C-3, C-2 | owner decision (D-316, D-328) |
+| system.html | everyone, students seeing only their own jobs | capacity bars with the reserve, queue in policy order, running jobs, admission | review pages | owner decision |
+| admin.html | administrators | the monitor's parts with every running job's student, language and resources, the workers, the policy switch; alerts and event delays from C-1c (D-333), exam mode from E2-9, cancel from X-1 | C-3 | owner decision |
 | authoring pages | faculty | section 13's setup and section 12's reference solution | X-3 | owner decision |
 | notebook.html | everyone outside a lab sitting | section 8 | N-1, N-2 | owner decision |
 
 - No page has resource fields; plan 11's submit.html is dropped (section 12). (owner decision)
+- After login a student lands on the playground, faculty on the job log and an administrator on the console, until
+  index.html's evaluation lists of C-5a exist (D-328). (owner decision)
 - Shared: js/api.js, js/live.js (reconnect with backoff and jitter, a refetch on a sequence gap, onResync) and
   css/app.css as plan 11 describes, written by C-5a; every page is responsive and usable at 360 px (section 1).
   (owner decision; the jitter and the gap refetch proposal)
@@ -1060,7 +1077,10 @@ C-5a, C-5b, C-2, C-3.
 
 - A student reaches only their own jobs, sittings, drafts and summaries. (owner decision)
 - Faculty reach the controls, monitor, results and sittings of their own evaluations, and see all jobs (context
-  section 7). (owner decision)
+  section 7), in the job log and its CSV export too. (owner decision)
+- The job list and the export share one first condition, the caller's own jobs unless the caller is faculty or an
+  administrator and asked for all; filters are only added to it with AND, so none can widen it (D-325). A text cell
+  of the export never starts a formula in a spreadsheet (D-326). (owner decision for the roles; the mechanism proposal)
 - Administrators run every control on any evaluation; owning one stays faculty only (FA001). (owner decision)
 - Faculty write only their own problems and evaluations: every authoring and control route checks owns_problem or
   owns_evaluation, and faculty who do not own one get 404 on it. An evaluation takes only its owner's problems, and
@@ -1293,6 +1313,7 @@ failure.
 | 9 | context section 11's delete rules: SET NULL for jobs.lab_session_id | RESTRICT | a job names a session only through its sitting, so SET NULL could only collide with jobs_sitting_session_ck | D-178 | proposal |
 | 10 | FR-12 and NFR-08: a worker is lost after 6 s without heartbeats | after a stall of the sweep or of the database, the sweep marks nobody lost for LOST_AFTER_S more | a stall would otherwise mark every running worker lost at once and spend their retries | D-184 | proposal |
 | 11 | FR-02: any user submits any workload type | students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and administrators keep them for the KPI runs | a student's benchmark job takes up to the whole server for 10 to 30 minutes, outside the per-student limits (E2-7's security review) | D-207 | owner decision |
+| 12 | context section 11: jobs has no language, attempts no measured memory | jobs.language NOT NULL and attempts.peak_ram_mib (section 16) | the job log shows every job's language and its booked against its used memory, and no table held either | D-317 | owner decision |
 
 ## 24. Bonus, after the demo
 

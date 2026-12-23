@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Final, Literal, cast
 
 from app.common.errors import ApiError
-from app.common.types import RunInput, SubmitRequest, Vector
+from app.common.types import Language, RunInput, SubmitRequest, Vector
 from app.config import Config
 
 FileName = Literal["prog.c", "prog.cpp", "Main.java", "prog.py", "payload.zip"]
@@ -50,6 +50,9 @@ COMPILE_STEPS: Final[dict[str, int]] = {"prog.c": 1, "prog.cpp": 1, "Main.java":
 RUN_PROFILES: Final[dict[str, str]] = {"prog.c": "run_profile_c", "prog.cpp": "run_profile_cpp",
                                        "Main.java": "run_profile_java", "prog.py": "run_profile_py"}
 ML_FILES: Final[dict[str, FileName]] = {"py": "prog.py", "zip": "payload.zip"}
+# jobs.language of each stored name (D-317); an archive is python_ml's, so Python.
+LANGUAGE_OF: Final[dict[FileName, Language]] = {"prog.c": "c", "prog.cpp": "cpp", "Main.java": "java", "prog.py": "py",
+                                                "payload.zip": "py"}
 UTF8_FILES: Final = frozenset({"prog.c", "prog.cpp", "prog.py"})  # Main.java: extension and size only
 UTF8_CHUNK: Final = 1 << 20
 ZIP_DIRECTORY_BYTES_PER_ENTRY: Final = 1024  # proposal (D-85): a directory record is 46 bytes plus its names

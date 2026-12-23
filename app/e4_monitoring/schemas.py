@@ -7,11 +7,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from app.common.types import AdmissionState, QueueEntry
+
+
+ENDED: Final = ("completed", "failed", "cancelled")
 
 
 class PolicyBody(BaseModel):
@@ -25,30 +28,45 @@ def _at(value: datetime | None) -> str | None:
 
 
 def job_summary(row: Sequence[Any]) -> dict[str, object]:
-    """One item of GET /api/jobs, from JOB_LIST's columns."""
-    job_id, user_id, type_code, problem_id, state, need_class, submitted_at, verdict = row
-    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "problem_id": problem_id, "state": state,
-            "need_class": need_class, "submitted_at": _at(submitted_at), "verdict": verdict}
+    """One item of GET /api/jobs, from joblog.read_jobs()'s columns; outcome is how the job last ended (D-320)."""
+    (job_id, user_id, type_code, language, problem_id, problem_title, state, outcome, need_class, submitted_at,
+     started_at, ended_at, cpu, ram, vram, peak, end_reason, verdict) = row
+    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "language": language,
+            "problem_id": problem_id, "problem_title": problem_title, "state": state, "outcome": outcome,
+            "need_class": need_class, "submitted_at": _at(submitted_at), "started_at": _at(started_at),
+            "ended_at": _at(ended_at), "cpu_millicores": cpu, "ram_mib": ram, "vram_mib": vram, "peak_ram_mib": peak,
+            "end_reason": end_reason, "verdict": verdict}
 
 
 def job_detail(row: Sequence[Any], history: Sequence[Sequence[Any]], attempts: Sequence[Sequence[Any]],
                cases: Sequence[Sequence[Any]], compile_log: str, compile_log_truncated: bool) -> dict[str, object]:
     """GET /api/jobs/{id} (plan 10.2's sample), from JOB's, HISTORY's, ATTEMPTS' and CASES' columns."""
-    (job_id, user_id, type_code, problem_id, lab_session_id, cpu, ram, vram, time_limit_s, need_class, state,
-     retry_count, submitted_at) = row
+    (job_id, user_id, type_code, language, problem_id, problem_title, lab_session_id, cpu, ram, vram, time_limit_s,
+     need_class, state, retry_count, submitted_at) = row
     by_attempt: dict[int, list[dict[str, object]]] = {}
     for attempt_id, case_no, verdict, time_ms in cases:
         by_attempt.setdefault(attempt_id, []).append({"case_no": case_no, "verdict": verdict, "time_ms": time_ms})
     shown = [{"attempt_no": attempt_no, "started_at": _at(started_at), "ended_at": _at(ended_at),
-              "end_reason": end_reason, "verdict": verdict, "cases": by_attempt.get(attempt_id, [])}
-             for attempt_id, attempt_no, started_at, ended_at, end_reason, verdict in attempts]
-    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "problem_id": problem_id,
+              "end_reason": end_reason, "verdict": verdict, "peak_ram_mib": peak,
+              "cases": by_attempt.get(attempt_id, [])}
+             for attempt_id, attempt_no, started_at, ended_at, end_reason, verdict, peak in attempts]
+    # How the job last ended, as the list's outcome (D-320); none while it waits again after a lost worker
+    endings = [to_state for _, to_state, *_ in history if to_state in ENDED] if state in (*ENDED, "released") else []
+    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "language": language,
+            "problem_id": problem_id, "problem_title": problem_title, "outcome": endings[-1] if endings else None,
             "lab_session_id": lab_session_id, "cpu_millicores": cpu, "ram_mib": ram, "vram_mib": vram,
             "time_limit_s": time_limit_s, "need_class": need_class, "state": state, "retry_count": retry_count,
             "submitted_at": _at(submitted_at), "verdict": shown[-1]["verdict"] if shown else None,
             "history": [{"from": from_state, "to": to_state, "actor": actor, "reason": reason, "at": _at(at)}
                         for from_state, to_state, actor, reason, at in history],
             "attempts": shown, "compile_log": compile_log, "compile_log_truncated": compile_log_truncated}
+
+
+def worker(row: Sequence[Any]) -> dict[str, object]:
+    """One worker of GET /api/admin/workers, from WORKERS' columns."""
+    attempt_id, attempt_no, job_id, status, last_beat_at, silent_s = row
+    return {"attempt_id": attempt_id, "attempt_no": attempt_no, "job_id": job_id, "status": status,
+            "last_beat_at": _at(last_beat_at), "silent_s": silent_s}
 
 
 def resource(row: Sequence[Any]) -> dict[str, object]:

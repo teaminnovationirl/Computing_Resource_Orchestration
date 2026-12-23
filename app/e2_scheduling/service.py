@@ -33,13 +33,13 @@ from app.common.db import Tx, assert_outside_tx, retrying, tx
 from app.common.errors import ApiError, IllegalTransition, NotFound
 from app.common.logging import log
 from app.common.ports import engines
-from app.common.types import (AdmissionState, Committed, QueueEntry, Refused, RunInput, Snapshot, SubmitRequest,
-                              SubmitResult, User, Vector)
+from app.common.types import (AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
+                              SubmitRequest, SubmitResult, User, Vector)
 from app.config import Config
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
-from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, ML, Accepted, FileName,
-                                          Problem, Refs, Session, WorkloadType, validate)
+from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, LANGUAGE_OF, ML, Accepted,
+                                          FileName, Problem, Refs, Session, WorkloadType, validate)
 from app.e4_monitoring.state import JobState, clear_actor, set_actor, transition
 
 _CLOCK: Final = RealClock()
@@ -94,8 +94,8 @@ _SESSION: Final = ("SELECT kind, opens_at <= clock_timestamp() AND clock_timesta
                    "FROM lab_sessions WHERE lab_session_id = %s")
 _MAXIMA: Final = "SELECT kind, max(total - reserved) FROM resources GROUP BY kind"
 _INSERT: Final = ("INSERT INTO jobs (user_id, type_code, lab_session_id, problem_id, cpu_millicores, ram_mib, "
-                  "vram_mib, time_limit_s, need_class, payload_path) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                  "RETURNING job_id, submitted_at")
+                  "vram_mib, time_limit_s, need_class, payload_path, language) "
+                  "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING job_id, submitted_at")
 
 
 @dataclass
@@ -249,7 +249,8 @@ class E2Service:
                             if type_code == CODE_RUN and state == "queued":
                                 self._cancel_in(t, run_id, REPLACED, type_code, run_payload)
                                 replaced.append(run_id)
-                job_id, submitted_at = insert_job(t, user.user_id, resolved, accepted.need_class, payload_path)
+                job_id, submitted_at = insert_job(t, user.user_id, resolved, accepted.need_class, payload_path,
+                                                  LANGUAGE_OF[accepted.file_name])
                 event = {"type": "job_state", "job_id": job_id, "user_id": user.user_id, "state": "queued",
                          "reason": "submitted", "at": submitted_at.isoformat()}
                 t.after_commit(partial(_log_submit, job_id, user.user_id, req.workload_type, accepted, start, asked,
@@ -841,14 +842,16 @@ def _write_inputs(folder: Path, inputs: tuple[RunInput, ...]) -> None:
     (folder / INPUTS_LIST).chmod(PAYLOAD_FILE_MODE)
 
 
-def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload_path: str) -> tuple[int, datetime]:
+def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload_path: str,
+               language: Language) -> tuple[int, datetime]:
     """Insert one queued job in the caller's tx("E2") and return its job_id and submitted_at. The state
     trigger demands app.actor and app.reason on the INSERT too (JT002) and writes the first history
     row; both settings are emptied again for the rest of the transaction. submit() and the test factory
     make_job both insert through here (D-81)."""
     set_actor(t, "E2", "submitted")
     row = t.execute(_INSERT, (user_id, req.workload_type, req.lab_session_id, req.problem_id, req.cpu_millicores,
-                              req.ram_mib, req.vram_mib, req.time_limit_s, need_class, payload_path)).fetchone()
+                              req.ram_mib, req.vram_mib, req.time_limit_s, need_class, payload_path,
+                              language)).fetchone()
     clear_actor(t)
     if row is None:
         raise RuntimeError("INSERT INTO jobs returned no row")

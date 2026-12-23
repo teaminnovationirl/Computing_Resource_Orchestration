@@ -258,7 +258,7 @@ def test_a_submit_refused_for_any_reason_leaves_the_run_queued_with_its_inputs(
                 if reason == "409 under the lock":  # another Submit of this student became active meanwhile
                     with tx("E2") as cur:
                         other, _ = insert_job(cur, user.user_id, replace(SUBMIT, cpu_millicores=1000, ram_mib=256,
-                                                                         vram_mib=0, time_limit_s=5), 2, "payloads/x")
+                                                                         vram_mib=0, time_limit_s=5), 2, "payloads/x", "c")
                     e2.queue.push(queue_entry(other))
                     expected = 409
                 else:

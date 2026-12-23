@@ -22,7 +22,7 @@ NEW_PROBLEM = "INSERT INTO problems (created_by, title, time_limit_ms) VALUES ('
 TOUCH_CPU = "UPDATE resources SET allocated = allocated WHERE resource_id = 1"
 TOUCH_ADMIN = "UPDATE users SET password_hash = password_hash WHERE user_id = 'ADM001'"
 INSERT_JOB = ("INSERT INTO jobs (user_id, type_code, cpu_millicores, ram_mib, time_limit_s, need_class, "
-              "payload_path) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 5, 3, 'payloads/test')")
+              "payload_path, language) VALUES ('01FE24BCS901', 'cpu_bound', 1000, 512, 5, 3, 'payloads/test', 'c')")
 
 OWN_WRITES = [("e1_role", NEW_PROBLEM), ("e2_role", NEW_TYPE), ("e3_role", TOUCH_CPU), ("e4_role", TOUCH_ADMIN)]
 OTHER_WRITES = [

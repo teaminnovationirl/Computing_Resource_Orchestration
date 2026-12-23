@@ -189,7 +189,7 @@ def make_job(state: JobState = "queued", vector: Vector = DEFAULT_JOB_VECTOR, ne
         cur.execute("INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) "
                     "VALUES ('cpu_bound', 3, 600) ON CONFLICT DO NOTHING")
         request = SubmitRequest("cpu_bound", vector.cpu_millicores, vector.ram_mib, vector.vram_mib, 5)
-        job_id, _ = insert_job(cur, user_id, request, need_class, "payloads/test")
+        job_id, _ = insert_job(cur, user_id, request, need_class, "payloads/test", "c")
     advance(job_id, state, vector)
     return job_id
 

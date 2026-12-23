@@ -30,6 +30,7 @@ DECLARED = {
     ("GET", "/api/me"): (ALWAYS, ANYONE),
     ("POST", "/api/jobs"): (BLOCKED, ANYONE),
     ("GET", "/api/jobs"): (BLOCKED, ANYONE),
+    ("GET", "/api/jobs.csv"): (BLOCKED, STAFF),
     ("GET", "/api/jobs/{job_id}"): (EVALUATION, ANYONE),
     ("GET", "/api/jobs/{job_id}/run"): (EVALUATION, ANYONE),
     ("POST", "/api/jobs/{job_id}/cancel"): (BLOCKED, ANYONE),
@@ -38,6 +39,7 @@ DECLARED = {
     ("GET", "/api/queue"): (BLOCKED, ANYONE),
     ("PUT", "/api/admin/policy"): (BLOCKED, ADMINISTRATORS),
     ("GET", "/api/admin/status"): (BLOCKED, STAFF),
+    ("GET", "/api/admin/workers"): (BLOCKED, ADMINISTRATORS),
     ("WS", "/ws/events"): (ALWAYS, ANYONE),
 }
 
@@ -166,7 +168,7 @@ def world(client: TestClient, db, data_dir):
     for job in (own, foreign):
         store_attempt(job, verdict="Exited 0")
         write_tree(data_dir / "runs" / str(job) / "a1", {"result.json": b'{"compiled": null, "runs": []}'})
-    return {"tokens": tokens, "own": own, "foreign": foreign, "bank": bank, "private": private, "student": student}
+    return {"tokens": tokens, "own": own, "foreign": foreign, "bank": bank, "private": private, "student": student, "other": other}
 
 
 CALLERS = ("student", "faculty", "administrator", None)
@@ -184,10 +186,16 @@ def test_the_role_matrix(client, db, world):
     db.stubs.e2.submit_results = [SubmitResult(1042 + n, "queued", 3) for n in range(3)]
     content_type, body = multipart([("workload_type", "code_run")], [("source", "a.py", b"print(1)\n")])
     own, foreign, bank, private = world["own"], world["foreign"], world["bank"], world["private"]
+    other = world["other"][0]
     matrix = [
         ("POST", "/api/jobs", {"content": body, "headers": {"Content-Type": content_type}}, (201, 201, 201, 401)),
         ("GET", "/api/jobs", {}, (200, 200, 200, 401)),
         ("GET", "/api/jobs?owner=all", {}, (403, 200, 200, 401)),
+        ("GET", "/api/jobs?state=running", {}, (200, 200, 200, 401)),
+        ("GET", f"/api/jobs?user_id={other}", {}, (200, 200, 200, 401)),
+        ("GET", f"/api/jobs?owner=all&user_id={other}", {}, (403, 200, 200, 401)),
+        ("GET", "/api/jobs.csv", {}, (403, 200, 200, 401)),
+        ("GET", f"/api/jobs.csv?user_id={world['student'][0]}", {}, (403, 200, 200, 401)),
         ("GET", f"/api/jobs/{own}", {}, (200, 200, 200, 401)),
         ("GET", f"/api/jobs/{foreign}", {}, (404, 200, 200, 401)),
         ("GET", f"/api/jobs/{own}/run", {}, (200, 200, 200, 401)),
@@ -198,6 +206,7 @@ def test_the_role_matrix(client, db, world):
         ("GET", "/api/queue", {}, (200, 200, 200, 401)),
         ("PUT", "/api/admin/policy", {"json": {"policy": "need"}}, (403, 403, 200, 401)),
         ("GET", "/api/admin/status", {}, (403, 200, 200, 401)),
+        ("GET", "/api/admin/workers", {}, (403, 403, 200, 401)),
         ("POST", f"/api/jobs/{foreign}/cancel", {}, (404, 403, 202, 401)),
         ("POST", f"/api/jobs/{own}/cancel", {}, (202, 403, 202, 401)),
         ("GET", "/api/me", {}, (200, 200, 200, 401)),
@@ -211,6 +220,16 @@ def test_the_role_matrix(client, db, world):
         got = tuple(_call(client, method, path, None if who is None else world["tokens"][who], db, **dict(kwargs))
                     .status_code for who in CALLERS)
         assert got == expected, f"{method} {path}: {got}"
+
+
+def test_another_users_jobs_are_an_empty_list_unless_staff_ask_for_all(client, world):
+    """C-3's rows of the matrix, by what they hold: a user_id filter alone shows nobody another user's jobs."""
+    other, tokens = world["other"][0], world["tokens"]
+    for who in ("student", "faculty", "administrator"):
+        assert client.get(f"/api/jobs?user_id={other}", headers=bearer(tokens[who])).json() == []
+    for who in ("faculty", "administrator"):
+        every = client.get(f"/api/jobs?owner=all&user_id={other}", headers=bearer(tokens[who])).json()
+        assert [job["job_id"] for job in every] == [world["foreign"]]
 
 
 def _matches(template: str, path: str) -> bool:

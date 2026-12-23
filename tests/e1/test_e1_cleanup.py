@@ -416,7 +416,7 @@ def test_the_older_results_are_one_range_of_jobs_user_type_idx(owner_tx: Any):
         owner_tx.move(owner_tx.new_job(type_code="code_eval", problem_id=12), "cancelled", actor="E2")
     owner_tx.actor("E2", "submitted")
     owner_tx.run("INSERT INTO jobs (user_id, type_code, cpu_millicores, ram_mib, time_limit_s, need_class, "
-                 "payload_path) SELECT '01FE24BCS902', 'code_run', 1000, 256, 28, 3, 'payloads/test' "
+                 "payload_path, language) SELECT '01FE24BCS902', 'code_run', 1000, 256, 28, 3, 'payloads/test', 'c' "
                  "FROM generate_series(1, 1000)")
     owner_tx.run("ANALYZE jobs")
     owner_tx.run("SET LOCAL enable_seqscan = off")

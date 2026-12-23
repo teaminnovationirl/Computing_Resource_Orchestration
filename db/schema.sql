@@ -96,7 +96,11 @@ CREATE TABLE jobs (
     retry_count    SMALLINT    NOT NULL DEFAULT 0 CHECK (retry_count BETWEEN 0 AND 2),
     submitted_at   TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     payload_path   TEXT        NOT NULL,
-    CONSTRAINT jobs_code_eval_problem_ck CHECK (type_code <> 'code_eval' OR problem_id IS NOT NULL)
+    -- D-317: E2 writes it at submit, from the stored file's name
+    language       TEXT        NOT NULL,
+    CONSTRAINT jobs_code_eval_problem_ck CHECK (type_code <> 'code_eval' OR problem_id IS NOT NULL),
+    CONSTRAINT jobs_language_ck    CHECK (language IN ('c', 'cpp', 'java', 'py')),
+    CONSTRAINT jobs_ml_language_ck CHECK (type_code <> 'python_ml' OR language = 'py')
 );
 CREATE INDEX jobs_state_idx  ON jobs (state);
 CREATE INDEX jobs_user_idx   ON jobs (user_id, job_id DESC);
@@ -123,6 +127,8 @@ CREATE TABLE job_state_history (
 );
 CREATE INDEX history_job_idx ON job_state_history (job_id, event_id);
 CREATE INDEX history_at_idx  ON job_state_history (at);
+-- The job log's filter on a rare ending (C-3, D-337): without it, one probe of every job ever run
+CREATE INDEX history_ended_idx ON job_state_history (to_state, job_id DESC) WHERE to_state IN ('failed', 'cancelled');
 
 -- ======================================================================
 -- E1: attempts, test_results;  E4: worker_liveness
@@ -137,8 +143,11 @@ CREATE TABLE attempts (
     end_reason   TEXT CHECK (end_reason IN ('completed','timeout','memory_limit','crash',
                                             'cancelled','worker_lost','not_started')),
     verdict      TEXT,
+    -- D-317: whole MiB, rounded up, at most the booking; E1 writes it in the UPDATE that ends the attempt
+    peak_ram_mib INTEGER,
     CONSTRAINT attempts_job_no_uk UNIQUE (job_id, attempt_no),
-    CONSTRAINT attempts_end_ck CHECK ((ended_at IS NULL) = (end_reason IS NULL))
+    CONSTRAINT attempts_end_ck CHECK ((ended_at IS NULL) = (end_reason IS NULL)),
+    CONSTRAINT attempts_peak_ck CHECK (peak_ram_mib IS NULL OR (peak_ram_mib >= 0 AND ended_at IS NOT NULL))
 );
 CREATE UNIQUE INDEX attempts_one_open_uk ON attempts (job_id) WHERE ended_at IS NULL;
 
@@ -148,6 +157,8 @@ CREATE TABLE worker_liveness (
     status       TEXT NOT NULL CHECK (status IN ('alive','lost','closed'))
 );
 CREATE INDEX liveness_alive_idx ON worker_liveness (last_beat_at) WHERE status = 'alive';
+-- The console's read of the workers lost lately (C-3, D-337)
+CREATE INDEX liveness_lost_idx  ON worker_liveness (last_beat_at) WHERE status = 'lost';
 
 CREATE TABLE test_results (
     attempt_id BIGINT  NOT NULL REFERENCES attempts (attempt_id) ON DELETE CASCADE,

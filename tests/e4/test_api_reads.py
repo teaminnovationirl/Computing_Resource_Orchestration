@@ -7,12 +7,15 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
+import psycopg
+
 from app.common.clock import FakeClock
+from app.common.db import tx
 from app.common.types import AdmissionState, QueueEntry, Vector
 from app.e4_monitoring import api
-from tests.e4.support import (bearer, make_account, make_bank, session_for, store_attempt, store_job, until,
+from tests.e4.support import (STORED_VECTOR, bearer, make_account, make_bank, session_for, store_attempt, store_job, until,
                               write_tree)
-from tests.helpers import link_folder, make_job, make_problem
+from tests.helpers import advance, link_folder, make_job, make_problem
 
 RESULT = {"compiled": True, "compile_output": "", "memory_limit_mib": 512,
           "runs": [{"k": 1, "sample": None, "verdict": None, "exit_code": 0, "time_ms": 12, "peak_ram_mib": 9,
@@ -30,6 +33,7 @@ def test_my_jobs_come_newest_first_fifty_a_page(client):
     me, other = _user(), _user()
     mine = [store_job(me[0]) for _ in range(api.JOBS_PAGE + 5)]
     theirs = store_job(other[0])
+    advance(mine[-1], "completed", STORED_VECTOR)  # only a job that ran has a verdict (C-3)
     store_attempt(mine[-1], verdict="Ran 1")
     first = client.get("/api/jobs", headers=bearer(me[1])).json()
     assert [j["job_id"] for j in first] == sorted(mine, reverse=True)[:api.JOBS_PAGE]
@@ -227,3 +231,63 @@ def test_the_admin_routes(client, db):
     status = client.get("/api/admin/status", headers=bearer(faculty[1])).json()
     assert status == {"paused": True, "reason": "sandbox failing", "policy": "need", "in_doubt": None,
                       "lock_held_s": 0.5, "last_cycle_s": 1.25, "queued": 2, "running": 1}
+
+
+def _worker(status: str, silent_s: float) -> tuple[int, int]:
+    """(attempt_id, job_id) of a worker of status, last heard of silent_s ago."""
+    job = make_job("running")
+    attempt = store_attempt(job, ended=False)
+    with tx("E4") as t:
+        t.execute("INSERT INTO worker_liveness VALUES (%s, clock_timestamp() - make_interval(secs => %s), %s)",
+                  (attempt, silent_s, status))
+    return attempt, job
+
+
+def test_the_workers_shown_are_the_live_ones_and_those_lost_in_the_last_hour(client, config):
+    """Catches a finished worker listed, a lost one shown for ever or not at all, and a live one hidden because it has
+    been silent for long (the sweep has not run)."""
+    lost, quiet = _worker("lost", 3500), _worker("alive", 4000)
+    _worker("lost", 3700)
+    _worker("closed", 1)
+    alive = _worker("alive", 1.5)
+    reply = client.get("/api/admin/workers", headers=bearer(_user("administrator")[1])).json()
+    assert list(reply) == ["lost_after_s", "workers"] and reply["lost_after_s"] == config.lost_after_s
+    shown = reply["workers"]
+    assert [(w["attempt_id"], w["job_id"], w["status"]) for w in shown] == [
+        (*alive, "alive"), (*quiet, "alive"), (*lost, "lost")]
+    assert list(shown[0]) == ["attempt_id", "attempt_no", "job_id", "status", "last_beat_at", "silent_s"]
+    assert shown[0]["attempt_no"] == 1 and datetime.fromisoformat(shown[0]["last_beat_at"]).tzinfo is not None
+    assert 1.5 <= shown[0]["silent_s"] < 60 and 3500 <= shown[2]["silent_s"] < 3560
+
+
+def test_a_beat_ahead_of_the_clock_is_no_negative_silence(client):
+    """The database's clock may be stepped back (section 20)."""
+    _worker("alive", -5)
+    [shown] = client.get("/api/admin/workers", headers=bearer(_user("administrator")[1])).json()["workers"]
+    assert shown["silent_s"] == 0
+
+
+def test_at_most_200_workers_are_shown_and_the_live_ones_first(client, db):
+    """Catches an unbounded list, and lost workers that push a live one out of it."""
+    alive = _worker("alive", 1)
+    job = make_job("completed")
+    with psycopg.connect(db.owner_url, autocommit=True) as conn:
+        conn.execute("SET session_replication_role = replica")
+        conn.execute("WITH a AS (INSERT INTO attempts (job_id, attempt_no, started_at, ended_at, end_reason) "
+                     "SELECT %s + n, 1, clock_timestamp(), clock_timestamp(), 'worker_lost' "
+                     "FROM generate_series(1, %s) n RETURNING attempt_id) "
+                     "INSERT INTO worker_liveness SELECT attempt_id, clock_timestamp(), 'lost' FROM a",
+                     (job, api.WORKERS_MAX))
+    shown = client.get("/api/admin/workers", headers=bearer(_user("administrator")[1])).json()["workers"]
+    assert len(shown) == api.WORKERS_MAX == 200
+    assert shown[0]["attempt_id"] == alive[0] and {w["status"] for w in shown[1:]} == {"lost"}
+
+
+def test_the_workers_can_be_read_through_their_two_indexes(db):
+    """D-337: every open console repeats this read, and each job ever run leaves a row in worker_liveness. Catches a
+    condition that one of the partial indexes cannot serve."""
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SET LOCAL enable_seqscan = off")
+        plan = str(conn.execute("EXPLAIN (FORMAT JSON) " + api.WORKERS, (api.WORKERS_MAX,)).fetchall())
+        conn.rollback()
+    assert "liveness_alive_idx" in plan and "liveness_lost_idx" in plan
