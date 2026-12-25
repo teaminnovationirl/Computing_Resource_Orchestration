@@ -1257,6 +1257,7 @@ def test_an_accept_that_cannot_start_is_tried_again_after_a_while(monkeypatch: p
         assert edged.stats.accept_failures == 3
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the accept loop is the edge's own on Windows only")
 def test_accepts_that_fail_at_once_for_resets_do_not_wait(monkeypatch: pytest.MonkeyPatch):
     """Catches a client that puts the accepts to sleep: Windows may answer an accept at once with the reset of the client
     that was next, and with every accept waiting a second no one gets in (review 2, finding 4)."""
@@ -1297,7 +1298,8 @@ def test_a_connection_that_cannot_be_served_costs_no_accept(monkeypatch: pytest.
             assert unlucky.ended()
         with Peer(edged) as student:
             assert student.send(GET).reply()[0] == 200
-        assert len(edged.complaints) == 1 and "planted" in edged.complaints[0]
+        if sys.platform == "win32":  # asyncio's own loop, on Linux, reports it in its debug mode only
+            assert len(edged.complaints) == 1 and "planted" in edged.complaints[0]
         edged.complaints.clear()
 
 
