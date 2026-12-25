@@ -14,3 +14,12 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
 - The 10,000 random steps found a bug the single rules did not: freeing a cut reader checked the budget again from inside the first check, where the connection that was adding was no longer spared. The budget is now checked only where bytes are added; a test of its own holds it.
 - Limits also has keepalive_s (uvicorn's 5 s), since the edge arms a timer of its own with it (change i). UPLOAD_BODY_S is computed from uploads.UPLOAD_S.
 - Run: 25 passed. ruff 0, pyright 0.
+
+## Step 2, task 2: heads, bodies and requests (2026-12-25)
+
+- app/edge.py: Edge (limits, places, counts, edge_summary), EdgeTransport, CappedHttp, a first CappedWebSockets that carries the place across an upgrade, the busy app, EdgeConfig; is_upload() in uploads.py, shared with EdgeMiddleware. tests/system/test_edge.py: tests 1 to 8, 10, 18, 20, 21, 22, 25 and seven of the build's own, seen failing first (no module).
+- Found while probing the parser, and not in the plan: one trailer line, or one chunk extension, that never ends makes no callback at all while the parser keeps every byte of it. A body on its way that brings no body for more than HEAD_MAX bytes is cut (counted as trailers); a test each.
+- Found while writing: the edge reads on after an early answer, so uvicorn's 400 to a broken body no longer ends the connection at once, and an app waiting for that body would hold its upload permit up to BODY_S longer. send_400_response() now gives the app its disconnect at once (a test).
+- The write side of the wrapper (close(), the half close, the pause) came with this step, since test 25 needs it; task 3's tests are seen failing by planting its bugs.
+- Every test's server also checks that asyncio logged nothing and that the registry is empty after the stop.
+- Run: test_edge.py, test_uploads.py and test_api_errors.py 99 passed. ruff 0, pyright 0.

@@ -31,6 +31,7 @@ from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
+from starlette.types import Scope
 
 from app.common.clock import Clock, RealClock
 from app.common.errors import ApiError
@@ -69,6 +70,12 @@ IN_FLIGHT: Final = 2                  # 2 at once (section 19, D-226)
 RATE_KEYS_MAX: Final = 10_000
 RATE_SWEEP_S: Final = 60.0            # how often the buckets that are full again are forgotten
 RATE_LIMITED: Final = "too many requests: wait and try again"
+
+
+def is_upload(scope: Scope) -> bool:
+    """Whether an HTTP request is POST /api/jobs, the one route that takes files: the edge middleware gives its body
+    the largest upload's cap (api.py), and the edge its long deadline (app/edge.py)."""
+    return scope["method"] == "POST" and scope["path"] == "/api/jobs"
 
 
 @dataclass(frozen=True)
