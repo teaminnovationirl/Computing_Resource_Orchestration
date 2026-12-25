@@ -703,6 +703,16 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
             self.wire.end()
 
 
+class _Accepted(socket.socket):
+    """An accepted connection's socket whose shutdown() never raises. asyncio calls it just before the close, and an error
+    there, which Windows documents for a connection that its client has reset, would skip the close: the socket would stay
+    open, and its server wait for it at the stop."""
+
+    def shutdown(self, how: int, /) -> None:
+        with contextlib.suppress(OSError):
+            super().shutdown(how)
+
+
 if sys.platform == "win32":
     class AcceptLoop(asyncio.ProactorEventLoop):
         """The Proactor loop with an accept loop of its own. asyncio's has two faults here: at the first accept that fails,
@@ -735,8 +745,10 @@ if sys.platform == "win32":
                     self._failed()
                 else:
                     try:
-                        conn, address = await accepted
+                        taken, address = await accepted
+                        conn = _Accepted(taken.family, taken.type, taken.proto, fileno=taken.detach())
                         try:
+                            conn.setblocking(False)
                             loop._make_socket_transport(conn, protocol_factory(), extra={"peername": address},
                                                         server=server)
                         except BaseException:
@@ -776,7 +788,7 @@ class _Accepts:
 
 
 class EdgeConfig(uvicorn.Config):
-    """uvicorn's configuration with the edge that its connections share."""
+    """uvicorn's configuration with the edge that its connections share, which the app finds at app.state.edge."""
 
     def __init__(self, app: ASGIApp | Callable[..., Any], *, edge: Edge, **options: Any) -> None:
         super().__init__(app, http=CappedHttp, ws=CappedWebSockets, **options)
@@ -796,8 +808,14 @@ def uvicorn_config(app: ASGIApp, *, host: str, port: int, limits: Limits = LIMIT
     stop the server, with exit code 3, before the port is bound.
 
     The event loop is the standard library's on every OS, never uvloop, which uvicorn[standard] installs on Linux: the
-    tests run Windows' Proactor loop and the lab PC Linux's selector loop, whose transports C-4 checks on Linux."""
-    return EdgeConfig(InPieces(app, limits.piece), edge=Edge(limits), host=host, port=port, loop=LOOP, lifespan="on", log_config=None,
-                      access_log=False, server_header=False, proxy_headers=False, ws_max_size=WS_MAX_SIZE,
-                      ws_per_message_deflate=False, ws_ping_interval=WS_PING_S, ws_ping_timeout=WS_PING_TIMEOUT_S,
-                      timeout_keep_alive=limits.keepalive_s, timeout_graceful_shutdown=GRACEFUL_S)
+    tests run Windows' Proactor loop and the lab PC Linux's selector loop, whose transports C-4 checks on Linux.
+
+    app.state.edge is set, for an app that has a state: C-1c's watchdog reads its counts there."""
+    edge = Edge(limits)
+    if (state := getattr(app, "state", None)) is not None:
+        state.edge = edge
+    return EdgeConfig(InPieces(app, limits.piece), edge=edge, host=host, port=port, loop=LOOP, lifespan="on",
+                      log_config=None, access_log=False, server_header=False, proxy_headers=False,
+                      ws_max_size=WS_MAX_SIZE, ws_per_message_deflate=False, ws_ping_interval=WS_PING_S,
+                      ws_ping_timeout=WS_PING_TIMEOUT_S, timeout_keep_alive=limits.keepalive_s,
+                      timeout_graceful_shutdown=GRACEFUL_S)

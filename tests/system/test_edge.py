@@ -15,6 +15,7 @@ import struct
 import sys
 import threading
 import time
+import tracemalloc
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -32,10 +33,9 @@ from starlette.types import Message, Receive, Scope, Send
 from app.connections import EdgeStats, Limits, Place
 from app.edge import PYTHON_ON_WINDOWS, CappedHttp, CappedWebSockets, Edge, EdgeTransport, uvicorn_config
 from tests.helpers import ROOT
-from tests.system.support import wait_for
+from tests.system.support import HOST, Peer, handshake, wait_for
 
 T = TypeVar("T")
-HOST = "127.0.0.1"
 OTHER_HOST = "127.0.0.2"  # a second address of this machine: the edge counts it apart
 GET = b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"
 KIB, MIB = 1024, 1024 * 1024
@@ -227,73 +227,6 @@ def serving(**limits: float) -> Iterator[Edged]:
     assert (edged.stats.open, edged.stats.held) == (0, 0)
     assert left(edged) == []
     assert complaints.lines == []
-
-
-class Peer:
-    """A client on a raw socket, from host's address."""
-
-    def __init__(self, edged: Edged, host: str = HOST, window: int | None = None) -> None:
-        self.sock = socket.socket()
-        if window is not None:  # what this side takes in without reading it
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, window)
-        self.sock.settimeout(6)
-        self.sock.bind((host, 0))
-        self.sock.connect((HOST, edged.port))
-        self._read = b""
-
-    def __enter__(self) -> Peer:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.sock.close()
-
-    def send(self, data: bytes) -> Peer:
-        self.sock.sendall(data)
-        return self
-
-    def _more(self) -> bool:
-        data = self.sock.recv(256 * KIB)
-        self._read += data
-        return bool(data)
-
-    def reply(self) -> tuple[int, dict[str, str], bytes]:
-        """The next answer: its status, headers and body."""
-        while b"\r\n\r\n" not in self._read:
-            assert self._more(), f"the connection ended before an answer: {self._read[:100]!r}"
-        head, _, rest = self._read.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        headers = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
-        self._read, size = rest, int(headers.get("content-length", "0"))
-        while len(self._read) < size:
-            assert self._more(), f"the answer was cut at {len(self._read)} of {size} bytes"
-        body, self._read = self._read[:size], self._read[size:]
-        return int(lines[0].split()[1]), headers, body
-
-    def rest(self) -> bytes:
-        """What still comes until the server ends the connection; ConnectionError when it resets it."""
-        while self._more():
-            pass
-        data, self._read = self._read, b""
-        return data
-
-    def ended(self) -> bool:
-        """Whether the server has ended the connection: an end or a reset, with nothing before it."""
-        try:
-            return self.rest() == b""
-        except ConnectionError:
-            return True
-
-    def upgrade(self, path: str = "/ws") -> Peer:
-        """The WebSocket handshake; what comes after it is left to be read."""
-        self.send(handshake(path))
-        status, _, _ = self.reply()
-        assert status == 101, status
-        return self
-
-
-def handshake(path: str = "/ws", more: bytes = b"", body: bytes = b"") -> bytes:
-    return (b"GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
-            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n%s" % (path.encode(), more, body))
 
 
 def post(path: str, length: int, body: bytes = b"") -> bytes:
@@ -870,6 +803,36 @@ def unframed(answer: bytes) -> tuple[list[bytes], bytes]:
     return lines, body
 
 
+# --- memory (test 17) ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["silent", "idle", "live"])
+def test_a_connection_costs_at_most_100_kib(kind: str):
+    """17. Catches a connection that grows: 4,064 of them are the memory budget's largest line. Most of it is asyncio's read
+    buffer on Windows, 64 KiB each."""
+    with serving(head_s=60, keepalive_s=60) as edged:
+        with Peer(edged) as first:  # what the first connection of a process imports and caches
+            first.send(GET).reply()
+        peers: list[Peer] = []
+        tracemalloc.start()
+        try:
+            before = edged.on_loop(lambda: tracemalloc.get_traced_memory()[0])
+            for _ in range(200):
+                peer = Peer(edged)
+                if kind == "idle":
+                    peer.send(GET).reply()
+                elif kind == "live":
+                    peer.upgrade()
+                peers.append(peer)
+            wait_for(lambda: edged.stats.open == 200, 10, "every connection")
+            each = edged.on_loop(lambda: tracemalloc.get_traced_memory()[0] - before) / 200
+        finally:
+            tracemalloc.stop()
+            for peer in peers:
+                peer.sock.close()
+        print(f"{kind}: {each / KIB:.0f} KiB a connection")
+        assert each <= 100 * KIB
+
+
 # --- live sockets (tests 12, 13, 23, 24) ----------------------------------------------------------------------------------
 
 TEXT, MORE, FIRST, PING, PONG = 0x81, 0x00, 0x01, 0x89, 0x8A  # a frame's first byte; FIRST and MORE leave it unfinished
@@ -1152,6 +1115,23 @@ def test_a_connection_that_cannot_be_served_costs_no_accept(monkeypatch: pytest.
             assert student.send(GET).reply()[0] == 200
         assert len(edged.complaints) == 1 and "planted" in edged.complaints[0]
         edged.complaints.clear()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asyncio shuts a connection down before its close on Windows only")
+def test_an_error_at_the_shutdown_of_a_reset_connection_does_no_harm(monkeypatch: pytest.MonkeyPatch):
+    """Catches asyncio's last step on a connection its client has just reset: Windows documents an error there, and asyncio
+    then skips the close. The socket stays open, its server waits for it at the stop, and each one is a traceback in
+    server.log."""
+    def refused(self: socket.socket, how: int) -> None:
+        raise ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")
+
+    with serving(keepalive_s=1) as edged:
+        monkeypatch.setattr(socket.socket, "shutdown", refused, raising=False)
+        with Peer(edged) as peer:
+            assert peer.send(GET).reply()[0] == 200
+            assert peer.ended()  # closed at the end of its idle time
+        assert edged.stop() < 2
+        assert edged.complaints == []
 
 
 def test_an_error_in_a_callback_reaches_server_log(monkeypatch: pytest.MonkeyPatch, json_log: Path):

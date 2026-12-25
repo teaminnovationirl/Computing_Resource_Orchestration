@@ -55,3 +55,18 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
   - A connection whose protocol could not be made stayed open, held by the accept that waited next. It is closed.
   - After the fixes: 0 lines from asyncio, 0 connections left, both stops under 0.2 s.
 - Run: test_edge.py, test_log_routing.py, test_startup_checks.py and test_startup.py 137 passed, 1 skipped. ruff 0, pyright 0.
+
+### The automatic security review of step 5's commit: 1 finding
+
+| # | Finding | Verdict | Status |
+| --- | --- | --- | --- |
+| 1 | medium: asyncio's logger reaches server.log without a limit, and its _call_connection_lost may raise when it shuts down a connection its client has just reset: a client could turn the log over, login lines with it | Adapted. Not reproduced here: 880 resets at 11 moments, 80 more just before the server's own end, and 320 direct calls of shutdown() after a reset raised nothing. But Windows documents the error, and asyncio then leaves the socket open and still counted by its server, which holds up a stop. So the connection's shutdown never raises, and asyncio's lines are limited to one a minute for each fault, whatever causes them. The review's extra counter in EdgeStats: rejected, there is nothing left to count | fixed: _Accepted in edge.py and Faults in logging.py, a test each, seen failing first (the documented error simulated: the client's connection stayed open) |
+
+## Step 6, task 6: the whole server (2026-12-25)
+
+- app/main.py: NOFILE_NEEDED is 5,120, derived from the caps. app/edge.py: uvicorn_config() sets app.state.edge, so main() and the tests share the one way. The comments that said "until C-1a" are gone. tests/system/support.py: Served takes limits, and Peer and handshake() moved there from test_edge.py.
+- tests/system/test_edge_storm.py: tests 15 (twice), 33, 34, 35 and one for edge_summary in server.log; seen failing first for app.state.edge. Test 17 is in test_edge.py.
+- Test 15 at full size: 2,100 connections open in 1.6 s, 1,800 answers of 200 and 300 hellos 5.7 s later, 0 refused, 0 taken, 0 head timeouts. Beside an attacker on all 600 places: 360 of 360 answers, 60 of 60 hellos, 0 refused, 420 taken.
+- Test 17: 72 KiB a silent connection, 75 KiB an idle one, 83 KiB a live socket (both ends' Python memory; the plan's bound is 100 KiB).
+- Tests 34 and 35: a CSV export of over 1 MiB read slowly arrives byte for byte; two uploads broken off by closed tabs leave no permit, no place, no spool file, and the student's next Run is taken.
+- test_server_options.py: 14 assert lines before, 15 after. The two protocol classes and the loop only; the loop's assertion is now one for each OS.

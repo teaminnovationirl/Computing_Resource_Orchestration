@@ -3,13 +3,15 @@
 Served runs the real server in a thread of the test process: create_app() under uvicorn_config(), the one way main()
 builds it, on a loopback port. While it runs, its lifespan's pool is the process's pool, so the helpers of tests.helpers
 and tests.e4.support that write through tx() work beside it. Page is a browser page on WS /ws/events: it signs in,
-answers pings and keeps every job_state event it receives.
+answers pings and keeps every job_state event it receives. Peer is a client on a raw socket, for what no HTTP library
+would send.
 """
 from __future__ import annotations
 
 import json
 import re
 import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -18,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 import httpx
 import psycopg
@@ -27,11 +29,13 @@ from websockets.sync.client import ClientConnection, connect
 
 from app.common.db import close_pool, init_pool, tx
 from app.config import Config
+from app.connections import Limits
 from app.e1_execution.launcher import Launcher, Worker
-from app.edge import uvicorn_config
+from app.edge import LIMITS, Edge, uvicorn_config
 from app.main import Running, create_app
 from tests.helpers import assert_invariants
 
+HOST: Final = "127.0.0.1"
 LIFECYCLE: Final = ("queued", "admitted", "allocated", "running", "completed", "released")
 PROBLEM: Final = 12  # db/seed.sql's problem, its ten cases in seed_data/problems/12
 STUDENT: Final = "01FE24BCS901"  # db/seed.sql's students, password demo-student
@@ -99,10 +103,10 @@ class Served:
     """The real server on 127.0.0.1 in a thread: create_app(config, **seams) under uvicorn_config(). port 0 lets the
     OS choose one, read once the server is up."""
 
-    def __init__(self, config: Config, *, port: int = 0, **seams: Any) -> None:
+    def __init__(self, config: Config, *, port: int = 0, limits: Limits = LIMITS, **seams: Any) -> None:
         self.config = config
         self.app = create_app(config, **seams)
-        self.server = uvicorn.Server(uvicorn_config(self.app, host="127.0.0.1", port=port))
+        self.server = uvicorn.Server(uvicorn_config(self.app, host="127.0.0.1", port=port, limits=limits))
         self.thread = threading.Thread(target=self._run, name="uvicorn", daemon=True)
         self.port = port
         self.exit_code: int | str | None = None
@@ -138,6 +142,10 @@ class Served:
     def running(self) -> Running:
         return self.app.state.running
 
+    @property
+    def edge(self) -> Edge:
+        return self.app.state.edge
+
     def client(self) -> httpx.Client:
         return httpx.Client(base_url=self.url, timeout=30)
 
@@ -146,6 +154,78 @@ class Served:
         self.server.should_exit = True
         self.thread.join(seconds)
         assert not self.thread.is_alive(), "the server did not stop"
+
+
+class HasPort(Protocol):
+    """A server on loopback: Served here, or test_edge.py's small app."""
+    port: int
+
+
+class Peer:
+    """A client on a raw socket, from host's address."""
+
+    def __init__(self, server: HasPort, host: str = HOST, window: int | None = None) -> None:
+        self.sock = socket.socket()
+        if window is not None:  # what this side takes in without reading it
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, window)
+        self.sock.settimeout(6)
+        self.sock.bind((host, 0))
+        self.sock.connect((HOST, server.port))
+        self._read = b""
+
+    def __enter__(self) -> Peer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.sock.close()
+
+    def send(self, data: bytes) -> Peer:
+        self.sock.sendall(data)
+        return self
+
+    def _more(self) -> bool:
+        data = self.sock.recv(262144)
+        self._read += data
+        return bool(data)
+
+    def reply(self) -> tuple[int, dict[str, str], bytes]:
+        """The next answer: its status, headers and body."""
+        while b"\r\n\r\n" not in self._read:
+            assert self._more(), f"the connection ended before an answer: {self._read[:100]!r}"
+        head, _, rest = self._read.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        headers = {name.lower(): value.strip() for name, _, value in (line.partition(":") for line in lines[1:])}
+        self._read, size = rest, int(headers.get("content-length", "0"))
+        while len(self._read) < size:
+            assert self._more(), f"the answer was cut at {len(self._read)} of {size} bytes"
+        body, self._read = self._read[:size], self._read[size:]
+        return int(lines[0].split()[1]), headers, body
+
+    def rest(self) -> bytes:
+        """What still comes until the server ends the connection; ConnectionError when it resets it."""
+        while self._more():
+            pass
+        data, self._read = self._read, b""
+        return data
+
+    def ended(self) -> bool:
+        """Whether the server has ended the connection: an end or a reset, with nothing before it."""
+        try:
+            return self.rest() == b""
+        except ConnectionError:
+            return True
+
+    def upgrade(self, path: str = "/ws") -> Peer:
+        """The WebSocket handshake; what comes after it is left to be read."""
+        self.send(handshake(path))
+        status, _, _ = self.reply()
+        assert status == 101, status
+        return self
+
+
+def handshake(path: str = "/ws", more: bytes = b"", body: bytes = b"") -> bytes:
+    return (b"GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n%s" % (path.encode(), more, body))
 
 
 @contextmanager

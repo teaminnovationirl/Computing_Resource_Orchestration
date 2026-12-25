@@ -23,6 +23,7 @@ from app.e1_execution.fake_runner import FakeRunner
 from app.e1_execution.launcher import SubprocessLauncher, ThreadLauncher
 from app.e1_execution.sandbox import SandboxError
 from app.common.clock import Clock, RealClock
+from app.edge import LIMITS
 from app.main import (FOLDERS, NOFILE_NEEDED, STATIC_PATH_MAX, TABLES, DataDirLock, StartRefused, _sandbox, _Seams,
                       _Steps, _stop, check_data_dir, check_dsn, check_python, create_app, folder_refusal, main,
                       raise_open_files)
@@ -110,6 +111,11 @@ def test_a_low_hard_limit_and_a_refused_raise_are_warned(json_log: Path):
     assert [line["soft"] for line in logged(json_log, "open_files_low")] == [2048, 1024]
     assert [line["level"] for line in logged(json_log, "open_files_not_raised")] == ["WARNING"]
     assert {line["needed"] for line in logged(json_log, "open_files_low")} == {NOFILE_NEEDED}
+
+
+def test_the_open_files_the_server_needs_follow_the_edges_caps():
+    """Catches a cap on connections raised without the limit that carries it: past it, accepts fail."""
+    assert NOFILE_NEEDED == LIMITS.connections_max + LIMITS.refusals_max + 1056 == 5120
 
 
 def test_an_infinite_hard_limit_raises_the_soft_one_to_what_is_needed(json_log: Path):
