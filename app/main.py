@@ -54,7 +54,7 @@ from app.e4_monitoring.api import install as install_api
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import E4Service, Liveness, LivenessSweep, Pool, open_liveness_pool
 from app.e4_monitoring.recovery import GRACE_S, Recovery, RecoveryPass, reconcile
-from app.edge import uvicorn_config
+from app.edge import PYTHON_ON_WINDOWS, uvicorn_config
 
 if sys.platform == "win32":
     import msvcrt
@@ -228,6 +228,14 @@ def _rlimits() -> Rlimits | None:
         return cast(Rlimits, importlib.import_module("resource"))
     except ImportError:
         return None
+
+
+def check_python(platform: str, version: tuple[int, int]) -> None:
+    """On Windows the edge accepts connections with parts of asyncio that belong to one version of Python (edge.AcceptLoop):
+    with any other the server does not start (D-347). On Linux it uses asyncio's own loop."""
+    if platform == "win32" and version != PYTHON_ON_WINDOWS:
+        raise StartRefused("python_refused", "on Windows the server needs Python %d.%d, and this is Python %d.%d: make "
+                                             ".venv again with that version" % (*PYTHON_ON_WINDOWS, *version))
 
 
 def check_dsn(url: str) -> None:
@@ -413,6 +421,8 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             log.info("data_dir", path=str(cfg.data_dir.resolve()))
             if owner is None:
                 log.info("data_dir_owner_unchecked", reason="Windows: who may write DATA_DIR is NTFS's to decide")
+        with steps.step("python"):
+            check_python(sys.platform, sys.version_info[:2])
         with steps.step("open_files"):
             limits = _rlimits()
             if limits is not None:

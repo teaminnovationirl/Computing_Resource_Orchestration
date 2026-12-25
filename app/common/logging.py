@@ -31,7 +31,10 @@ LIBRARY: Final = logging.getLogger("psycopg")
 # uvicorn's own lines (its start and stop, a failed startup's traceback, a request the app failed); uvicorn logs
 # them only to its stderr otherwise (E47-SF-1). Its access log stays off (edge.py).
 UVICORN: Final = logging.getLogger("uvicorn.error")
-ROUTED: Final = (LOGGER, LIBRARY, UVICORN)
+# asyncio's lines at WARNING and above: an exception in a callback of the edge (app/edge.py) above all, which reaches no
+# caller. A peer cannot cause one at will: the edge drops asyncio's line for a failed accept.
+ASYNCIO: Final = logging.getLogger("asyncio")
+ROUTED: Final = (LOGGER, LIBRARY, UVICORN, ASYNCIO)
 # server.log rotates (Q1-05, D-184): at most LOG_BACKUPS old files of LOG_MAX_BYTES each beside it (proposals).
 LOG_MAX_BYTES: Final = 50 * 1024 * 1024
 LOG_BACKUPS: Final = 5
@@ -160,6 +163,7 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
             logger.addHandler(handler)
     for logger in (LOGGER, UVICORN):
         logger.setLevel(logging.INFO)
-    LIBRARY.setLevel(logging.WARNING)  # the pool's INFO line for every connection it hands out stays out
+    for logger in (LIBRARY, ASYNCIO):  # the pool's INFO line for every connection it hands out stays out
+        logger.setLevel(logging.WARNING)
     for logger in ROUTED:
         logger.propagate = False

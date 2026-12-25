@@ -43,3 +43,15 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
   - After a flood the edge reads on, as after an early answer, so that the code 1008 arrives while the page still sends.
   - A stop beside a socket that its page has just closed: uvicorn sends a second close frame, the library raises, and the rest of the stop is left out. Such a socket is now left to its close.
 - Run: test_edge.py, test_connections.py and test_hub_uvicorn.py 93 passed. ruff 0, pyright 0.
+
+## Step 5, task 5: the operating system (2026-12-25)
+
+- app/edge.py: AcceptLoop on Windows (64 accepts waiting, each going on whatever happens to a connection), tune() and drop_unsent() with Linux's three options, PYTHON_ON_WINDOWS. app/common/logging.py: the asyncio logger in ROUTED at WARNING. app/main.py: check_python(), a step of the startup after logging (python_refused, D-347). requirements.txt: websockets and httptools pinned. docs/NEW_MACHINE.md names Python 3.13.
+- Tests 16, 28, 29, 32, the callback's error in server.log, the refused Python (as a unit and on the real server), and three of the build's own; those of test_edge.py seen failing first with only the names in place. The two about the asyncio logger were written after its change to logging.py had been made, and are seen failing with a planted bug in step 7.
+- Differences from the plan: `cut(reason, reset=True)` became a rule in end(): a connection with bytes that wait for its reader is reset, whoever ends it, so no caller can forget it. The failed accepts are counted, and asyncio's line for them dropped, in AcceptLoop itself.
+- Found by a probe of 880 clients that reset at 11 different moments, with the loop free and held:
+  - A client that left in the middle of an answer caused uvicorn's ERROR "ASGI callable returned without completing response", since step 3: InPieces stopped early. It now sends on, and the wrapper drops the rest.
+  - That alone made asyncio log "socket.send() raised exception." for each piece written after the loss. The wrapper now also asks asyncio's transport whether it is closing.
+  - A connection whose protocol could not be made stayed open, held by the accept that waited next. It is closed.
+  - After the fixes: 0 lines from asyncio, 0 connections left, both stops under 0.2 s.
+- Run: test_edge.py, test_log_routing.py, test_startup_checks.py and test_startup.py 137 passed, 1 skipped. ruff 0, pyright 0.

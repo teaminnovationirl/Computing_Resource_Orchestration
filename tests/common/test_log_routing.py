@@ -31,6 +31,16 @@ def test_uvicorns_lines_reach_server_log(json_log: Path):
     assert failed["level"] == "ERROR" and "the lifespan failed" in failed["traceback"]
 
 
+def test_asyncios_errors_reach_server_log(json_log: Path):
+    """Catches asyncio's logger left out: an exception in a callback of the edge would reach only the console, where no one
+    looks. Its lines below WARNING stay out."""
+    asyncio_log = logging.getLogger("asyncio")
+    asyncio_log.info("Using proactor: IocpProactor")
+    asyncio_log.error("Exception in callback planted()")
+    assert logged(json_log, "Using proactor: IocpProactor") == []
+    assert [line["level"] for line in logged(json_log, "Exception in callback planted()")] == ["ERROR"]
+
+
 def test_psycopgs_quiet_level_is_set_and_restored(tmp_path: Path):
     """Catches configure() relying on psycopg's own WARNING, which psycopg sets only at import and only while the level
     is NOTSET: once a reset left it NOTSET (as reset_logging() did), the pool's INFO line for every connection it

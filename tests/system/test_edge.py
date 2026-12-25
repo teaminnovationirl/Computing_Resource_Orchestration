@@ -9,7 +9,10 @@ import contextlib
 import functools
 import json
 import logging
+import re
 import socket
+import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -17,6 +20,8 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from importlib.metadata import version
+from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import httptools
@@ -25,7 +30,8 @@ import uvicorn
 from starlette.types import Message, Receive, Scope, Send
 
 from app.connections import EdgeStats, Limits, Place
-from app.edge import CappedHttp, CappedWebSockets, EdgeTransport, uvicorn_config
+from app.edge import PYTHON_ON_WINDOWS, CappedHttp, CappedWebSockets, Edge, EdgeTransport, uvicorn_config
+from tests.helpers import ROOT
 from tests.system.support import wait_for
 
 T = TypeVar("T")
@@ -143,8 +149,9 @@ async def answer(send: Send, body: bytes, status: int = 200, *, close: bool = Fa
 class Edged:
     """The app under uvicorn_config() with these limits, on a loopback port."""
 
-    def __init__(self, limits: Limits) -> None:
+    def __init__(self, limits: Limits, complaints: list[str] | None = None) -> None:
         self.app = App()
+        self.complaints = [] if complaints is None else complaints  # what asyncio has logged
         self.config = uvicorn_config(self.app, host=HOST, port=0, limits=limits)
         self.server = uvicorn.Server(self.config)
         self.thread = threading.Thread(target=self.server.run, name="uvicorn", daemon=True)
@@ -206,11 +213,11 @@ class Complaints(logging.Handler):
 @contextmanager
 def serving(**limits: float) -> Iterator[Edged]:
     """The edge with these limits until the block ends. After the stop nothing of any connection is left, and no callback
-    has failed."""
+    has failed: a test that makes one fail clears edged.complaints."""
     complaints = Complaints()
     logging.getLogger("asyncio").addHandler(complaints)
     try:
-        edged = Edged(Limits(**cast(Any, limits)))
+        edged = Edged(Limits(**cast(Any, limits)), complaints.lines)
         try:
             yield edged
         finally:
@@ -1045,6 +1052,195 @@ def test_a_stop_beside_a_socket_that_is_closing():
         assert page.rest() == b"\x88\x02\x03\xe8"
 
 
+# --- the operating system (tests 16, 28, 29, 32) --------------------------------------------------------------------------
+
+def reset(sock: socket.socket) -> None:
+    """The connection ended by a reset, as a client that breaks off, or an attacker, ends it."""
+    windows = sys.platform == "win32"
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if windows else "ii", 1, 0))
+    sock.close()
+
+
+@pytest.mark.parametrize("accepts", [1, 64])
+def test_resets_before_the_accept_do_not_end_the_server(accepts: int):
+    """28. Catches asyncio's accept loop on Windows, which closes the listening socket at the first accept that fails: one
+    client that connects and resets while the event loop is busy ends the service until a restart. And its line for each
+    of them, which any client could fill server.log with."""
+    with serving(accepts=accepts) as edged:
+        assert edged.app.loop is not None
+        for _ in range(5):
+            edged.app.loop.call_soon_threadsafe(time.sleep, 0.05)
+            for _ in range(10):
+                reset(socket.create_connection((HOST, edged.port), 6))
+        for _ in range(50):
+            with Peer(edged) as student:
+                assert student.send(GET).reply()[0] == 200
+        if accepts == 1 and sys.platform == "win32":  # with 64 Windows had accepted these before their reset
+            assert edged.stats.accept_failures > 0
+
+
+def test_waiting_connections_are_accepted_many_at_a_time():
+    """29. Catches one accept for each turn of the loop on Windows: 200 connections fill its queue, and the students of a
+    lab that opens the page together would wait seconds for a turn, or be refused."""
+    with serving() as edged:
+        loop, turns = edged.app.loop, 0
+        assert loop is not None
+        held, counted = threading.Event(), threading.Event()
+
+        def turn() -> None:
+            nonlocal turns
+            if edged.stats.admitted == 150:
+                counted.set()
+            else:
+                turns += 1
+                loop.call_soon(turn)
+
+        def hold() -> None:
+            held.wait(20)
+            turn()
+
+        loop.call_soon_threadsafe(hold)
+        students = [socket.create_connection((HOST, edged.port), 6) for _ in range(150)]
+        assert edged.stats.admitted == 0
+        held.set()
+        assert counted.wait(20)
+        for student in students:
+            student.close()
+        assert turns <= 10
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the accept loop is the edge's own on Windows only")
+def test_an_accept_that_cannot_start_is_tried_again_after_a_while(monkeypatch: pytest.MonkeyPatch):
+    """Catches a server that is out of sockets for a moment and never accepts again, or that tries again at once and for
+    ever: its loop would do nothing else."""
+    failed = 0
+    proactor = cast(Any, asyncio).IocpProactor
+    real = proactor._get_accept_socket
+
+    def out_of_buffers(self: Any, family: int) -> socket.socket:
+        nonlocal failed
+        if failed < 3:
+            failed += 1
+            raise OSError(10055, "no buffer space")
+        return real(self, family)
+
+    monkeypatch.setattr("app.edge.ACCEPT_AGAIN_S", 0.2)
+    monkeypatch.setattr(proactor, "_get_accept_socket", out_of_buffers)
+    begun = time.monotonic()
+    with serving(accepts=1) as edged, Peer(edged) as student:
+        assert student.send(GET).reply()[0] == 200
+        assert time.monotonic() - begun >= 0.6
+        assert edged.stats.accept_failures == 3
+
+
+def test_a_connection_that_cannot_be_served_costs_no_accept(monkeypatch: pytest.MonkeyPatch):
+    """Catches an accept ended by an error that is no OSError: each would take one of the 64 with it."""
+    real, failures = CappedHttp.__init__, 0
+
+    def failing(self: CappedHttp, *args: Any, **kwargs: Any) -> None:
+        nonlocal failures
+        if failures == 0:
+            failures += 1
+            raise MemoryError("planted")
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(CappedHttp, "__init__", failing)
+    with serving(accepts=1) as edged:
+        with Peer(edged) as unlucky:
+            assert unlucky.ended()
+        with Peer(edged) as student:
+            assert student.send(GET).reply()[0] == 200
+        assert len(edged.complaints) == 1 and "planted" in edged.complaints[0]
+        edged.complaints.clear()
+
+
+def test_an_error_in_a_callback_reaches_server_log(monkeypatch: pytest.MonkeyPatch, json_log: Path):
+    """Catches asyncio's logger left out of server.log: a fault in the edge itself would reach only the console."""
+    def failing(self: CappedHttp) -> None:
+        raise RuntimeError("planted")
+
+    with serving(head_s=1) as edged:
+        monkeypatch.setattr(CappedHttp, "_settle", failing)
+        with Peer(edged) as peer:
+            peer.send(b"GET")
+            wait_for(lambda: edged.complaints != [], 5, "asyncio's line")
+        edged.complaints.clear()
+    [line] = [line for line in map(json.loads, json_log.read_text(encoding="utf-8").splitlines())
+              if "planted" in line.get("traceback", "")]
+    assert line["level"] == "ERROR"
+
+
+class Recorded(asyncio.Transport):
+    """A transport that writes down the socket options set on it and its end; what is written to it waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.did: list[object] = []
+        self.waiting = 0
+
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
+        return self if name == "socket" else default
+
+    def getpeername(self) -> tuple[str, int]:
+        return HOST, 50000
+
+    def setsockopt(self, *option: object) -> None:
+        self.did.append(option)
+
+    def set_write_buffer_limits(self, high: int | None = None, low: int | None = None) -> None:
+        pass
+
+    def get_write_buffer_size(self) -> int:
+        return self.waiting
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self.waiting += len(data)
+
+    def is_closing(self) -> bool:
+        return False
+
+    def abort(self) -> None:
+        self.did.append("abort")
+
+
+@pytest.mark.parametrize("linux", [True, False])
+def test_the_socket_options_linux_needs(monkeypatch: pytest.MonkeyPatch, linux: bool):
+    """16. Catches a peer that vanished held for 15 minutes, a send buffer of up to 4 MiB a connection that no budget here
+    sees, and the bytes of a reader that was cut for not reading, kept by the kernel after the cut. The three are Linux's:
+    on Windows the same numbers name other options."""
+    monkeypatch.setattr("app.edge.LINUX", linux)
+
+    async def played() -> list[list[object]]:
+        did = []
+        for unread in (b"", b"x"):
+            edge, transport = Edge(Limits()), Recorded()
+            wire = EdgeTransport(transport, cast(Any, None), edge, asyncio.get_running_loop())
+            if unread:
+                wire.write(unread)
+            wire.end()
+            did.append(transport.did)
+        return did
+
+    read, not_read = asyncio.run(played())
+    timeout, buffer = (socket.IPPROTO_TCP, 18, 75_000), (socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * KIB)
+    linger = (socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    assert read == ([timeout, buffer, "abort"] if linux else ["abort"])
+    assert not_read == ([timeout, buffer, linger, "abort"] if linux else ["abort"])
+
+
+def test_the_versions_the_edge_was_checked_with():
+    """32. The edge relies on the insides of these. Before a number here changes, read the table "What breaks if uvicorn
+    is upgraded" in docs/plans/C-1a.md, question 5, and run tests/system/test_edge.py, test_edge_storm.py,
+    test_server_options.py and tests/e4/test_hub_uvicorn.py with the new version, on Windows and on Linux."""
+    checked = {"uvicorn": "0.54.0", "websockets": "17.4", "httptools": "0.9.0"}
+    why = "read this test's docstring before changing a version"
+    assert {name: version(name) for name in checked} == checked, why
+    pinned = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert dict(re.findall(r"^(uvicorn|websockets|httptools)(?:\[\w+\])?==([\d.]+)", pinned, re.MULTILINE)) == checked, why
+    if sys.platform == "win32":
+        assert sys.version_info[:2] == PYTHON_ON_WINDOWS == (3, 13), why
+
+
 # --- what staff read ------------------------------------------------------------------------------------------------------
 
 def test_the_summary_names_the_address_once_a_minute(caplog: pytest.LogCaptureFixture):
@@ -1060,3 +1256,16 @@ def test_the_summary_names_the_address_once_a_minute(caplog: pytest.LogCaptureFi
         assert fields["taken"] >= 1
         assert (fields["busiest"], fields["busiest_open"]) == (HOST, 3)
         assert "silent" not in fields or fields["silent"] >= 1
+
+
+def test_a_client_that_leaves_in_the_middle_of_an_answer_is_no_error(caplog: pytest.LogCaptureFixture):
+    """Catches a line at ERROR that any client can cause at will: uvicorn's "returned without completing response", for an
+    answer given up in the middle."""
+    with serving() as edged, caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        for path in ("/size/3000000", "/file/3000000", "/chunked"):
+            for _ in range(10):
+                with Peer(edged, window=4 * KIB) as leaver:
+                    leaver.send(b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % path.encode())
+                    assert leaver.sock.recv(100)
+        wait_for(lambda: edged.stats.open == 0, 5, "every end")
+        assert [record.getMessage() for record in caplog.records] == []

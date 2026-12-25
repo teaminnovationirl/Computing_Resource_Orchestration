@@ -2,9 +2,10 @@
 
 A checklist for each machine that runs the server with SANDBOX_BACKEND=docker: the development laptop, the owner's
 desktop, the lab PC (E1-3's design 14, D-273). Run the steps in order from the repository root, with a virtual
-environment in .venv holding requirements.txt and requirements-dev.txt (the tests need the second). Each step gives
-its command and what success prints. Commands are
-PowerShell; on Linux use `export NAME=value`, `./scripts/reset_db.sh` and `.venv/bin/python`.
+environment in .venv holding requirements.txt and requirements-dev.txt (the tests need the second). On Windows make it
+with Python 3.13, any 3.13.x: `py -3.13 -m venv .venv`. With another version the server refuses to start there, and
+server.log's python_refused line says so (D-347); Linux takes 3.11 or later. Each step gives its command and what success
+prints. Commands are PowerShell; on Linux use `export NAME=value`, `./scripts/reset_db.sh` and `.venv/bin/python`.
 
 The demo machine's database and service set-up are slice C-4's. Never give it docker-compose.yml's database, which
 turns fsync, synchronous_commit and full_page_writes off.

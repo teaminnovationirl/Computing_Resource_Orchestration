@@ -19,13 +19,19 @@ What a connection may do:
 - A live socket: WS_WAITING_MAX messages, or pieces of one, that the app has not taken, WS_FRAMES_PER_S frames of any
   kind, and WS_BUFFER_MAX bytes that its page has not read. The hub has its own rules, and sees messages only.
 
-What relies on uvicorn's internals is listed in docs/plans/C-1a.md, question 5, with the tests that hold it.
+On Windows the connections are also accepted here (AcceptLoop), since asyncio's own accept loop ends for good at the
+first client that resets too early.
+
+What relies on uvicorn's and asyncio's internals is listed in docs/plans/C-1a.md, question 5, with the tests that hold it.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import socket
+import struct
+import sys
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any, Final, cast
@@ -44,6 +50,10 @@ from app.e4_monitoring.auth import address_key
 from app.e4_monitoring.uploads import is_upload
 
 LOOP: Final = "asyncio"            # the standard library's ("auto" picks uvloop on Linux): a proposal, C-1b's review
+PYTHON_ON_WINDOWS: Final = (3, 13)  # AcceptLoop was checked with its asyncio alone; main() refuses another (D-347)
+ACCEPT_AGAIN_S: Final = 1.0        # before the next try when an accept cannot start: Windows is out of sockets
+LINUX: Final = sys.platform == "linux"
+TCP_USER_TIMEOUT: Final = 18       # linux/tcp.h's number: the socket module has the name on Linux only
 WS_MAX_SIZE: Final = 8192          # a frame past 8 KiB closes the socket before the hub's 4 KiB check (D-237)
 WS_PING_S: Final = 20.0            # uvicorn pings each socket every 20 s and drops it without a pong in 20 s more
 WS_PING_TIMEOUT_S: Final = 20.0
@@ -127,7 +137,7 @@ class _Answer:
                 piece = body[at:at + self._piece]
                 at += len(piece)
                 await self._send({"type": "http.response.body", "body": piece, "more_body": more or at < len(body)})
-                if at >= len(body) or wire.is_closing():
+                if at >= len(body):  # not when the connection has ended either: uvicorn would log an answer cut short
                     return
         finally:
             wire.holds(0)
@@ -169,6 +179,23 @@ class Edge:
                         held=self.stats.held, held_max=self.stats.held_max, busiest=busiest, busiest_open=most)
 
 
+def tune(sock: Any, limits: Limits) -> None:
+    """On Linux: a peer that vanished is given up after TCP_USER_TIMEOUT_S, not 15 minutes, and what the kernel holds for a
+    reader stays small, where it would grow to 4 MiB a connection outside every budget here. Windows does both by itself."""
+    if LINUX:
+        with contextlib.suppress(OSError):  # already reset: its end is on the way
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_USER_TIMEOUT, limits.tcp_user_timeout_s * 1000)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, limits.send_buffer)
+
+
+def drop_unsent(sock: Any) -> None:
+    """On Linux: the socket's close resets the connection, so the kernel does not keep, and send, what a reader left
+    unread."""
+    if LINUX:
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
 class EdgeTransport(asyncio.Transport):
     """A connection's transport as its protocol sees it. Everything passes through; on the way it keeps the place in the
     registry, one read deadline (due()) and one write deadline (a pause without a piece read, PAUSED_S), and it decides
@@ -198,6 +225,7 @@ class EdgeTransport(asyncio.Transport):
         self._read_timer: asyncio.TimerHandle | None = None
         self._write_timer: asyncio.TimerHandle | None = None
         transport.set_write_buffer_limits(high=0)
+        tune(transport.get_extra_info("socket"), edge.limits)
         edge.places.admit(self.place)
         if self.place.refused:
             edge.noticed()
@@ -229,7 +257,7 @@ class EdgeTransport(asyncio.Transport):
         return self._transport.get_write_buffer_size()
 
     def write(self, data: bytes | bytearray | memoryview) -> None:
-        if self._closing:
+        if self.is_closing():  # asyncio's transport too: written to once it is lost, it logs a line each time
             return
         if self.place.rest:  # what is written has left the app
             self.holds(max(0, self.place.rest - len(data)))
@@ -352,6 +380,8 @@ class EdgeTransport(asyncio.Transport):
         """Ended at once: nothing that waits is sent. connection_lost() follows in the loop's next step."""
         if not self.ended:
             self.gone()
+            if self._paused:
+                drop_unsent(self._transport.get_extra_info("socket"))
             self._transport.abort()
 
     def gone(self) -> None:
@@ -673,12 +703,89 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
             self.wire.end()
 
 
+if sys.platform == "win32":
+    class AcceptLoop(asyncio.ProactorEventLoop):
+        """The Proactor loop with an accept loop of its own. asyncio's has two faults here: at the first accept that fails,
+        which any client causes by a reset before its turn, it closes the listening socket for good; and it takes one
+        connection a turn, so that 200 waiting ones fill Windows' queue. This one has `accepts` of them waiting at a time,
+        and each goes on whatever happens to a connection."""
+
+        def __init__(self, edge: Edge) -> None:
+            super().__init__()
+            self._edge = edge
+
+        def _start_serving(self, protocol_factory: Callable[[], asyncio.BaseProtocol], sock: socket.socket,
+                           sslcontext: Any = None, server: Any = None, *args: Any, **kwargs: Any) -> None:
+            if sslcontext is not None:  # HTTPS: asyncio's own loop, with both faults (a note for X-5, D-348)
+                cast(Any, super())._start_serving(protocol_factory, sock, sslcontext, server, *args, **kwargs)
+                return
+            cast(Any, self)._accept_futures[sock.fileno()] = _Accepts(
+                [self.create_task(self._accepting(protocol_factory, sock, server))
+                 for _ in range(self._edge.limits.accepts)])
+
+        async def _accepting(self, protocol_factory: Callable[[], asyncio.BaseProtocol], sock: socket.socket,
+                             server: Any) -> None:
+            loop = cast(Any, self)
+            while True:
+                wait = 0.0  # one connection for each turn of the loop, or a flood of them would be all that it does
+                try:
+                    accepted = loop._proactor.accept(sock)
+                except OSError:
+                    wait = ACCEPT_AGAIN_S
+                    self._failed()
+                else:
+                    try:
+                        conn, address = await accepted
+                        try:
+                            loop._make_socket_transport(conn, protocol_factory(), extra={"peername": address},
+                                                        server=server)
+                        except BaseException:
+                            conn.close()
+                            raise
+                    except OSError:
+                        self._failed()
+                    except Exception as exc:  # noqa: BLE001 (logged; the next connection is served)
+                        self.call_exception_handler({"message": "A connection could not be served", "exception": exc})
+                await asyncio.sleep(wait)
+                if sock.fileno() == -1:
+                    return
+
+        def _failed(self) -> None:
+            self._edge.stats.accept_failures += 1
+            self._edge.noticed()
+
+        def call_exception_handler(self, context: dict[str, Any]) -> None:
+            """Without asyncio's line for a failed accept, whose exception has been counted here: any client can cause it."""
+            task = context.get("future")
+            if isinstance(task, asyncio.Task) and isinstance(context.get("exception"), OSError) and (
+                    getattr(task.get_coro(), "__name__", "") == "accept_coro"):
+                return
+            super().call_exception_handler(context)
+
+
+class _Accepts:
+    """The accepts that wait on one listening socket, where asyncio keeps the single future of its own: it only ever
+    cancels that."""
+
+    def __init__(self, tasks: list[asyncio.Task[None]]) -> None:
+        self._tasks = tasks
+
+    def cancel(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+
+
 class EdgeConfig(uvicorn.Config):
     """uvicorn's configuration with the edge that its connections share."""
 
     def __init__(self, app: ASGIApp | Callable[..., Any], *, edge: Edge, **options: Any) -> None:
         super().__init__(app, http=CappedHttp, ws=CappedWebSockets, **options)
         self.edge = edge
+
+    def get_loop_factory(self) -> Callable[[], asyncio.AbstractEventLoop] | None:
+        if sys.platform == "win32":
+            return lambda: AcceptLoop(self.edge)
+        return super().get_loop_factory()
 
 
 def uvicorn_config(app: ASGIApp, *, host: str, port: int, limits: Limits = LIMITS) -> EdgeConfig:
