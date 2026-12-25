@@ -197,7 +197,12 @@ class Connections:
     def upgraded(self, place: Place) -> None:
         """It is a live socket from now on: the hub closes its own, and its bytes have a cap of their own."""
         place.live = True
+        place.waits = False
         self._leave(place)
+
+    def closing(self, place: Place) -> None:
+        """A live socket is over, all but its last bytes: from now on it can be taken, as any other that waits."""
+        place.live = False
 
     def paused(self, place: Place, buffered: int) -> None:
         """Its reader lets buffered bytes wait in the transport. Said again without resumed(), it keeps its turn."""

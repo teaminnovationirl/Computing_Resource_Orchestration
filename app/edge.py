@@ -16,6 +16,8 @@ What a connection may do:
 - An early answer, a refusal above all, reaches a client that is still sending: the answer, the end of our side, then
   what still arrives is read and dropped for up to BODY_S. An instant close would reset the connection, and the client
   would lose the answer with it.
+- A live socket: WS_WAITING_MAX messages, or pieces of one, that the app has not taken, WS_FRAMES_PER_S frames of any
+  kind, and WS_BUFFER_MAX bytes that its page has not read. The hub has its own rules, and sees messages only.
 
 What relies on uvicorn's internals is listed in docs/plans/C-1a.md, question 5, with the tests that hold it.
 """
@@ -33,6 +35,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 from uvicorn.protocols.utils import get_remote_addr
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
+from websockets.frames import CloseCode, Frame
 
 from app.common.logging import log
 from app.connections import Connections, Limits, Place
@@ -232,6 +235,9 @@ class EdgeTransport(asyncio.Transport):
             self.holds(max(0, self.place.rest - len(data)))
         self._transport.write(data)
         waiting = self._transport.get_write_buffer_size()
+        if self.handed_over and waiting > self._edge.limits.ws_buffer_max:
+            self.cut("buffer_cut")  # pongs above all: uvicorn writes one for each ping, and waits for no reader
+            return
         if waiting > self._edge.limits.write_high and not self._stalled:
             self._stalled = True
             self._protocol.stall()
@@ -244,16 +250,21 @@ class EdgeTransport(asyncio.Transport):
 
     def close(self) -> None:
         """No more is written; what waits still leaves, within PAUSED_S. While the peer may still be sending, our side
-        ends and what arrives is read and dropped for up to BODY_S, so that it can read the answer."""
+        ends and what arrives is read and dropped for up to BODY_S, so that it can read the answer. A live socket whose
+        reader has already made the app wait is cut at once: the hub waited for it as long as it does."""
         if self._closing:
             return
+        if self.handed_over and self._stalled:
+            self.cut("closing_cut")
+            return
         self._closing = self.deaf = True
+        self._edge.places.closing(self.place)
         self.due(None, None)
         waiting = self._transport.get_write_buffer_size()
         if waiting:
             self._pause(waiting)
         if self.unread and not self.stopping:
-            self._edge.stats.drained += 1
+            self.count("drained")
             self._edge.places.arriving(self.place)
             self._transport.resume_reading()
             if not waiting:
@@ -319,13 +330,17 @@ class EdgeTransport(asyncio.Transport):
 
     # --- the end ---
 
+    def count(self, reason: str) -> None:
+        """One more under reason, a field of EdgeStats."""
+        stats = self._edge.stats
+        setattr(stats, reason, getattr(stats, reason) + 1)
+        if reason in _NOTED:
+            self._edge.noticed()
+
     def cut(self, reason: str) -> None:
-        """Ended at once, and counted under reason (a field of EdgeStats)."""
+        """Ended at once, and counted under reason."""
         if not self.ended:
-            stats = self._edge.stats
-            setattr(stats, reason, getattr(stats, reason) + 1)
-            if reason in _NOTED:
-                self._edge.noticed()
+            self.count(reason)
             self.end()
 
     def _taken(self, _reason: str) -> None:
@@ -378,8 +393,7 @@ class CappedHttp(HttpToolsProtocol):
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         edge = cast("EdgeConfig", self.config).edge
-        self.limits, self.places, self.stats = edge.limits, edge.places, edge.stats
-        self._noticed = edge.noticed
+        self.limits, self.places = edge.limits, edge.places
         self.wire = EdgeTransport(transport, self, edge, self.loop)
         super().connection_made(self.wire)
         if self.wire.place.refused:
@@ -474,8 +488,7 @@ class CappedHttp(HttpToolsProtocol):
             # and be read as that answer: so the first one ends the connection instead (D-346).
             self.cycle.keep_alive = False
             self.wire.unread = self.wire.deaf = True
-            self.stats.pipelined += 1
-            self._noticed()
+            self.wire.count("pipelined")
             raise _Stop
         if self.cycle is not None:
             self._head_by = self.loop.time() + self.limits.head_s
@@ -552,24 +565,79 @@ class CappedHttp(HttpToolsProtocol):
 
 
 class CappedWebSockets(WebSocketsSansIOProtocol):
-    """uvicorn's WebSocket protocol on the same EdgeTransport as the HTTP connection it was."""
+    """uvicorn's WebSocket protocol on the same EdgeTransport as the HTTP connection it was, with a limit on what one page
+    may send. The library parses all the frames of a read before anyone looks, 43,690 of them in 256 KiB, so it is given
+    slices of WS_SLICE, and nothing more after the slice that passes a limit."""
 
     wire: EdgeTransport
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.wire = cast(EdgeTransport, transport)
+        self.limits = cast("EdgeConfig", self.config).edge.limits
+        self._second = self.loop.time()  # when the second that _frames counts began
+        self._frames = 0
         self.wire.hand_over(self)
         if self.wire.place.refused:
             self.app = busy
         super().connection_made(transport)
 
+    # --- what arrives ---
+
     def data_received(self, data: bytes) -> None:
-        super().data_received(data)
-        if self.conn.handshake_exc is not None and not self.handshake_initiated:
-            # A handshake the library cannot read (too many headers, a line too long, a body): it has noted that, with an
-            # answer for some, and uvicorn does not look. Nothing would ever answer or end the connection.
-            self.transport.write(b"".join(self.conn.data_to_send()))
-            self.transport.close()
+        for at in range(0, len(data), self.limits.ws_slice):
+            if self.wire.deaf:
+                return
+            super().data_received(data[at:at + self.limits.ws_slice])
+            if self.conn.handshake_exc is not None and not self.handshake_initiated:
+                # A handshake the library cannot read (too many headers, a line too long, a body): it has noted that, with
+                # an answer for some, and uvicorn does not look. Nothing would ever answer or end the connection.
+                self.transport.write(b"".join(self.conn.data_to_send()))
+                self.transport.close()
+
+    def handle_events(self) -> None:
+        now = self.loop.time()
+        if now - self._second >= 1:
+            self._second, self._frames = now, 0
+        self._frames += len(self.conn.events)
+        if self._frames > self.limits.ws_frames_per_s:
+            self.conn.events_received()
+            self._flooded()
+        else:
+            super().handle_events()
+
+    def handle_cont(self, event: Frame) -> None:
+        if len(self.frames) >= self.limits.ws_waiting_max:
+            self._flooded()
+        if not self.wire.deaf:
+            super().handle_cont(event)
+
+    def send_receive_event_to_app(self) -> None:
+        if self.queue.qsize() >= self.limits.ws_waiting_max:
+            self._flooded()
+        if not self.wire.deaf:  # the rest of a slice that passed a limit is dropped
+            super().send_receive_event_to_app()
+
+    def _flooded(self) -> None:
+        """More than a page ever sends: closed with 1008, and the app is told at once, before what still waits for it. Read
+        on, as after an early answer, or a page still sending would lose the code."""
+        if self.wire.deaf:
+            return
+        waiting = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        self.frames = []
+        if not self.handshake_complete:  # no code can be sent yet, and the app must see its connect first
+            for message in waiting[:1]:
+                if message["type"] == "websocket.connect":
+                    self.queue.put_nowait(message)
+            self.wire.cut("ws_floods")
+            return
+        self.wire.count("ws_floods")
+        self.queue.put_nowait({"type": "websocket.disconnect", "code": CloseCode.POLICY_VIOLATION, "reason": ""})
+        self.conn.fail(CloseCode.POLICY_VIOLATION)
+        self.transport.write(b"".join(self.conn.data_to_send()))
+        self.wire.unread = True
+        self.transport.close()
+
+    # --- what leaves ---
 
     async def send(self, message: Any) -> None:
         await super().send(message)
@@ -594,6 +662,15 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
 
     def flow_on(self) -> None:
         super().resume_writing()
+
+    def shutdown(self) -> None:
+        """The server stops. A socket that is closing already is left to it, or ended if it is only read on: uvicorn would
+        send it a second close frame, which the library refuses with an exception that ends the stop half done."""
+        self.wire.stopping = True
+        if not self.wire.is_closing():
+            super().shutdown()
+        elif self.wire.unread:
+            self.wire.end()
 
 
 class EdgeConfig(uvicorn.Config):

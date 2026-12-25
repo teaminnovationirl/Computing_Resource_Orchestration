@@ -32,3 +32,14 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
   - The approved order (paused ones only when nothing waits) lost 89 of 3,000 honest requests to a client holding unread answers at the cap. Asked; the owner chose one line for both (D-351): 0 of 4,500.
 - An automatic security review of step 2's commit: 1 finding, high, confirmed with 5 tests, adopted, fixed. A WebSocket handshake that the websockets library cannot read (over 128 headers, a line over 8,192 bytes, a body) got no answer and no end from uvicorn, and its connection was already counted as a live socket: no deadline, never taken, without a login. Now the head's deadline and the turn stay until the app accepts, and a handshake the library has given up is ended at once.
 - Run: test_edge.py 53 passed, test_connections.py 26 passed. ruff 0, pyright 0.
+
+## Step 4, task 4: live sockets (2026-12-25)
+
+- app/edge.py: CappedWebSockets gives the library slices of WS_SLICE and closes with 1008 past 100 frames in a second, 16 messages that wait, or 16 pieces of one; the queue is emptied but for the disconnect. EdgeTransport cuts a live socket past WS_BUFFER_MAX (buffer_cut), and at its close when its reader has already made the app wait (closing_cut).
+- Tests 12, 13, 23, 24 and seven of the build's own; ten seen failing first, and the healthy close and the honest page hold the limits from the other side. Test 23 and the pieces of test 24 lift the limit on frames, so each limit is shown to hold by itself.
+- "Paused" in the closing rule is read as past WRITE_HIGH, where the app is made to wait: on Windows a healthy socket's close code itself still waits for a step of the loop, and would be lost.
+- Beyond the plan, each with a test:
+  - Connections.closing(): a closed socket whose last bytes wait can be taken, and its bytes count in the budget. It held its place for up to PAUSED_S after the hub had freed its slot, so one login could have filled the cap by opening and closing sockets.
+  - After a flood the edge reads on, as after an early answer, so that the code 1008 arrives while the page still sends.
+  - A stop beside a socket that its page has just closed: uvicorn sends a second close frame, the library raises, and the rest of the stop is left out. Such a socket is now left to its close.
+- Run: test_edge.py, test_connections.py and test_hub_uvicorn.py 93 passed. ruff 0, pyright 0.

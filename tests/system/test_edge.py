@@ -25,7 +25,7 @@ import uvicorn
 from starlette.types import Message, Receive, Scope, Send
 
 from app.connections import EdgeStats, Limits, Place
-from app.edge import CappedHttp, uvicorn_config
+from app.edge import CappedHttp, CappedWebSockets, EdgeTransport, uvicorn_config
 from tests.system.support import wait_for
 
 T = TypeVar("T")
@@ -70,6 +70,14 @@ class App:
         await send({"type": "websocket.accept"})
         if scope["path"] == "/ws/held":
             await asyncio.to_thread(self.release.wait)
+        elif scope["path"] == "/ws/bye":
+            await send({"type": "websocket.send", "text": "x" * 8 * KIB})
+            await send({"type": "websocket.close", "code": 4401})
+        elif scope["path"] == "/ws/slow":  # as the hub ends a page that does not read: it waits a little, then leaves
+            with contextlib.suppress(TimeoutError):
+                while True:
+                    await asyncio.wait_for(send({"type": "websocket.send", "bytes": big(64 * KIB)}), 0.3)
+            return
         while (message := await receive())["type"] != "websocket.disconnect":
             self.messages.append(message)
         self.messages.append(message)
@@ -853,6 +861,188 @@ def unframed(answer: bytes) -> tuple[list[bytes], bytes]:
             whole, body = whole + rest[:int(size, 16)], rest[int(size, 16) + 2:]
         body = whole
     return lines, body
+
+
+# --- live sockets (tests 12, 13, 23, 24) ----------------------------------------------------------------------------------
+
+TEXT, MORE, FIRST, PING, PONG = 0x81, 0x00, 0x01, 0x89, 0x8A  # a frame's first byte; FIRST and MORE leave it unfinished
+CLOSED_1008 = b"\x88\x02\x03\xf0"
+
+
+def frame(kind: int, payload: bytes = b"") -> bytes:
+    """A client's frame, masked with zeros."""
+    assert len(payload) < 126
+    return bytes((kind, 0x80 | len(payload), 0, 0, 0, 0)) + payload
+
+
+@dataclass
+class Seen:
+    """What the WebSocket protocol was given and kept, looked at after each slice."""
+    frames: int = 0
+    queued: int = 0
+    pieces: int = 0
+
+
+@pytest.fixture
+def seen(monkeypatch: pytest.MonkeyPatch) -> Seen:
+    seen = Seen()
+    real = CappedWebSockets.handle_events
+
+    def counted(self: CappedWebSockets) -> None:
+        seen.frames += len(self.conn.events)
+        real(self)
+        seen.queued = max(seen.queued, self.queue.qsize())
+        seen.pieces = max(seen.pieces, len(self.frames))
+
+    monkeypatch.setattr(CappedWebSockets, "handle_events", counted)
+    return seen
+
+
+def flood(edged: Edged, frames: bytes) -> int:
+    """frames in one read, as Linux gives 256 KiB, to the only connection: the messages that wait for the app after it."""
+    protocol = cast(CappedWebSockets, edged.protocol())
+
+    def read() -> int:
+        protocol.data_received(frames)
+        return protocol.queue.qsize()
+
+    return edged.on_loop(read)
+
+
+def test_one_read_of_messages_queues_sixteen(seen: Seen):
+    """23. Catches a read whose messages all wait for the app (43,690 before), and a queue kept after the close. The limit
+    on frames is lifted here: this one must hold by itself."""
+    with serving(ws_frames_per_s=10**9) as edged, Peer(edged) as page:
+        page.upgrade("/ws/held")
+        seen.frames = 0
+        assert flood(edged, frame(TEXT) * (256 * KIB // 6)) == 1  # the disconnect alone
+        assert seen.queued <= 16
+        assert seen.frames <= 16 + 4 * KIB // 6
+        assert page.rest() == CLOSED_1008
+        assert edged.stats.ws_floods == 1
+
+
+@pytest.mark.parametrize(("first", "each", "limits"), [
+    (FIRST, MORE, {"ws_frames_per_s": 10**9}),  # the limit on pieces must hold by itself
+    (PING, PING, {}), (PONG, PONG, {})], ids=["pieces", "pings", "pongs"])
+def test_one_read_of_small_frames_is_cut_within_a_slice(seen: Seen, first: int, each: int, limits: dict[str, int]):
+    """24. Catches the frames the hub never sees, so its limit of 10 messages a second does not either: the pieces of one
+    unfinished message, kept one by one, and pings and pongs."""
+    with serving(**limits) as edged, Peer(edged) as page:
+        page.upgrade()
+        seen.frames = 0
+        flood(edged, frame(first) + frame(each) * (256 * KIB // 6 - 1))
+        assert seen.pieces <= 16
+        assert seen.frames <= 100 + 4 * KIB // 6
+        assert page.rest().endswith(CLOSED_1008)
+        assert edged.stats.ws_floods == 1
+        assert edged.app.closed.wait(5)
+        assert [message["type"] for message in edged.app.messages] == ["websocket.disconnect"]
+
+
+def test_an_honest_page_is_never_cut(seen: Seen):
+    """Catches a limit that counts the frames of a whole connection, or a page's own rate: the hub allows it 10 messages a
+    second, and it answers a ping now and then."""
+    with serving(ws_frames_per_s=40) as edged, Peer(edged) as page:
+        page.upgrade()
+        for _ in range(2):
+            for k in range(30):
+                page.send(frame(TEXT, b"message %d" % k) + (frame(PONG) if k % 10 == 0 else b""))
+            wait_for(lambda: len(edged.app.messages) % 30 == 0 and edged.app.messages != [], 5, "the messages")
+            time.sleep(1.05)
+        page.send(frame(FIRST, b"in ") + frame(MORE, b"three ") + frame(0x80, b"pieces"))
+        wait_for(lambda: len(edged.app.messages) == 61, 5, "every message")
+        assert edged.app.messages[-1]["text"] == "in three pieces"
+        assert edged.stats.ws_floods == 0
+
+
+def test_frames_before_the_handshake_is_answered_are_bounded_too(seen: Seen):
+    """Catches a flood sent with the handshake: no close frame may be written then, and the limits must not fail on it."""
+    with serving(head_s=20) as edged, Peer(edged) as page:
+        page.send(handshake("/ws/late"))
+        wait_for(lambda: edged.app.paths == ["/ws/late"], 5, "the handshake")
+        page.send(frame(TEXT) * 5000)
+        with contextlib.suppress(ConnectionError):
+            assert page.rest() == b""
+        assert seen.queued <= 17  # and the handshake's own message
+        assert edged.stats.ws_floods == 1
+
+
+def test_a_ping_flood_that_reads_nothing_is_cut_at_the_sockets_cap(monkeypatch: pytest.MonkeyPatch):
+    """12. Catches the pongs that uvicorn writes straight to the transport, 31 MiB of them in 3.8 s before (D-240). The
+    limit on frames is lifted here: this one must hold by itself."""
+    peak = 0
+    real = EdgeTransport.write
+
+    def measured(self: EdgeTransport, data: bytes) -> None:
+        nonlocal peak
+        real(self, data)
+        peak = max(peak, self.get_write_buffer_size())
+
+    monkeypatch.setattr(EdgeTransport, "write", measured)
+    with serving(ws_frames_per_s=10**9, paused_s=30) as edged, Peer(edged) as attacker:
+        attacker.upgrade()
+        with pytest.raises(ConnectionError):
+            for _ in range(400):
+                attacker.send(frame(PING, b"p" * 125) * 500)
+        wait_for(lambda: edged.stats.open == 0, 5, "the place to be freed")
+        assert edged.stats.buffer_cut == 1
+    assert 128 * KIB < peak <= 256 * KIB + 4 * KIB
+
+
+def test_a_socket_ended_while_its_reader_is_stuck_is_cut_at_once():
+    """13. Catches a socket the hub closed as slow whose transport waits for its reader: until the pause's end it would
+    hold a place that cannot be taken."""
+    with serving(paused_s=30) as edged, Peer(edged) as page:
+        page.upgrade("/ws/slow")
+        wait_for(lambda: edged.stats.open == 0, 8, "the place to be freed")
+        assert edged.stats.closing_cut == 1
+
+
+def test_a_healthy_close_is_not_cut():
+    """Catches the rule above taken for any waiting byte: on Windows a write still in flight counts as waiting, and the
+    close code that sends a page to its login would be lost (D-253)."""
+    with serving() as edged:
+        for _ in range(20):
+            with Peer(edged) as page:
+                page.upgrade("/ws/bye").send(frame(0x88, b"\x11\x31"))  # the page's own close, on its way at the same time
+                assert page.rest().endswith(b"\x88\x02\x11\x31")  # 4401
+        assert edged.stats.closing_cut == 0
+
+
+def test_a_flooded_socket_that_is_read_on_can_be_taken():
+    """Catches a closing socket that still counts as live: read on for BODY_S each, they would fill the cap and no
+    newcomer could take one."""
+    with serving(connections_an_address=2, body_s=20) as edged, Peer(edged) as one, Peer(edged) as two:
+        for page in (one, two):
+            page.upgrade().send(frame(TEXT) * 5000)
+            assert page.rest().endswith(CLOSED_1008)
+        with Peer(edged) as student:
+            assert student.send(GET).reply()[0] == 200
+        assert (edged.stats.taken, edged.stats.refused) == (1, 0)
+
+
+def test_a_stop_does_not_wait_for_a_flooded_socket():
+    """30. Catches the stop held up by a socket that is only read on."""
+    with serving(body_s=20) as edged, Peer(edged) as page:
+        page.upgrade().send(frame(TEXT) * 5000)
+        assert page.rest().endswith(CLOSED_1008)
+        assert edged.stop() < 2
+
+
+def test_a_stop_beside_a_socket_that_is_closing():
+    """Catches uvicorn's stop, which sends a second close frame to a socket its page has just closed: the library raises
+    then, and the rest of the stop is left out."""
+    with serving() as edged, Peer(edged) as page:
+        page.upgrade()
+        protocol = edged.protocol()
+
+        def closed_and_stopped() -> None:
+            protocol.data_received(frame(0x88, b"\x03\xe8"))
+            protocol.shutdown()
+
+        edged.on_loop(closed_and_stopped)
+        assert page.rest() == b"\x88\x02\x03\xe8"
 
 
 # --- what staff read ------------------------------------------------------------------------------------------------------

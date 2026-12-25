@@ -167,6 +167,20 @@ def test_a_live_socket_never_waits_again():
     assert peers.cuts == []
 
 
+def test_a_live_socket_that_is_over_can_be_taken():
+    """Catches a socket that has been closed and still holds its place: while its last bytes wait for a page that does not
+    read, no newcomer could take it, and its bytes would be in no budget."""
+    peers = Peers(connections_an_address=1)
+    over = peers.new()
+    peers.places.upgraded(over)
+    peers.places.closing(over)
+    peers.places.paused(over, 5)
+    assert peers.stats.held == 5
+    assert not peers.new().refused
+    assert peers.taken == [over]
+    assert peers.stats.held == 0
+
+
 # --- readers that do not read (rule 9) ---------------------------------------------------------------------------------
 
 def test_at_a_cap_full_of_paused_reads_the_longest_paused_is_taken():
@@ -385,7 +399,8 @@ def test_the_busiest_address_is_named():
 
 ADDRESS_CAP, TOTAL_CAP, REFUSALS, BUDGET, ANSWER_MAX = 5, 11, 3, 2000, 900
 # How often each move comes: enough opens and unfinished work that both caps, the budget and refusals all bite.
-MOVES = {"open": 6, "arriving": 2, "working": 5, "answer": 5, "resume": 2, "upgrade": 1, "end": 2, "end refused": 1}
+MOVES = {"open": 6, "arriving": 2, "working": 5, "answer": 5, "resume": 2, "upgrade": 2, "close": 1, "end": 2,
+         "end refused": 1}
 
 
 class Recount:
@@ -484,6 +499,10 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
             place = rng.choice(model.open)
             places.freed(place)
             model.drop(place)
+        elif move == "close" and model.live:
+            place = rng.choice([p for p in model.open if p in model.live])
+            places.closing(place)
+            model.live.discard(place)
         elif not live:
             continue
         elif move == "arriving":
@@ -530,7 +549,7 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
         assert all(sum(p.key == key for p in model.open) <= ADDRESS_CAP for key in {p.key for p in model.open})
         assert len(model.open) <= TOTAL_CAP and len(model.refused) <= REFUSALS
 
-    assert min(steps[name] for name in ("open", "arriving", "working", "answer", "resume", "upgrade", "end")) > 100
+    assert min(steps[name] for name in MOVES if name != "end refused") > 100
     assert places.stats.taken > 100 and places.stats.buffer_cut > 100 and places.stats.refused > 100
     for place in [*model.open, *model.refused]:
         places.freed(place)
