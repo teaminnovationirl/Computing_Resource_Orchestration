@@ -41,11 +41,11 @@ LOG_BACKUPS: Final = 5
 # uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3), and those of the websockets library,
 # which writes to the same logger: their INFO lines for each WebSocket handshake (uvicorn's with the peer's address, path
 # and query, up to 8 KiB) are dropped, as the hub keeps its own per-socket lines at DEBUG (D-119); each WARNING message (a
-# malformed request, an unsupported upgrade) and each ERROR of a broken message or handshake is written at most once in
-# PEER_WARNING_S, with the number held back since (a proposal). uvicorn's lifecycle lines and the other ERRORs pass.
+# malformed request, an unsupported upgrade) is written at most once in PEER_WARNING_S, with the number held back since (a
+# proposal). So is each fault, a line with a traceback, of uvicorn, of asyncio and of the API (api_failed): a request that
+# meets one can be sent again and again (C-1a's review 2, finding 1). uvicorn's lifecycle lines and other ERRORs pass.
 _HANDSHAKE: Final = ('%s - "WebSocket ', "connection open", "connection closed", "connection rejected",
                      "HTTP response sent")
-_BROKEN: Final = frozenset({"Invalid UTF-8 sequence received from client.", "opening handshake failed", "parser failed"})
 PEER_WARNING_S: Final = 60.0
 KINDS_MAX: Final = 256
 _STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
@@ -129,17 +129,26 @@ class Repeats(logging.Filter):
                 return False
             self._written[key] = (now, 0)
         if last is not None and last[1]:
-            record.__dict__["fields"] = {"held_back": last[1]}
+            record.__dict__["fields"] = {**getattr(record, "fields", {}), "held_back": last[1]}
         return True
+
+
+def _fault(record: logging.LogRecord) -> str | None:
+    """The exception's type and the line that raised it; None for a record without one."""
+    step = record.exc_info[2] if record.exc_info else None
+    if record.exc_info is None or step is None:
+        return None
+    while step.tb_next is not None:
+        step = step.tb_next
+    return f"{record.exc_info[0]} {step.tb_frame.f_code.co_filename}:{step.tb_lineno}"
 
 
 class PeerLines(Repeats):
     """uvicorn.error's filter: the per-handshake INFO lines dropped, and a kind is the format string of a WARNING, of which
-    uvicorn has a handful, or of an ERROR that a peer's bytes cause."""
+    uvicorn has a handful, or a fault."""
 
     def kind(self, record: logging.LogRecord) -> str | None:
-        message = str(record.msg)
-        return message if record.levelno == logging.WARNING or message in _BROKEN else None
+        return str(record.msg) if record.levelno == logging.WARNING else _fault(record)
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno == logging.INFO and str(record.msg).startswith(_HANDSHAKE):
@@ -148,16 +157,19 @@ class PeerLines(Repeats):
 
 
 class Faults(Repeats):
-    """asyncio's filter. Its messages come formatted, with the addresses of objects in them, so a kind is the exception's
-    type and the line that raised it, or the message's first words where there is none."""
+    """asyncio's filter. Its messages come formatted, with the addresses of objects in them, so a kind is a fault, or the
+    message's first words where there is none."""
 
     def kind(self, record: logging.LogRecord) -> str | None:
-        step = record.exc_info[2] if record.exc_info else None
-        if record.exc_info is None or step is None:
-            return str(record.msg)[:30]
-        while step.tb_next is not None:
-            step = step.tb_next
-        return f"{record.exc_info[0]} {step.tb_frame.f_code.co_filename}:{step.tb_lineno}"
+        return _fault(record) or str(record.msg)[:30]
+
+
+class FailedRequests(Repeats):
+    """The filter of the application's own logger: api_failed alone, by its fault. Everything else passes, a job's
+    failures and the alerts above all."""
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        return _fault(record) if record.msg == "api_failed" else None
 
 
 def to_stderr() -> None:
@@ -184,7 +196,7 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         for old in logger.handlers[:]:
             logger.removeHandler(old)
             old.close()
-    for logger, repeats in ((UVICORN, PeerLines), (ASYNCIO, Faults)):
+    for logger, repeats in ((UVICORN, PeerLines), (ASYNCIO, Faults), (LOGGER, FailedRequests)):
         for old_filter in logger.filters[:]:
             if isinstance(old_filter, Repeats):
                 logger.removeFilter(old_filter)

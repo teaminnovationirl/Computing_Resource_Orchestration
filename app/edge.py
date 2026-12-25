@@ -284,7 +284,12 @@ class EdgeTransport(asyncio.Transport):
         if not self._stalled:
             return True
         protocol = cast(CappedHttp, self._protocol)
-        await protocol.flow.drain()
+        protocol.flow.pause_reading()  # until the app asks for its body: what has come of it counts meanwhile
+        self.holds(len(protocol.cycle.body))
+        try:
+            await protocol.flow.drain()
+        finally:
+            self.holds(0)
         return not protocol.cycle.disconnected  # uvicorn's own word, without which it takes the return for a fault
 
     def close(self) -> None:
@@ -549,6 +554,13 @@ class CappedHttp(HttpToolsProtocol):
         self.wire.unread = True
         super().on_message_begin()
 
+    def _unsupported_upgrade_warning(self) -> None:
+        """An Upgrade that uvicorn does not know. The parser has left the request's body to the new protocol, and would
+        take what comes for the next requests: so this answer is the connection's last, and what comes is dropped."""
+        super()._unsupported_upgrade_warning()
+        self.cycle.keep_alive = False
+        self.wire.unread = self.wire.deaf = True
+
     def on_header(self, name: bytes, value: bytes) -> None:
         if not self._heading:
             self.wire.cut("trailers")
@@ -639,19 +651,15 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
         for at in range(0, len(data), self.limits.ws_slice):
             if self.wire.deaf:
                 return
+            if self.handshake_initiated and not self.handshake_complete:
+                self.wire.cut("ws_floods")  # no browser sends before the answer, and no close code can be sent yet
+                return
             super().data_received(data[at:at + self.limits.ws_slice])
             if self.conn.handshake_exc is not None and not self.handshake_initiated:
                 # A handshake the library cannot read (too many headers, a line too long, a body): it has noted that, with
                 # an answer for some, and uvicorn does not look. Nothing would ever answer or end the connection.
                 self.transport.write(b"".join(self.conn.data_to_send()))
                 self.transport.close()
-
-    def handle_parser_exception(self) -> None:
-        """Bytes that are no frame. Before the app has accepted no close code can be sent, and uvicorn would raise."""
-        if self.handshake_complete:
-            super().handle_parser_exception()
-        else:
-            self.wire.end()
 
     def handle_events(self) -> None:
         now = self.loop.time()
@@ -681,14 +689,9 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
         on, as after an early answer, or a page still sending would lose the code."""
         if self.wire.deaf:
             return
-        waiting = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        while not self.queue.empty():
+            self.queue.get_nowait()
         self.frames = []
-        if not self.handshake_complete:  # no code can be sent yet, and the app must see its connect first
-            for message in waiting[:1]:
-                if message["type"] == "websocket.connect":
-                    self.queue.put_nowait(message)
-            self.wire.cut("ws_floods")
-            return
         self.wire.count("ws_floods")
         self.queue.put_nowait({"type": "websocket.disconnect", "code": CloseCode.POLICY_VIOLATION, "reason": ""})
         self.conn.fail(CloseCode.POLICY_VIOLATION)
@@ -771,8 +774,9 @@ if sys.platform == "win32":
                 wait = 0.0  # one connection for each turn of the loop, or a flood of them would be all that it does
                 try:
                     accepted = loop._proactor.accept(sock)
-                except OSError:
-                    wait = ACCEPT_AGAIN_S
+                except OSError as exc:
+                    if not isinstance(exc, ConnectionError):  # a reset is one client's, and must not cost the others
+                        wait = ACCEPT_AGAIN_S
                     self._failed()
                 else:
                     try:

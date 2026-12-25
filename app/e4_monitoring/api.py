@@ -44,7 +44,7 @@ from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
-                                       disk_error, is_upload, read_upload)
+                                       disk_error, is_upload, length_of, read_upload)
 
 INTERNAL: Final = "internal error"
 NOT_READ: Final = "the request could not be read"
@@ -297,7 +297,7 @@ class EdgeMiddleware:
 def _content_length(scope: Scope) -> int | None:
     for name, value in scope.get("headers", []):
         if name.lower() == b"content-length":
-            return int(value) if value.isdigit() else None
+            return length_of(value.decode("ascii")) if value.isdigit() else None
     return None
 
 

@@ -132,6 +132,42 @@ def test_server_log_is_created_for_the_servers_user_alone(tmp_path: Path, monkey
             assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
 
 
+def test_a_fault_that_repeats_is_written_once_a_minute(tmp_path: Path):
+    """Catches a traceback for each request that meets a fault of the server's: whoever finds one could turn server.log
+    over with it (C-1a's review 2, finding 1). Another fault has its own line, the next line says how many were held back,
+    and an error without a traceback, an alert above all, always passes."""
+    clock = FakeClock()
+    configure(tmp_path, clock=clock)
+    uvicorn_log = logging.getLogger("uvicorn.error")
+
+    def fails(kind: int) -> None:
+        try:
+            if kind:
+                raise ValueError(f"about request {object()!r}")
+            raise RuntimeError("another fault")
+        except (ValueError, RuntimeError):
+            log.exception("api_failed", engine="E4", path="/api/jobs")
+            uvicorn_log.error("Exception in ASGI application\n", exc_info=True)
+
+    try:
+        for _ in range(50):
+            fails(1)
+            log.error("stop_not_confirmed", job_id=7)
+        fails(0)
+        clock.advance(PEER_WARNING_S)
+        fails(1)
+    finally:
+        reset_logging()
+    lines = [json.loads(line) for line in (tmp_path / "logs" / "server.log").read_text(encoding="utf-8").splitlines()]
+    seen = {event: [(line["error"].split(":")[0], line.get("held_back"), line.get("path")) for line in lines
+                    if line["event"] == event] for event in ("api_failed", "Exception in ASGI application\n")}
+    assert seen["api_failed"] == [("ValueError", None, "/api/jobs"), ("RuntimeError", None, "/api/jobs"),
+                                  ("ValueError", 49, "/api/jobs")]
+    assert seen["Exception in ASGI application\n"] == [("ValueError", None, None), ("RuntimeError", None, None),
+                                                       ("ValueError", 49, None)]
+    assert sum(line["event"] == "stop_not_confirmed" for line in lines) == 50
+
+
 def test_a_peers_uvicorn_lines_cannot_flood_server_log(tmp_path: Path):
     """Catches uvicorn's per-peer lines reaching server.log at will (C-1b's security review, finding 3): an INFO line
     for each WebSocket handshake with the peer's path and query (up to 8 KiB), a WARNING for each malformed request;

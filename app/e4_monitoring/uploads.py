@@ -265,6 +265,12 @@ async def _receive_within(receive: Callable[[], Any], seconds: float) -> Mutable
         return await receive()
 
 
+def length_of(digits: str) -> int:
+    """A Content-Length's digits as a number, however many there are: int() raises past 4,300, and 5,000 zeros are as good
+    as one. Of more than 20 others the first 20 will do: they are past every cap."""
+    return int(digits.lstrip("0")[:20] or "0")
+
+
 def read_upload(request: Request, spool: Spool, *, input_names: tuple[str, ...], body_cap: int, upload_s: float,
                 decide: Callable[[dict[str, str]], Caps]) -> Upload:
     """The request's multipart body: text fields kept, file parts spooled (see the module's docstring). ApiError:
@@ -282,7 +288,7 @@ def read_upload(request: Request, spool: Spool, *, input_names: tuple[str, ...],
     length = request.headers.get("content-length")
     if length is not None and not (length.isascii() and length.isdigit()):
         raise ApiError(400, NOT_PARSED)
-    declared = None if length is None else int(length)
+    declared = None if length is None else length_of(length)
     if declared is not None and declared > body_cap:
         raise ApiError(413, TOO_LARGE)
     upload = Upload()

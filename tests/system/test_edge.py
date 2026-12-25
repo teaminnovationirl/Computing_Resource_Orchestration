@@ -424,6 +424,22 @@ def test_a_second_request_after_the_first_answer_is_served():
 CHUNKED = b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
 
 
+def test_the_body_after_an_unknown_upgrade_is_never_taken_for_a_request():
+    """Catches a request hidden in a body: after an Upgrade the parser leaves the body to the new protocol, and uvicorn,
+    which knows none, parsed what came next as requests (review 2, finding 5). The answer is the connection's last."""
+    head = b"POST /ok HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: other\r\nContent-Length: 20000\r\n\r\n"
+    for hidden_at in (16 * KIB, 16 * KIB + len(head)):  # just past the first slice given to the parser, and later
+        with serving() as edged, Peer(edged) as peer:
+            peer.send(head + b"x" * (hidden_at - len(head)))
+            time.sleep(0.05)
+            with contextlib.suppress(ConnectionError):
+                peer.send(ask("/hidden"))
+            status, headers, _ = peer.reply()
+            assert (status, headers["connection"]) == (200, "close")
+            assert peer.rest() == b""
+            assert edged.app.paths == ["/ok"]
+
+
 def test_trailers_are_refused_and_none_is_kept():
     """20. Catches the header pairs that a chunked body may carry after its end: 4 MiB of them were 838,849 pairs in
     memory, without a login and without a limit (check 5)."""
@@ -737,6 +753,25 @@ def test_a_request_behind_an_unread_answer_waits_for_it():
         assert edged.stats.pipelined == 0
 
 
+def test_a_body_behind_an_unread_answer_counts():
+    """14. Catches a body that waits for an app not yet started and that nothing counts, 128 KiB for each connection (review
+    2, finding 3). Reading stops, so it is what one read brings, or two on Windows, where the next is under way already.
+    Once the client reads on, the app gets all of it."""
+    with serving(paused_s=30, body_s=30) as edged, Peer(edged, window=8 * KIB) as peer:
+        asked = unread(edged, peer)
+        before = edged.stats.held
+        sender = threading.Thread(target=peer.send, args=(post("/ok", 300 * KIB) + bytes(300 * KIB),), daemon=True)
+        sender.start()
+        time.sleep(0.4)
+        kept, held = edged.on_loop(lambda: (len(edged.protocol().cycle.body), edged.stats.held))
+        assert 0 < kept <= 256 * KIB
+        assert held >= before + kept
+        for _ in range(asked):
+            assert peer.reply()[2] == big(64 * KIB)
+        assert peer.reply()[2] == b"%d" % (300 * KIB)
+        sender.join(5)
+
+
 def test_a_request_behind_an_answer_nobody_reads_never_reaches_the_app():
     """14. Catches the app started for a client that was cut meanwhile: its work would be for no one."""
     with serving(paused_s=0.8) as edged, Peer(edged, window=8 * KIB) as peer:
@@ -1012,13 +1047,16 @@ def test_frames_before_the_handshake_is_answered_are_bounded_too(seen: Seen):
         assert edged.stats.ws_floods == 1
 
 
-def test_a_broken_frame_before_the_handshake_is_answered_ends_the_connection():
-    """Catches a frame that is none, sent before the app has accepted: no close code can be sent yet, and uvicorn raised,
-    so that on Windows the socket went live with a parser that was over (review 1, finding 6)."""
+@pytest.mark.parametrize("early", [BROKEN, frame(TEXT, b"\xff\xfe"), frame(TEXT, b"hello"), b"\x81"],
+                         ids=["broken", "no utf-8", "a message", "a byte"])
+def test_a_frame_before_the_handshake_is_answered_ends_the_connection(early: bytes):
+    """Catches what a client sends before the app has accepted: no close code can be sent yet, and uvicorn raised for a
+    frame that is none and for a text that is no UTF-8, so that on Windows the socket went live with a parser that was over
+    (review 1, finding 6; review 2, finding 10). No browser sends before the answer."""
     with serving() as edged, Peer(edged) as page:
         page.send(handshake("/ws/late"))
         wait_for(lambda: edged.app.paths == ["/ws/late"], 5, "the handshake")
-        page.send(BROKEN)
+        page.send(early)
         assert page.ended()
         assert edged.stats.open == 0
 
@@ -1217,6 +1255,29 @@ def test_an_accept_that_cannot_start_is_tried_again_after_a_while(monkeypatch: p
         assert student.send(GET).reply()[0] == 200
         assert time.monotonic() - begun >= 0.6
         assert edged.stats.accept_failures == 3
+
+
+def test_accepts_that_fail_at_once_for_resets_do_not_wait(monkeypatch: pytest.MonkeyPatch):
+    """Catches a client that puts the accepts to sleep: Windows may answer an accept at once with the reset of the client
+    that was next, and with every accept waiting a second no one gets in (review 2, finding 4)."""
+    failed = 0
+    proactor = cast(Any, asyncio).IocpProactor
+    real = proactor._get_accept_socket
+
+    def reset_first(self: Any, family: int) -> socket.socket:
+        nonlocal failed
+        if failed < 40:
+            failed += 1
+            raise ConnectionResetError(10054, "reset before its accept")
+        return real(self, family)
+
+    monkeypatch.setattr(proactor, "_get_accept_socket", reset_first)
+    with serving(accepts=8) as edged:
+        begun = time.monotonic()
+        with Peer(edged) as student:
+            assert student.send(GET).reply()[0] == 200
+        assert time.monotonic() - begun < 1
+        assert edged.stats.accept_failures == 40
 
 
 def test_a_connection_that_cannot_be_served_costs_no_accept(monkeypatch: pytest.MonkeyPatch):

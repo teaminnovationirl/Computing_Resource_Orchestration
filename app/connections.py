@@ -84,7 +84,7 @@ class EdgeStats:
     paused_cut: int = 0         # PAUSED_S without a piece read
     closing_cut: int = 0        # the same, once closing
     buffer_cut: int = 0         # the budget of unread answers, or a live socket's own
-    ws_floods: int = 0
+    ws_floods: int = 0          # more frames or messages than a page sends, or any before its handshake is answered
     drained: int = 0            # early answers after which the rest of the body was read and dropped
     accept_failures: int = 0
     held: int = 0               # bytes held for HTTP answers on their way

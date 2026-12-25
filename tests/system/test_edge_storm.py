@@ -237,6 +237,52 @@ def test_a_tab_closed_during_an_upload_leaves_nothing(serve: Serve, sysdb: SysDb
     settled_invariants(sysdb.app_url)
 
 
+def test_nothing_that_a_client_sends_is_a_fault_of_the_server(serve: Serve, sysdb: SysDb):
+    """Catches an answer of 500 and its two tracebacks for a request that the server reads wrongly: 5,000 zeros in a
+    Content-Length did it, without a login (review 2, finding 1). The real routes, error handlers and pages: every request
+    gets an answer below 500 or none, and server.log no error."""
+    served = serve()
+    token = session_for(STUDENT)
+    zeros, long = b"0" * 5000, b"9" * 5000
+    targets = [b"/", b"/index.html", b"/css/..?\xff", b"/.?\xff", b"/%ff", b"/css/%2e%2e/%2e%2e/app/main.py", b"/\x00", b"/%00",
+               b"//x/", b"/" + b"a" * 9000, b"/api/jobs", b"/api/jobs?owner=%ff", b"/api/jobs?before=" + long[:900],
+               b"/api/jobs?" + b"x=1&" * 2000, b"/api/jobs/" + long, b"/api/jobs/-1/run", b"/api/jobs/" + zeros + b"1",
+               b"/api/jobs.csv?owner=%00", b"/api/problems/" + long, b"http://y/api/jobs", b"*"]
+    headers = [b"", b"Content-Length: " + zeros, b"Content-Length: " + long, b"Content-Length: -1", b"Range: bytes=" + long,
+               b"Range: bytes=" + b"0-1," * 500, b"If-None-Match: " + b"\xff" * 50, b"If-Modified-Since: " + long,
+               b"Transfer-Encoding: chunked", b"Transfer-Encoding: x", b"Connection: Upgrade\r\nUpgrade: h2c",
+               b"Expect: 100-continue", b"Host: " + b"\xff" * 50, b"Cookie: " + b"a=b;" * 1000,
+               b"Content-Type: multipart/form-data; boundary=" + b"b" * 300]
+    signed_in = b"Authorization: Bearer " + token.encode()
+    requests = [(b"GET", target, b"", login) for target in targets for login in (b"", signed_in)]
+    requests += [(method, b"/api/jobs", header, login) for method in (b"GET", b"POST", b"OPTIONS") for header in headers
+                 for login in (b"", signed_in)]
+    requests += [(b"POST", b"/api/auth/login", header, b"") for header in headers]
+    requests += [(b"GET", b"/js/api.js", header, b"") for header in headers]
+    requests += [(b"POST", b"/api/jobs", b"Content-Type: multipart/form-data; boundary=b\r\nContent-Length: " + zeros + b"9",
+                  signed_in)]
+    faults, answered = [], 0
+    for method, target, header, login in requests:
+        last = b"" if b"Upgrade" in header else b"Connection: close"
+        lines = [line for line in (method + b" " + target + b" HTTP/1.1", b"Host: x", header, login, last) if line]
+        with Peer(served) as peer:
+            peer.send(b"\r\n".join(lines) + b"\r\n\r\n")
+            peer.sock.settimeout(0.25)
+            try:
+                data = peer.rest()
+            except OSError:  # it waits for a body that never comes
+                data = peer._read
+        answered += data.startswith(b"HTTP/1.1 ")
+        if data.startswith(b"HTTP/1.1 5"):
+            faults.append((method, target[:40], header[:40], data[:60]))
+    assert faults == []
+    assert answered > 0.9 * len(requests)
+    served.stop()
+    log = (served.config.data_dir / "logs" / "server.log").read_text(encoding="utf-8")
+    assert [line[:600] for line in log.splitlines() if '"level": "ERROR"' in line and "restart_during" not in line] == []
+    settled_invariants(sysdb.app_url)
+
+
 def test_an_attack_is_named_in_server_log(serve: Serve, sysdb: SysDb):
     """Catches an edge that defends itself and tells no one: one line that names the address and what was done (what an
     administrator is to look for, and C-1c's watchdog will read)."""

@@ -124,3 +124,32 @@ Internals that the edge relies on, beside the plan's question 5 (finding 14). Te
 - asyncio: set_write_buffer_limits(high=0) means "resume when empty", get_write_buffer_size() counts the write in flight, TransportSocket has shutdown() and setsockopt(), and the coroutine of a Proactor accept is named accept_coro.
 
 Run: test_edge, test_edge_storm, test_connections, test_log_routing, test_hub_uvicorn and test_server_options 136 passed in 84 s; test_edge.py once more after the last two changes. ruff 0, pyright 0.
+
+## Step 9: review 2 (2026-12-25)
+
+backend-design:security-reviewer, Opus 5.6, effort high, read-only and without a shell, on 70fdcd8: 14 findings, all from reading. Those that can be run were tried on the real server (throwaway database) before the verdict.
+
+| # | Finding (severity, confidence) | Verdict | Status |
+| --- | --- | --- | --- |
+| 1 | High (75): a Content-Length of more than 4,300 zeros raises in EdgeMiddleware: a 500 and two tracebacks for each request, without a login or a limit | Confirmed: 3.7 KB of log a request, more with a longer path. Older than the slice. Adopted: the number is read without its zeros, and a fault that repeats is written once a minute with its count, api_failed and uvicorn's own line | fixed |
+| 2 | Medium (55): a raw byte 0xFF in a query raises in the static mount and again in the error handler | Rejected: not reachable, the parser answers 400 to such a byte in the path and in the query (four requests tried). The test for finding 1 sends it too | closed |
+| 3 | Medium (80): a body sent behind an unread answer waits in no budget, 64 KiB and one read for each connection | Adopted: reading stops while the app waits, and what has come counts | fixed |
+| 4 | Medium if real (20 to 25): an accept that fails at once because the client has reset it puts its task to sleep for 1 s; 64 of them stop all accepts | Never seen here (880 resets), but Windows documents the error. Adopted: only another error waits | fixed |
+| 5 | Low (75): after an Upgrade that the server does not know, the request's body is parsed as new requests | Adopted: that answer is the connection's last, and what follows is dropped | fixed |
+| 6 | Low (65): after an early answer to Expect: 100-continue the next request is taken for the body | Rejected: a client that has declared a Content-Length must send the body or close (RFC 9112, 6.3); curl and Go close. BODY_S ends the others | closed |
+| 7 | Low to medium (70), against the owner's D-346 and D-351: who is cut goes by age, so a client that replaces its connections or its unread answers fast enough has honest slow readers cut | The owner's decision stands; nothing changed. Told to the owner at the close and noted for C-1c, whose limit by login (D-349) narrows the first case | closed |
+| 8 | Low (70): requests without a valid token hold places that cannot be taken while they wait for a thread, and D-349 counts by login | In the note for C-1c: its limit must count those by address | in the notes at the close |
+| 9 | Low (80): a student with a login can write INFO lines without a limit (hub_socket_replaced above all) | Older than the slice, 200 bytes a line that name the user, hours to turn the log over: a note for C-1c | in the notes at the close |
+| 10 | Low (70): text that is no UTF-8 before the accept raises out of data_received() | Adopted, in one rule for all of it: a client that sends anything before its handshake is answered is cut. No browser does (RFC 6455, 4.1), and two special cases go | fixed |
+| 11 | Info (40): an exception while a connection is set up would leave it open | Rejected: no input causes it, and asyncio's line would show it | closed |
+| 12 | Info (85), against the owner's 64 refusals: past them an honest client gets a reset in place of its 503 | Rejected: the pages try again after both | closed |
+| 13 | Info (85): a flood after the app's close gives a socket a second BODY_S | Rejected: 20 s at the most, and it can be taken all the while | closed |
+| 14 | Info (80): tiny segments are counted nowhere | Rejected: the plan lists one PC's flood under "Not bounded" | closed |
+
+The fixes, each with its test seen failing first (6 new tests, and one of review 1's widened to four kinds of early bytes):
+- app/e4_monitoring/uploads.py: length_of(), used by EdgeMiddleware and read_upload(). app/common/logging.py: a line with a traceback, of uvicorn, asyncio or api_failed, once a minute for each fault with held_back; other errors, a job's failures and the alerts pass as before. The set of three texts that review 1's finding 20 had added is gone: a fault covers them.
+- app/edge.py: read_up() stops reading and counts what has come of the body (3), an accept that fails for a reset does not wait (4), an unknown Upgrade gets the connection's last answer (5), anything sent before the handshake is answered cuts the connection (10; two special cases removed).
+- tests/system/test_edge_storm.py sends 163 hostile requests to the real routes, error handlers and pages, signed in and not: no answer of 5xx, no ERROR line. Before the fixes the only faults among them were the nine with the zeros.
+- Two mistakes in my tests: a client that ends its side at once gets no answer (uvicorn's rule, and the edge's), and on Windows the body behind an unread answer is two reads, not one, both counted.
+
+Run: test_edge, test_edge_storm, test_connections, test_log_routing, test_api_errors, test_uploads and test_hub_uvicorn: 214 passed and 2 failed for those two mistakes, which then passed. ruff 0, pyright 0.
