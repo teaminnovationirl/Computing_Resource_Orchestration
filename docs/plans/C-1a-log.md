@@ -77,3 +77,50 @@ Each written into the file, only the tests that should catch it run, the file re
 
 - The 13 approved ones (docs/plans/C-1.md, section 4) and the plan's 14 to 27: 27 of 27 caught. 15 twice, in the registry (test_connections) and in InPieces (test 14).
 - Seven of the build's own, for tests that had passed when first written: asyncio's logger not routed, frames not counted, waiting messages not counted, an answer without a body, a healthy socket cut at its close, any Python on Windows, frames counted for the whole connection. Six caught. The fourth (a 304 or a HEAD answer counted as under way until the app's last message) was not: test 31 only read the answer. A new test sends the next request with the head, and catches it.
+
+## Step 8: review 1 (2026-12-25)
+
+pr-review-toolkit:code-reviewer, Opus 5.6, effort high, read-only, on 3af0cde against 4868a57: 19 findings (1 critical, 2 important, 11 minor, 5 on tests), each checked against the code before any fix.
+
+| # | Finding (confidence) | Verdict | Status |
+| --- | --- | --- | --- |
+| 1 | Critical: a live socket that the app has closed keeps a place that cannot be taken until the client answers or uvicorn's 10 s end. One client that only makes handshakes held all 3,000 places of its address after 2 s (95) | Adapted: from the app's close on it can be taken, and BODY_S is the edge's own deadline for it, not uvicorn's timer | fixed |
+| 2 | Important: PAUSED_MAX counts the bytes still to be sent, while the app keeps the whole answer until its last piece is written (88) | Adopted: the whole answer counts until then, so that 256 MiB is what is really held | fixed |
+| 3 | Important: a second answer waits uncounted behind an unread first one (87) | Adapted: the app is not started until the answer before has been read down to WRITE_HIGH, so nothing is built that must be counted. Counting the Content-Length would let a large download from a file, which holds nothing in memory, cut every other reader | fixed |
+| 4 | Minor: on Linux end() from inside resume_writing() ends the connection twice, an ERROR line that a client can cause (80) | Adopted | fixed |
+| 5 | Minor: on Windows _end_our_side()'s except can never fire, since _Accepted.shutdown() raises nothing (90) | Adopted, as a comment: the next read ends such a connection, or BODY_S, and its place can be taken | fixed |
+| 6 | Minor: a broken frame before the app's accept raises AssertionError instead of ending the connection (75) | Adopted. Only in a packet of its own, before the hub accepts: uvicorn drops what comes in the handshake's | fixed |
+| 7 | Minor: the stall is not carried across an upgrade (65) | Adopted, one line | fixed |
+| 8 | Minor: after a plain close, bytes the kernel has taken are in no budget and hold no place (45) | Adapted: a note for C-4, which measures it on Linux. Reading on after every answer would cut an honest slow reader's last bytes at BODY_S | in the notes for C-4 at the close |
+| 9 | Minor: a stop waits up to GRACEFUL_S for a reader stuck on the end of its answer (55) | Rejected: that is what GRACEFUL_S is for, and an honest slow reader gets its last bytes | closed |
+| 10 | Minor: the idle deadline starts when the last piece is written, not when it has left (40) | Rejected: no data is lost, the browser opens another connection, and uvicorn's own idle timer would have to be replaced too | closed |
+| 11 | Minor: a peer that has already reset may count under the address "" (40) | Adopted: the address the accept gave, which needs no call to the socket | fixed |
+| 12 | Minor: the codes 1002, 1007 and 1009 can still be lost to a reset (45) | Rejected: the pages never send such frames, and treat every code but 4401 and 4409 alike | closed |
+| 13 | Minor: WRITE_HIGH's comment is out of date (95) | Adopted | fixed |
+| 14 | Minor: internals missing from the plan's question 5 (85) | Adopted: listed below, and a note for C-4, since test 32 checks Python on Windows only | listed below; the note at the close |
+| 15 | Tests: no page that never answers the close (90) | Adopted, with finding 1 | fixed |
+| 16 | Tests: the budget's tests look at the count, not at what is held (85) | Adopted, with findings 2 and 3 | fixed |
+| 17 | Tests: Linux's options are tested on a fake transport (80) | Adopted, as a note for C-4 | in the notes for C-4 at the close |
+| 18 | Tests: the last assertion of edge_summary's test is always true, and nothing checks the second line (90) | Adopted | fixed |
+| 19 | Tests: the storm's attacker opens no live socket (80) | Adopted, with finding 1: on the real hub | fixed |
+| 20 | My own, seen in the new tests' output: the websockets library writes an INFO line for each handshake ("connection open", "connection rejected"), and uvicorn an ERROR with its traceback for each text that is no UTF-8, both without a limit. A client without a login could turn server.log over, login lines with it | Fixed in app/common/logging.py: the first are dropped, as uvicorn's own handshake lines are; the second is written once in 60 s | fixed |
+
+Seen while the review ran, before its fixes:
+- The whole-server tests not yet run on the edge (hub on uvicorn, burst, demo burst, lab exam, pool, restart, smoke, swaps, worker lost): 52 passed in 177 s. ruff 0, pyright 0.
+- 2,100 connections with one request each, the same script for both, the server in its own process: before the slice 1.00 to 1.34 s, with the edge 1.08 to 1.33 s, every answer 200.
+- A round in which the edge closed up to 785 connections unanswered was the script's fault: its earlier rounds had used up the laptop's 16,384 client ports, the client looked for one for 14 s, and the edge closed what had been silent for HEAD_S (its count is the same number). The server without the edge refuses connections in the same state.
+
+The fixes, each with its test seen failing first (12 new tests; those of finding 18 aside, whose two planted bugs were caught):
+- app/edge.py: over() (1), the whole answer counted (2), read_up() before the app starts (3), end() in the loop's next step (4), handle_parser_exception() (6), the stall handed over (7), the address from the accept (11). app/common/logging.py: finding 20, with an end-to-end test of 15 kinds of requests and frames sent 12 times each: no line of server.log comes twice.
+- Two faults of my first version, found by the tests: read_up() returned before uvicorn knew that the connection was lost, an ERROR line; and a count of the bytes waiting at the app's close, which no planted bug could show to matter, was taken out again (at most 16 KiB, which PAUSED_S bounds and close() counts).
+- A hang in one new test was its app's fault: it sent without end and without ever waiting, which starves stock uvicorn's loop as well once the peer has gone (1.5 s in both, the probe's own bound). The hub waits for each event.
+- test_an_honest_page_is_never_cut had a race: 30 messages at once can be read in one go, and more than 16 are a flood. It now sends ten at a time; the bug it guards against is still caught.
+- The edge's tests on asyncio's selector loop, the kind Linux runs, by a throwaway plugin on this laptop: 89 of 92 passed, and the other three test AcceptLoop itself, which is Windows' alone. Linux's socket options and its kernel remain for C-4.
+
+Internals that the edge relies on, beside the plan's question 5 (finding 14). Test 32 holds the versions; Python itself is checked on Windows only:
+- uvicorn, HTTP: cycle.disconnected, cycle.message_event, cycle.response_started, cycle.response_complete, flow.drain(), timeout_keep_alive_handler(), _unset_keepalive_if_required(), and pause_writing() and resume_writing() as the switches of the app's wait.
+- uvicorn, WebSocket: handshake_initiated, handshake_complete, close_sent, handle_parser_exception(), and that it does not close the transport at the app's close.
+- websockets: conn.handshake_exc, conn.parser_exc, and that fail() leaves the parser discarding.
+- asyncio: set_write_buffer_limits(high=0) means "resume when empty", get_write_buffer_size() counts the write in flight, TransportSocket has shutdown() and setsockopt(), and the coroutine of a Proactor accept is named accept_coro.
+
+Run: test_edge, test_edge_storm, test_connections, test_log_routing, test_hub_uvicorn and test_server_options 136 passed in 84 s; test_edge.py once more after the last two changes. ruff 0, pyright 0.

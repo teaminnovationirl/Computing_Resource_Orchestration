@@ -137,6 +137,28 @@ def test_a_lab_beside_an_attacker_behind_the_same_address(serve: Serve, sysdb: S
     settled_invariants(sysdb.app_url)
 
 
+def test_a_client_that_only_opens_sockets_keeps_no_one_out(serve: Serve, sysdb: SysDb):
+    """Catches the sockets that the hub closes held as live: it takes 20 an address that have not signed in and closes the
+    oldest for each one more, which a client that never answers left standing. 3,000 of them took 2 s, and the address was
+    shut (review 1, finding 1)."""
+    served = serve(limits=Limits(connections_an_address=60, connections_max=80))
+    stats = served.edge.stats
+    held = []
+    for k in range(100):
+        held.append(Peer(served).send(handshake("/ws/events")))
+        wait_for(lambda k=k: stats.admitted + stats.refused > k, 5, "the handshake")
+    for _ in range(20):
+        held.append(Peer(served).send(handshake("/ws/events")))
+        with Peer(served) as student:
+            assert student.send(b"GET /index.html HTTP/1.1\r\nHost: x\r\n\r\n").reply()[0] == 200
+    assert stats.refused == 0
+    assert stats.taken >= 60
+    for peer in held:
+        peer.sock.close()
+    served.stop()
+    settled_invariants(sysdb.app_url)
+
+
 # --- one page at a time (tests 33 to 35) ---------------------------------------------------------------------------------
 
 def run_request(token: str, source: bytes) -> bytes:

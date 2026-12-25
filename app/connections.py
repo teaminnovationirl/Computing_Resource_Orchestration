@@ -29,9 +29,9 @@ HEAD_MAX: Final = 16 * 1024                 # a head's bytes
 BODY_S: Final = 10.0                        # a JSON body; also what still arrives after an early answer
 UPLOAD_BODY_S: Final = UPLOAD_S + HEAD_S    # an upload's body: E4's own deadline answers first (130 s)
 KEEPALIVE_S: Final = 5.0                    # an idle connection between two requests
-WRITE_HIGH: Final = 16 * 1024               # unread bytes past which a connection counts as paused
+WRITE_HIGH: Final = 16 * 1024               # unread bytes past which the app is made to wait
 PAUSED_S: Final = 60.0                      # a pause during which not one piece is read
-PAUSED_MAX: Final = 256 * 1024 * 1024       # unread bytes of HTTP answers over all connections
+PAUSED_MAX: Final = 256 * 1024 * 1024       # bytes held for HTTP answers on their way, over all connections
 PIECE: Final = 64 * 1024                    # an answer leaves in pieces of this size
 WS_BUFFER_MAX: Final = 256 * 1024           # unread bytes of one live socket
 WS_WAITING_MAX: Final = 16                  # messages, or pieces of an unfinished one, waiting for the app
@@ -87,7 +87,7 @@ class EdgeStats:
     ws_floods: int = 0
     drained: int = 0            # early answers after which the rest of the body was read and dropped
     accept_failures: int = 0
-    held: int = 0               # unread bytes of HTTP answers
+    held: int = 0               # bytes held for HTTP answers on their way
     held_max: int = 0
 
 
@@ -100,7 +100,7 @@ class Place:
         self.key = key            # the address it counts for (auth.address_key())
         self.cut = cut
         self.refused = False
-        self.rest = 0             # an answer's bytes still in the app
+        self.rest = 0             # the answer that the app keeps until its last piece is written
         self.buffered = 0         # its bytes in the transport
         self.open = False         # counted: admitted and not yet freed
         self.live = False         # upgraded to a WebSocket
@@ -201,7 +201,8 @@ class Connections:
         self._leave(place)
 
     def closing(self, place: Place) -> None:
-        """A live socket is over, all but its last bytes: from now on it can be taken, as any other that waits."""
+        """A live socket is over, all but its last bytes or its page's answer to the close: from now on it can be taken,
+        as any other that waits."""
         place.live = False
 
     def paused(self, place: Place, buffered: int) -> None:
@@ -224,7 +225,7 @@ class Connections:
                 self._line.add(place)
 
     def holds(self, place: Place, rest: int) -> None:
-        """rest bytes of its answer have not left the app yet."""
+        """The app keeps rest bytes of its answer."""
         if place.open and not place.live:
             self._hold(place, rest, place.buffered)
             self._fit(place)

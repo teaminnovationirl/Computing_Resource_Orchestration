@@ -38,11 +38,14 @@ ROUTED: Final = (LOGGER, LIBRARY, UVICORN, ASYNCIO)
 # server.log rotates (Q1-05, D-184): at most LOG_BACKUPS old files of LOG_MAX_BYTES each beside it (proposals).
 LOG_MAX_BYTES: Final = 50 * 1024 * 1024
 LOG_BACKUPS: Final = 5
-# uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3): its INFO line for each WebSocket
-# handshake (the peer's address, path and query, up to 8 KiB) is dropped, as the hub keeps its own per-socket lines at
-# DEBUG (D-119); each of its WARNING messages (a malformed request, an unsupported upgrade) is written at most once in
-# PEER_WARNING_S, with the number held back since (a proposal). Its lifecycle lines and ERRORs pass.
-_HANDSHAKE: Final = '%s - "WebSocket '
+# uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3), and those of the websockets library,
+# which writes to the same logger: their INFO lines for each WebSocket handshake (uvicorn's with the peer's address, path
+# and query, up to 8 KiB) are dropped, as the hub keeps its own per-socket lines at DEBUG (D-119); each WARNING message (a
+# malformed request, an unsupported upgrade) and each ERROR of a broken message or handshake is written at most once in
+# PEER_WARNING_S, with the number held back since (a proposal). uvicorn's lifecycle lines and the other ERRORs pass.
+_HANDSHAKE: Final = ('%s - "WebSocket ', "connection open", "connection closed", "connection rejected",
+                     "HTTP response sent")
+_BROKEN: Final = frozenset({"Invalid UTF-8 sequence received from client.", "opening handshake failed", "parser failed"})
 PEER_WARNING_S: Final = 60.0
 KINDS_MAX: Final = 256
 _STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
@@ -131,11 +134,12 @@ class Repeats(logging.Filter):
 
 
 class PeerLines(Repeats):
-    """uvicorn.error's filter: the per-handshake INFO lines dropped, and a kind is a WARNING's format string, of which
-    uvicorn has a handful."""
+    """uvicorn.error's filter: the per-handshake INFO lines dropped, and a kind is the format string of a WARNING, of which
+    uvicorn has a handful, or of an ERROR that a peer's bytes cause."""
 
     def kind(self, record: logging.LogRecord) -> str | None:
-        return str(record.msg) if record.levelno == logging.WARNING else None
+        message = str(record.msg)
+        return message if record.levelno == logging.WARNING or message in _BROKEN else None
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.levelno == logging.INFO and str(record.msg).startswith(_HANDSHAKE):

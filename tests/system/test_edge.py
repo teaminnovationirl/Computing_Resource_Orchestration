@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -79,6 +79,9 @@ class App:
         elif scope["path"] == "/ws/bye":
             await send({"type": "websocket.send", "text": "x" * 8 * KIB})
             await send({"type": "websocket.close", "code": 4401})
+        elif scope["path"] == "/ws/burst":  # more than the socket's cap, to a page that may not read
+            for _ in range(8):
+                await send({"type": "websocket.send", "bytes": big(64 * KIB)})
         elif scope["path"] == "/ws/slow":  # as the hub ends a page that does not read: it waits a little, then leaves
             with contextlib.suppress(TimeoutError):
                 while True:
@@ -692,6 +695,58 @@ def test_unread_answers_stay_within_their_budget():
             peer.sock.close()
 
 
+def test_an_answer_counts_whole_until_its_last_piece_leaves():
+    """14. Catches a budget that counts what is still to be sent: the app keeps the whole answer until its last piece, so
+    clients that read down to the end and stop held 30 times what was counted (review 1, finding 2)."""
+    with serving(paused_s=30) as edged, Peer(edged, window=64 * KIB) as almost:
+        almost.send(ask(f"/size/{8 * MIB}"))
+        got = 0
+        while got < 6 * MIB:
+            got += len(almost.sock.recv(64 * KIB))
+        wait_for(lambda: edged.stats.held > 0, 5, "the rest to wait")
+        assert edged.stats.held >= 8 * MIB
+        while got < 8 * MIB:
+            got += len(almost.sock.recv(64 * KIB))
+        wait_for(lambda: edged.stats.held == 0, 5, "the end of the answer")
+
+
+def unread(edged: Edged, peer: Peer) -> int:
+    """Asks for whole answers of 64 KiB, one after the other, and reads none, until the last one waits in the transport:
+    how many. Its request is over then, so the next one is no pipelining."""
+    protocol = edged.protocol()
+    for k in range(1, 60):
+        peer.send(ask(f"/size/{64 * KIB}"))
+        wait_for(lambda k=k: len(edged.app.paths) == k and protocol.cycle.response_complete, 5, "the answer")
+        time.sleep(0.05)  # on Windows a write in flight counts as waiting too, for a step of the loop
+        if edged.stats.held:
+            return k
+    raise AssertionError("the kernel took every answer")
+
+
+def test_a_request_behind_an_unread_answer_waits_for_it():
+    """14. Catches an answer built behind one that nobody reads: it waits for its turn in the app, where nothing counts
+    it, 4 MiB for each connection (review 1, finding 3). A client that reads on gets both."""
+    with serving(paused_s=30) as edged, Peer(edged, window=8 * KIB) as peer:
+        asked = unread(edged, peer)
+        peer.send(ask(f"/size/{4 * MIB}"))
+        time.sleep(0.3)
+        assert len(edged.app.paths) == asked
+        for _ in range(asked):
+            assert peer.reply()[2] == big(64 * KIB)
+        assert peer.reply()[2] == big(4 * MIB)
+        assert edged.stats.pipelined == 0
+
+
+def test_a_request_behind_an_answer_nobody_reads_never_reaches_the_app():
+    """14. Catches the app started for a client that was cut meanwhile: its work would be for no one."""
+    with serving(paused_s=0.8) as edged, Peer(edged, window=8 * KIB) as peer:
+        asked = unread(edged, peer)
+        peer.send(ask(f"/size/{4 * MIB}"))
+        wait_for(lambda: edged.stats.paused_cut == 1 and edged.stats.open == 0, 5, "the cut")
+        time.sleep(0.1)
+        assert len(edged.app.paths) == asked
+
+
 def test_a_client_that_holds_unread_answers_keeps_no_one_out():
     """9. Catches paused connections that are never taken (at a cap full of them everyone else got a 503), or taken only
     when nothing waits: the student's own connection was then the only one that waited, and 3 % of its requests were lost
@@ -860,6 +915,9 @@ def frame(kind: int, payload: bytes = b"") -> bytes:
     return bytes((kind, 0x80 | len(payload), 0, 0, 0, 0)) + payload
 
 
+BROKEN = b"\xf1\x80\x00\x00\x00\x00"  # a frame with reserved bits that no extension has asked for
+
+
 @dataclass
 class Seen:
     """What the WebSocket protocol was given and kept, looked at after each slice."""
@@ -930,11 +988,12 @@ def test_an_honest_page_is_never_cut(seen: Seen):
     second, and it answers a ping now and then."""
     with serving(ws_frames_per_s=40) as edged, Peer(edged) as page:
         page.upgrade()
-        for _ in range(2):
-            for k in range(30):
-                page.send(frame(TEXT, b"message %d" % k) + (frame(PONG) if k % 10 == 0 else b""))
-            wait_for(lambda: len(edged.app.messages) % 30 == 0 and edged.app.messages != [], 5, "the messages")
-            time.sleep(1.05)
+        for k in range(1, 61):
+            page.send(frame(TEXT, b"message %d" % k) + (frame(PONG) if k % 10 == 0 else b""))
+            if k % 10 == 0:  # ten at once at the most: read in one go, more than 16 would be a flood
+                wait_for(lambda k=k: len(edged.app.messages) == k, 5, "the messages")
+            if k % 30 == 0:
+                time.sleep(1.05)
         page.send(frame(FIRST, b"in ") + frame(MORE, b"three ") + frame(0x80, b"pieces"))
         wait_for(lambda: len(edged.app.messages) == 61, 5, "every message")
         assert edged.app.messages[-1]["text"] == "in three pieces"
@@ -951,6 +1010,31 @@ def test_frames_before_the_handshake_is_answered_are_bounded_too(seen: Seen):
             assert page.rest() == b""
         assert seen.queued <= 17  # and the handshake's own message
         assert edged.stats.ws_floods == 1
+
+
+def test_a_broken_frame_before_the_handshake_is_answered_ends_the_connection():
+    """Catches a frame that is none, sent before the app has accepted: no close code can be sent yet, and uvicorn raised,
+    so that on Windows the socket went live with a parser that was over (review 1, finding 6)."""
+    with serving() as edged, Peer(edged) as page:
+        page.send(handshake("/ws/late"))
+        wait_for(lambda: edged.app.paths == ["/ws/late"], 5, "the handshake")
+        page.send(BROKEN)
+        assert page.ended()
+        assert edged.stats.open == 0
+
+
+def test_the_app_waits_for_an_unread_answer_after_an_upgrade_too():
+    """Catches a stall that began before the upgrade and is forgotten by it: the app would write on, up to the socket's
+    cap (review 1, finding 7)."""
+    with serving(paused_s=30) as edged, Peer(edged, window=8 * KIB) as page:
+        asked = unread(edged, page)
+        page.send(handshake("/ws/burst"))
+        wait_for(lambda: edged.app.paths[-1] == "/ws/burst", 5, "the handshake")
+        time.sleep(0.3)
+        assert edged.stats.buffer_cut == 0
+        for _ in range(asked):
+            page.reply()
+        assert page.reply()[0] == 101
 
 
 def test_a_ping_flood_that_reads_nothing_is_cut_at_the_sockets_cap(monkeypatch: pytest.MonkeyPatch):
@@ -992,6 +1076,30 @@ def test_a_healthy_close_is_not_cut():
             with Peer(edged) as page:
                 page.upgrade("/ws/bye").send(frame(0x88, b"\x11\x31"))  # the page's own close, on its way at the same time
                 assert page.rest().endswith(b"\x88\x02\x11\x31")  # 4401
+        assert edged.stats.closing_cut == 0
+
+
+def test_a_socket_whose_page_does_not_answer_the_close_can_be_taken():
+    """Catches a socket that the app has closed held as live until its page answers or uvicorn's 10 s end: the hub closes
+    the oldest for each handshake past 20, so one client that only made handshakes filled the cap of its address, and no
+    one else got in (review 1, finding 1)."""
+    with serving(connections_an_address=2, body_s=20) as edged, Peer(edged) as one, Peer(edged) as two:
+        for page in (one, two):
+            edged.app.closed.clear()
+            page.upgrade("/ws/bye")
+            assert edged.app.closed.wait(5)  # the app has closed it; the page says nothing
+        with Peer(edged) as student:
+            assert student.send(GET).reply()[0] == 200
+        assert (edged.stats.taken, edged.stats.refused) == (1, 0)
+
+
+def test_a_socket_whose_page_does_not_answer_the_close_is_ended():
+    """Its deadline is the edge's, BODY_S, whatever uvicorn's timer says; the code has arrived."""
+    with serving(body_s=0.6) as edged, Peer(edged) as page:
+        page.upgrade("/ws/bye")
+        begun = time.monotonic()
+        assert page.rest().endswith(b"\x88\x02\x11\x31")  # 4401
+        assert 0.4 < time.monotonic() - begun < 3
         assert edged.stats.closing_cut == 0
 
 
@@ -1165,6 +1273,28 @@ def test_an_error_in_a_callback_reaches_server_log(monkeypatch: pytest.MonkeyPat
     assert line["level"] == "ERROR"
 
 
+def test_what_clients_send_writes_few_lines(json_log: Path):
+    """Catches a line, or a traceback, for each handshake or broken message of a client without a login: server.log keeps
+    300 MiB, and what it says of the logins would be pushed out of it."""
+    requests = [GET, b"nonsense\r\n\r\n", GET + GET, handshake("/ws/bye"), handshake("/ws", b"X: y\r\n" * 200),
+                handshake("/ws").replace(b"Version: 13", b"Version: 12"), handshake("/ws").replace(b"dGhl", b"!!!!"),
+                GET.replace(b"Host: x", b"Host: x\r\nConnection: Upgrade\r\nUpgrade: h2c")]
+    frames = [b"", frame(TEXT, b"hello"), frame(TEXT, b"\xff\xfe"), BROKEN, frame(TEXT) * 200, frame(0x88, b"\x00\x01"),
+              bytes((0x82, 0xff)) + (2**62).to_bytes(8) + bytes(4)]  # the last one claims 4 EiB
+    with serving(connections_an_address=8, keepalive_s=0.3, body_s=0.3) as edged:
+        for _ in range(12):
+            for data in requests + frames:
+                with Peer(edged) as peer:
+                    if data in frames:
+                        peer.upgrade()
+                    peer.send(data)
+                    peer.sock.settimeout(0.05)
+                    with contextlib.suppress(OSError):
+                        peer.rest()
+        said = Counter(json.loads(line)["event"] for line in json_log.read_text(encoding="utf-8").splitlines())
+    assert {event: count for event, count in said.items() if count > 1} == {}
+
+
 class Recorded(asyncio.Transport):
     """A transport that writes down the socket options set on it and its end; what is written to it waits."""
 
@@ -1174,7 +1304,7 @@ class Recorded(asyncio.Transport):
         self.waiting = 0
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        return self if name == "socket" else default
+        return {"socket": self, "peername": (HOST, 50000)}.get(name, default)
 
     def getpeername(self) -> tuple[str, int]:
         return HOST, 50000
@@ -1223,6 +1353,71 @@ def test_the_socket_options_linux_needs(monkeypatch: pytest.MonkeyPatch, linux: 
     assert not_read == ([timeout, buffer, linger, "abort"] if linux else ["abort"])
 
 
+class Gone(socket.socket):
+    """A connection whose client has reset it: shutdown() fails."""
+
+    def shutdown(self, how: int, /) -> None:
+        raise ConnectionResetError
+
+
+def test_a_peer_gone_at_the_end_of_an_early_answer_ends_its_connection_once():
+    """Catches a connection ended twice on Linux's loop: the buffer runs empty inside asyncio's own write step, the end of
+    our side fails there, and asyncio's step and the edge both ended it, an ERROR line that any client can cause (review 1,
+    finding 4)."""
+    failed: list[object] = []
+    ended: list[Exception | None] = []
+
+    class Waiting(asyncio.Protocol):
+        wire: EdgeTransport
+
+        def resume_writing(self) -> None:
+            self.wire.emptied()
+
+        def stall(self) -> None:
+            pass
+
+        def flow_on(self) -> None:
+            pass
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            ended.append(exc)
+
+    async def played() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: failed.append(context))
+        near, far = socket.socketpair()
+        far.setblocking(False)
+        with far:
+            ours = Gone(near.family, near.type, near.proto, fileno=near.detach())
+            transport, protocol = await loop.connect_accepted_socket(Waiting, ours)
+            wire = protocol.wire = EdgeTransport(transport, cast(Any, protocol), Edge(Limits()), loop)
+            wire.unread = True
+            wire.write(bytes(8 * MIB))
+            wire.close()
+            assert not wire.ended
+            while not ended:
+                await asyncio.wait_for(loop.sock_recv(far, MIB), 5)
+            await asyncio.sleep(0.05)
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:  # Linux's, which runs here too
+        runner.run(played())
+    assert failed == []
+    assert ended == [None]
+
+
+def test_a_connection_reset_at_once_counts_for_its_address(monkeypatch: pytest.MonkeyPatch):
+    """Catches a connection whose socket no longer knows its peer counted under no address (Linux; review 1, finding
+    11)."""
+    def gone(_self: Recorded) -> tuple[str, int]:
+        raise OSError(107, "Transport endpoint is not connected")
+
+    async def played() -> str:
+        return EdgeTransport(Recorded(), cast(Any, None), Edge(Limits()), asyncio.get_running_loop()).place.key
+
+    monkeypatch.setattr(Recorded, "getpeername", gone)
+    assert asyncio.run(played()) == HOST
+
+
 def test_the_versions_the_edge_was_checked_with():
     """32. The edge relies on the insides of these. Before a number here changes, read the table "What breaks if uvicorn
     is upgraded" in docs/plans/C-1a.md, question 5, and run tests/system/test_edge.py, test_edge_storm.py,
@@ -1250,7 +1445,26 @@ def test_the_summary_names_the_address_once_a_minute(caplog: pytest.LogCaptureFi
         fields: dict[str, Any] = caplog.records[0].__dict__["fields"]
         assert fields["taken"] >= 1
         assert (fields["busiest"], fields["busiest_open"]) == (HOST, 3)
-        assert "silent" not in fields or fields["silent"] >= 1
+        assert "silent" not in fields  # what did not happen is left out
+
+
+def test_the_next_summary_waits_and_says_only_what_is_new(caplog: pytest.LogCaptureFixture,
+                                                          monkeypatch: pytest.MonkeyPatch):
+    """Catches a second attack that leaves no line, or one that comes at once, or that counts the first attack again."""
+    monkeypatch.setattr("app.edge.SUMMARY_S", 1.0)
+    with serving(connections_an_address=1) as edged, caplog.at_level(logging.WARNING, logger="orch"):
+        peers = [Peer(edged) for _ in range(6)]
+        wait_for(lambda: len(caplog.records) == 1, 10, "the first line")
+        wait_for(lambda: edged.stats.taken == 5, 10, "the first attack")
+        peers += [Peer(edged) for _ in range(3)]
+        wait_for(lambda: edged.stats.taken == 8, 10, "the second")
+        assert len(caplog.records) == 1
+        wait_for(lambda: len(caplog.records) == 2, 5, "the second line")
+        for peer in peers:
+            peer.sock.close()
+        first, second = caplog.records
+        assert second.created - first.created >= 0.9
+        assert cast(Any, first).fields["taken"] + cast(Any, second).fields["taken"] == 8
 
 
 def test_a_client_that_leaves_in_the_middle_of_an_answer_is_no_error(caplog: pytest.LogCaptureFixture):

@@ -17,12 +17,14 @@ What a connection may do:
   what still arrives is read and dropped for up to BODY_S. An instant close would reset the connection, and the client
   would lose the answer with it.
 - A live socket: WS_WAITING_MAX messages, or pieces of one, that the app has not taken, WS_FRAMES_PER_S frames of any
-  kind, and WS_BUFFER_MAX bytes that its page has not read. The hub has its own rules, and sees messages only.
+  kind, and WS_BUFFER_MAX bytes that its page has not read. The hub has its own rules, and sees messages only. Once the
+  app has closed it, its page has BODY_S to answer, and its place can be taken.
 
 On Windows the connections are also accepted here (AcceptLoop), since asyncio's own accept loop ends for good at the
 first client that resets too early.
 
-What relies on uvicorn's and asyncio's internals is listed in docs/plans/C-1a.md, question 5, with the tests that hold it.
+What relies on uvicorn's and asyncio's internals is listed in docs/plans/C-1a.md, question 5, with the tests that hold it,
+and in docs/plans/C-1a-log.md, step 8.
 """
 from __future__ import annotations
 
@@ -39,7 +41,6 @@ from typing import Any, Final, cast
 import uvicorn
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
-from uvicorn.protocols.utils import get_remote_addr
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 from websockets.frames import CloseCode, Frame
 
@@ -84,7 +85,8 @@ async def busy(scope: Scope, receive: Receive, send: Send) -> None:
 class InPieces:
     """The app, its answers sent in pieces of at most `piece` bytes, each written once the one before has left. Written
     at once, Windows takes 10 MiB whole for a client that never reads: the connection would never count as paused, and
-    nothing would bound what waits (check 3). What has not left yet counts in the budget of unread answers.
+    nothing would bound what waits (check 3). What has not left yet counts in the budget of unread answers, and behind an
+    answer that nobody reads the app is not started: the next one would be built whole and wait where nothing counts it.
 
     An answer is over with its last byte, which its Content-Length tells, not with the app's last message: a file of just
     64 KiB ends with an empty one, sent after the browser has the whole file and may have asked for the next."""
@@ -96,6 +98,8 @@ class InPieces:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         wire: EdgeTransport | None = scope.get("extensions", {}).get(WIRE) if scope["type"] == "http" else None
         if wire is not None:
+            if not await wire.read_up():
+                return
             send = _Answer(scope["method"] == "HEAD", wire, send, self.piece)
         await self.app(scope, receive, send)
 
@@ -131,9 +135,9 @@ class _Answer:
             more = more and self._left != 0
         self._over = not more
         wire, at = self._wire, 0
+        wire.holds(len(body))  # whole until its last piece is written: so long the app keeps all of it
         try:
             while True:
-                wire.holds(len(body) - at)
                 piece = body[at:at + self._piece]
                 at += len(piece)
                 await self._send({"type": "http.response.body", "body": piece, "more_body": more or at < len(body)})
@@ -212,8 +216,8 @@ class EdgeTransport(asyncio.Transport):
         self._protocol: CappedHttp | CappedWebSockets = protocol
         self._edge = edge
         self._loop = loop
-        peer = get_remote_addr(transport)
-        self.place = Place(address_key(peer[0]) if peer is not None else "", self._taken)
+        peer = transport.get_extra_info("peername")  # as the accept gave it: a socket already reset knows none (Linux)
+        self.place = Place(address_key(peer[0]) if peer else "", self._taken)
         self.unread = False    # the peer may still be sending what the app will not read
         self.deaf = False      # what arrives is dropped
         self.stopping = False  # the server stops: no connection is read on after its answer
@@ -259,8 +263,6 @@ class EdgeTransport(asyncio.Transport):
     def write(self, data: bytes | bytearray | memoryview) -> None:
         if self.is_closing():  # asyncio's transport too: written to once it is lost, it logs a line each time
             return
-        if self.place.rest:  # what is written has left the app
-            self.holds(max(0, self.place.rest - len(data)))
         self._transport.write(data)
         waiting = self._transport.get_write_buffer_size()
         if self.handed_over and waiting > self._edge.limits.ws_buffer_max:
@@ -273,8 +275,17 @@ class EdgeTransport(asyncio.Transport):
             self._pause(waiting)
 
     def holds(self, rest: int) -> None:
-        """rest bytes of the answer still wait in the app."""
+        """The app keeps rest bytes of an answer on its way."""
         self._edge.places.holds(self.place, rest)
+
+    async def read_up(self) -> bool:
+        """Waits until the answer before has been read, all but what no app waits for; False when the connection has ended
+        meanwhile. A client asks again once it has read all, so an honest one never waits."""
+        if not self._stalled:
+            return True
+        protocol = cast(CappedHttp, self._protocol)
+        await protocol.flow.drain()
+        return not protocol.cycle.disconnected  # uvicorn's own word, without which it takes the return for a fault
 
     def close(self) -> None:
         """No more is written; what waits still leaves, within PAUSED_S. While the peer may still be sending, our side
@@ -351,8 +362,8 @@ class EdgeTransport(asyncio.Transport):
         transport on Windows."""
         try:
             self._transport.get_extra_info("socket").shutdown(socket.SHUT_WR)
-        except OSError:  # the peer has gone
-            self.end()
+        except OSError:  # the peer has gone. On Windows _Accepted says nothing of it: the next read does, or BODY_S
+            self._loop.call_soon(self.end)  # not now: asyncio's own write step may be under way, and would end it again
             return
         self.due(self._edge.limits.body_s, None)
 
@@ -400,12 +411,23 @@ class EdgeTransport(asyncio.Transport):
         request is under way, with a head's deadline, and it can be taken."""
         self._protocol = protocol
         self.handed_over = True
+        if self._stalled:  # by the answer before
+            protocol.stall()
         self.due(self._edge.limits.head_s, "head_timeouts")
 
     def live(self) -> None:
         """The app has accepted: no read deadline of the edge's from now on (the hub has its own), and never taken."""
         self.due(None, None)
         self._edge.places.upgraded(self.place)
+
+    def over(self) -> None:
+        """The app has closed the live socket, and its page has BODY_S to answer. The hub counts it no more, so from now on
+        it can be taken: a client that only opens sockets and never answers would fill the cap with them."""
+        if self.is_closing():
+            return
+        self._edge.places.closing(self.place)
+        self._edge.places.arriving(self.place)
+        self.due(self._edge.limits.body_s, None)
 
 
 class _Stop(Exception):
@@ -624,6 +646,13 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
                 self.transport.write(b"".join(self.conn.data_to_send()))
                 self.transport.close()
 
+    def handle_parser_exception(self) -> None:
+        """Bytes that are no frame. Before the app has accepted no close code can be sent, and uvicorn would raise."""
+        if self.handshake_complete:
+            super().handle_parser_exception()
+        else:
+            self.wire.end()
+
     def handle_events(self) -> None:
         now = self.loop.time()
         if now - self._second >= 1:
@@ -673,6 +702,8 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
         await super().send(message)
         if message["type"] == "websocket.accept" and self.handshake_complete:
             self.wire.live()
+        elif message["type"] == "websocket.close":
+            self.wire.over()
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.wire.gone()
