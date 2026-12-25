@@ -12,7 +12,7 @@ What a connection may do:
 - HTTP: a head within HEAD_S and HEAD_MAX, a JSON body within BODY_S, an upload's within its own bound, no trailers, one
   request at a time (a second one before the first answer's end closes the connection after that answer), and KEEPALIVE_S
   of silence between two requests. While the app works on a whole request there is no deadline: the app has its own.
-- Its reader must take a piece of what waits for it within PAUSED_S.
+- An answer leaves in pieces of PIECE (InPieces), and its reader must take each within PAUSED_S.
 - An early answer, a refusal above all, reaches a client that is still sending: the answer, the end of our side, then
   what still arrives is read and dropped for up to BODY_S. An instant close would reset the connection, and the client
   would lose the answer with it.
@@ -29,7 +29,7 @@ from dataclasses import asdict
 from typing import Any, Final, cast
 
 import uvicorn
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 from uvicorn.protocols.utils import get_remote_addr
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
@@ -46,6 +46,7 @@ WS_PING_S: Final = 20.0            # uvicorn pings each socket every 20 s and dr
 WS_PING_TIMEOUT_S: Final = 20.0
 GRACEFUL_S: Final = 10             # requests still running at a stop get 10 s, then the lifespan's shutdown runs
 LIMITS: Final = Limits()
+WIRE: Final = "app.edge"           # the name of a request's EdgeTransport among its scope's extensions
 SUMMARY_S: Final = 60.0            # edge_summary at most this often
 # The counts that make edge_summary worth a line; it also gives the others that changed. A browser's spare connection
 # (silent) and an early answer during an upload (drained) are ordinary.
@@ -65,6 +66,75 @@ async def busy(scope: Scope, receive: Receive, send: Send) -> None:
         return
     await send({"type": "http.response.start", "status": 503, "headers": _BUSY_HEADERS})
     await send({"type": "http.response.body", "body": _BUSY})
+
+
+class InPieces:
+    """The app, its answers sent in pieces of at most `piece` bytes, each written once the one before has left. Written
+    at once, Windows takes 10 MiB whole for a client that never reads: the connection would never count as paused, and
+    nothing would bound what waits (check 3). What has not left yet counts in the budget of unread answers.
+
+    An answer is over with its last byte, which its Content-Length tells, not with the app's last message: a file of just
+    64 KiB ends with an empty one, sent after the browser has the whole file and may have asked for the next."""
+
+    def __init__(self, app: ASGIApp, piece: int) -> None:
+        self.app = app
+        self.piece = piece
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        wire: EdgeTransport | None = scope.get("extensions", {}).get(WIRE) if scope["type"] == "http" else None
+        if wire is not None:
+            send = _Answer(scope["method"] == "HEAD", wire, send, self.piece)
+        await self.app(scope, receive, send)
+
+
+class _Answer:
+    """One answer on its way out: the send() its app gets."""
+
+    def __init__(self, head_only: bool, wire: EdgeTransport, send: Send, piece: int) -> None:
+        self._head_only = head_only
+        self._wire = wire
+        self._send = send
+        self._piece = piece
+        self._left: int | None = None  # bytes of its Content-Length not yet sent, None without one
+        self._over = False
+
+    async def __call__(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            await self._send(message)
+            self._left = 0 if self._head_only or message["status"] in (204, 304) else _declared(message)
+            if self._left == 0:
+                self._over = True
+                await self._send({"type": "http.response.body", "body": b""})
+        elif message["type"] != "http.response.body":
+            await self._send(message)
+        elif not self._over:
+            await self._body(message.get("body", b""), message.get("more_body", False))
+        elif message.get("body") and not self._head_only:
+            await self._send(message)  # more than its Content-Length: uvicorn's to refuse
+
+    async def _body(self, body: bytes, more: bool) -> None:
+        if self._left is not None:
+            self._left -= len(body)
+            more = more and self._left != 0
+        self._over = not more
+        wire, at = self._wire, 0
+        try:
+            while True:
+                wire.holds(len(body) - at)
+                piece = body[at:at + self._piece]
+                at += len(piece)
+                await self._send({"type": "http.response.body", "body": piece, "more_body": more or at < len(body)})
+                if at >= len(body) or wire.is_closing():
+                    return
+        finally:
+            wire.holds(0)
+
+
+def _declared(message: Message) -> int | None:
+    for name, value in message.get("headers", []):
+        if name.lower() == b"content-length":
+            return int(value) if value.isdigit() else None
+    return None
 
 
 class Edge:
@@ -101,8 +171,9 @@ class EdgeTransport(asyncio.Transport):
     registry, one read deadline (due()) and one write deadline (a pause without a piece read, PAUSED_S), and it decides
     how the connection ends: close() lets what waits leave, cut() and end() do not.
 
-    asyncio's own limits are set to 0, so it says when the buffer is empty; what counts as a pause is decided at each
-    write, past WRITE_HIGH."""
+    A connection is paused while one byte waits: its answer would be lost if it were taken as an idle one, and on Windows
+    each answer's last bytes wait for a step of the loop. So asyncio's own limits are set to 0, and it says when the buffer
+    is empty; the app is made to wait past WRITE_HIGH."""
 
     def __init__(self, transport: asyncio.Transport, protocol: CappedHttp, edge: Edge,
                  loop: asyncio.AbstractEventLoop) -> None:
@@ -117,8 +188,10 @@ class EdgeTransport(asyncio.Transport):
         self.deaf = False      # what arrives is dropped
         self.stopping = False  # the server stops: no connection is read on after its answer
         self.ended = False     # cut, or lost
+        self.handed_over = False  # its HTTP protocol has given it to the WebSocket one
         self._closing = False
-        self._paused = False
+        self._paused = False   # bytes wait for the reader
+        self._stalled = False  # so many that the app waits too
         self._read_timer: asyncio.TimerHandle | None = None
         self._write_timer: asyncio.TimerHandle | None = None
         transport.set_write_buffer_limits(high=0)
@@ -155,12 +228,19 @@ class EdgeTransport(asyncio.Transport):
     def write(self, data: bytes | bytearray | memoryview) -> None:
         if self._closing:
             return
+        if self.place.rest:  # what is written has left the app
+            self.holds(max(0, self.place.rest - len(data)))
         self._transport.write(data)
         waiting = self._transport.get_write_buffer_size()
-        if waiting > self._edge.limits.write_high:
-            if not self._paused:
-                self._protocol.stall()
+        if waiting > self._edge.limits.write_high and not self._stalled:
+            self._stalled = True
+            self._protocol.stall()
+        if waiting:
             self._pause(waiting)
+
+    def holds(self, rest: int) -> None:
+        """rest bytes of the answer still wait in the app."""
+        self._edge.places.holds(self.place, rest)
 
     def close(self) -> None:
         """No more is written; what waits still leaves, within PAUSED_S. While the peer may still be sending, our side
@@ -221,6 +301,8 @@ class EdgeTransport(asyncio.Transport):
                 self._write_timer.cancel()
                 self._write_timer = None
             self._edge.places.resumed(self.place)
+        if self._stalled:
+            self._stalled = False
             self._protocol.flow_on()
         if self._closing and not self.ended and not self._transport.is_closing():
             self._end_our_side()
@@ -266,9 +348,17 @@ class EdgeTransport(asyncio.Transport):
             self._write_timer = None
         self._edge.places.freed(self.place)
 
-    def upgraded(self, protocol: CappedWebSockets) -> None:
-        """The connection is a live socket from now on: no read deadline of the edge's, and it is never taken."""
+    # --- the upgrade ---
+
+    def hand_over(self, protocol: CappedWebSockets) -> None:
+        """A WebSocket handshake has arrived, for the app to accept: until it has, the connection is still one whose
+        request is under way, with a head's deadline, and it can be taken."""
         self._protocol = protocol
+        self.handed_over = True
+        self.due(self._edge.limits.head_s, "head_timeouts")
+
+    def live(self) -> None:
+        """The app has accepted: no read deadline of the edge's from now on (the hub has its own), and never taken."""
         self.due(None, None)
         self._edge.places.upgraded(self.place)
 
@@ -321,7 +411,7 @@ class CappedHttp(HttpToolsProtocol):
     def data_received(self, data: bytes) -> None:
         """Parsed in slices of at most HEAD_MAX, so that a head is given to the parser up to HEAD_MAX and no further."""
         at = 0
-        while at < len(data) and not self.wire.deaf and not self.wire.place.live:
+        while at < len(data) and not self.wire.deaf and not self.wire.handed_over:
             room = self.limits.head_max - self._head_bytes
             if room <= 0:
                 self.wire.cut("heads_too_large")
@@ -331,7 +421,7 @@ class CappedHttp(HttpToolsProtocol):
             self._began, self._body_bytes = False, 0
             super().data_received(piece)
             self._count(len(piece))
-        if not self.wire.place.live:
+        if not self.wire.handed_over:
             self._settle()
 
     def _count(self, size: int) -> None:
@@ -401,6 +491,7 @@ class CappedHttp(HttpToolsProtocol):
         super().on_header(name, value)
 
     def on_headers_complete(self) -> None:
+        cast(Scope, self.scope)["extensions"] = {WIRE: self.wire}
         super().on_headers_complete()
         self._heading = False
         self._upload = "path" in self.scope and is_upload(cast(Scope, self.scope))  # an upgrade's scope has no path here
@@ -467,10 +558,23 @@ class CappedWebSockets(WebSocketsSansIOProtocol):
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.wire = cast(EdgeTransport, transport)
-        self.wire.upgraded(self)
+        self.wire.hand_over(self)
         if self.wire.place.refused:
             self.app = busy
         super().connection_made(transport)
+
+    def data_received(self, data: bytes) -> None:
+        super().data_received(data)
+        if self.conn.handshake_exc is not None and not self.handshake_initiated:
+            # A handshake the library cannot read (too many headers, a line too long, a body): it has noted that, with an
+            # answer for some, and uvicorn does not look. Nothing would ever answer or end the connection.
+            self.transport.write(b"".join(self.conn.data_to_send()))
+            self.transport.close()
+
+    async def send(self, message: Any) -> None:
+        await super().send(message)
+        if message["type"] == "websocket.accept" and self.handshake_complete:
+            self.wire.live()
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.wire.gone()
@@ -509,7 +613,7 @@ def uvicorn_config(app: ASGIApp, *, host: str, port: int, limits: Limits = LIMIT
 
     The event loop is the standard library's on every OS, never uvloop, which uvicorn[standard] installs on Linux: the
     tests run Windows' Proactor loop and the lab PC Linux's selector loop, whose transports C-4 checks on Linux."""
-    return EdgeConfig(app, edge=Edge(limits), host=host, port=port, loop=LOOP, lifespan="on", log_config=None,
+    return EdgeConfig(InPieces(app, limits.piece), edge=Edge(limits), host=host, port=port, loop=LOOP, lifespan="on", log_config=None,
                       access_log=False, server_header=False, proxy_headers=False, ws_max_size=WS_MAX_SIZE,
                       ws_per_message_deflate=False, ws_ping_interval=WS_PING_S, ws_ping_timeout=WS_PING_TIMEOUT_S,
                       timeout_keep_alive=limits.keepalive_s, timeout_graceful_shutdown=GRACEFUL_S)

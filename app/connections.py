@@ -5,9 +5,10 @@ tells it where each connection stands, and it answers by calling the cut() that 
 Everything runs on the event loop's thread, so there is no lock. Every step is O(1): the orders are OrderedDicts, since a
 plain dict looks through the gaps that its deleted first entries leave each time its oldest entry is asked for.
 
-A connection that can be taken is one whose request is still arriving (a silent one, an idle one and a body still on its
-way included), the oldest first; only when there is none, one whose reader lets bytes wait, the longest first. A request
-the app is handling, an upload's body and a live socket are never taken.
+A connection can be taken while its request is still arriving (a silent one, an idle one and a body still on its way
+included) or while its reader lets bytes wait. Both stand in one line, and the one that began first goes first (D-351): with
+the paused ones behind, a client holding unread answers at a full cap left only the newest connections to take, whose
+requests were on their way. A request the app is handling, an upload's body and a live socket are never taken.
 """
 from __future__ import annotations
 
@@ -110,15 +111,12 @@ class Place:
         return self.rest + self.buffered
 
 
-class _Order:
+class _Line:
     """Places in the order they came, in all and for each address."""
 
     def __init__(self) -> None:
         self._all: OrderedDict[Place, None] = OrderedDict()
         self._of: dict[str, OrderedDict[Place, None]] = {}
-
-    def __contains__(self, place: Place) -> bool:
-        return place in self._all
 
     def add(self, place: Place) -> None:
         """At the back; a place already here keeps its turn."""
@@ -134,10 +132,9 @@ class _Order:
             if not own:
                 del self._of[place.key]
 
-    def oldest(self, key: str | None = None, but: Place | None = None) -> Place | None:
-        """The one that came first, of key alone if given, but never `but`: at most two looks."""
-        places = self._all if key is None else self._of.get(key, {})
-        return next((place for place in places if place is not but), None)
+    def oldest(self, key: str | None) -> Place | None:
+        """The one that came first, of all or of key alone."""
+        return next(iter(self._all if key is None else self._of.get(key, ())), None)
 
 
 class Connections:
@@ -147,8 +144,8 @@ class Connections:
         self.limits = limits
         self.stats = EdgeStats()
         self._open_of: dict[str, int] = {}
-        self._waiting = _Order()
-        self._paused = _Order()
+        self._line = _Line()                                  # what can be taken: waiting or paused
+        self._paused: OrderedDict[Place, None] = OrderedDict()  # the longest pause first
         self._refused: OrderedDict[Place, None] = OrderedDict()
 
     def admit(self, place: Place) -> None:
@@ -174,7 +171,7 @@ class Connections:
         self.arriving(place)
 
     def _take(self, key: str | None) -> bool:
-        place = self._waiting.oldest(key) or self._paused.oldest(key)
+        place = self._line.oldest(key)
         if place is None:
             return False
         self.stats.taken += 1
@@ -189,35 +186,37 @@ class Connections:
         """Its request is on its way, or it is idle and one may come. Said again, it keeps its turn."""
         if place.open and not place.live:
             place.waits = True
-            if place not in self._paused:
-                self._waiting.add(place)
+            self._line.add(place)
 
     def working(self, place: Place) -> None:
         """The app has its whole request, or an upload's body arrives: it is not taken."""
         place.waits = False
-        self._waiting.remove(place)
+        if place not in self._paused:
+            self._line.remove(place)
 
     def upgraded(self, place: Place) -> None:
         """It is a live socket from now on: the hub closes its own, and its bytes have a cap of their own."""
         place.live = True
-        self.working(place)
-        self._paused.remove(place)
-        self._hold(place, 0, 0)
+        self._leave(place)
 
     def paused(self, place: Place, buffered: int) -> None:
         """Its reader lets buffered bytes wait in the transport. Said again without resumed(), it keeps its turn."""
         if place.open and not place.live:
-            self._waiting.remove(place)
-            self._paused.add(place)
+            if place not in self._paused:
+                self._paused[place] = None
+                self._line.remove(place)
+                self._line.add(place)
             self._hold(place, place.rest, buffered)
             self._fit(place)
 
     def resumed(self, place: Place) -> None:
-        """Its reader has read on: its next pause starts at the back."""
-        self._paused.remove(place)
-        self._hold(place, place.rest, 0)
-        if place.waits:
-            self._waiting.add(place)
+        """Its reader has read on: whatever it waits for next, it starts at the back."""
+        if place in self._paused:
+            del self._paused[place]
+            self._line.remove(place)
+            self._hold(place, place.rest, 0)
+            if place.waits:
+                self._line.add(place)
 
     def holds(self, place: Place, rest: int) -> None:
         """rest bytes of its answer have not left the app yet."""
@@ -234,7 +233,7 @@ class Connections:
         """Back under paused_max: the longest paused goes first, and never the one that adds, whose reader may be the
         honest one. Alone it may pass the budget, by one answer at most."""
         while self.stats.held > self.limits.paused_max:
-            longest = self._paused.oldest(but=adding)
+            longest = next((place for place in self._paused if place is not adding), None)  # at most two looks
             if longest is None:
                 return
             self.stats.buffer_cut += 1
@@ -246,15 +245,18 @@ class Connections:
         if not place.open:
             return
         place.open = False
-        self.working(place)
-        self._paused.remove(place)
-        self._hold(place, 0, 0)
+        self._leave(place)
         self.stats.open -= 1
         left = self._open_of[place.key] - 1
         if left:
             self._open_of[place.key] = left
         else:
             del self._open_of[place.key]
+
+    def _leave(self, place: Place) -> None:
+        self._line.remove(place)
+        self._paused.pop(place, None)
+        self._hold(place, 0, 0)
 
     def busiest(self) -> tuple[str, int] | None:
         """The address with the most open connections and their number; looks through every address."""

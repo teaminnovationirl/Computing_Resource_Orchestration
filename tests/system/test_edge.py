@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import socket
@@ -64,6 +65,8 @@ class App:
 
     async def _socket(self, scope: Scope, receive: Receive, send: Send) -> None:
         await receive()
+        if scope["path"] == "/ws/late":
+            await asyncio.to_thread(self.release.wait)
         await send({"type": "websocket.accept"})
         if scope["path"] == "/ws/held":
             await asyncio.to_thread(self.release.wait)
@@ -82,7 +85,17 @@ class App:
             await asyncio.to_thread(self.release.wait)
             await answer(send, b"held")
         elif path.startswith("/size/"):
-            await answer(send, b"x" * int(path.removeprefix("/size/")))
+            await answer(send, big(int(path.removeprefix("/size/"))))
+        elif path.startswith("/file/"):
+            await self._file(send, int(path.removeprefix("/file/")))
+        elif path == "/chunked":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            for size in (3, 0, 200 * KIB, 1):
+                await send({"type": "http.response.body", "body": big(size), "more_body": True})
+            await send({"type": "http.response.body", "body": b""})
+        elif path == "/unchanged":
+            await send({"type": "http.response.start", "status": 304, "headers": [(b"etag", b"1")]})
+            await send({"type": "http.response.body", "body": b""})
         else:
             size = 0
             while True:
@@ -94,6 +107,23 @@ class App:
                 if not message.get("more_body", False):
                     break
             await answer(send, b"%d" % size)
+
+
+    async def _file(self, send: Send, size: int) -> None:
+        """A file as Starlette sends one: chunks of 64 KiB until one is shorter, so a file of just 64 KiB ends with an
+        empty message, and each chunk is read by a thread, during which the loop goes on."""
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"%d" % size)]})
+        chunk = b"-" * (64 * KIB)
+        while len(chunk) == 64 * KIB:
+            await asyncio.sleep(0.002)
+            chunk, size = big(min(size, 64 * KIB)), size - min(size, 64 * KIB)
+            await send({"type": "http.response.body", "body": chunk, "more_body": len(chunk) == 64 * KIB})
+
+
+@functools.cache
+def big(size: int) -> bytes:
+    """A body of size bytes in which each KiB differs from the next, the same object for every request."""
+    return b"".join(b"%-1024d" % k for k in range(size // KIB + 1))[:size]
 
 
 async def answer(send: Send, body: bytes, status: int = 200, *, close: bool = False) -> None:
@@ -151,7 +181,7 @@ class Edged:
 def left(edged: Edged) -> list[Place]:
     """Every place still in one of the registry's orders."""
     places = edged.config.edge.places
-    return [*places._waiting._all, *places._paused._all, *places._refused]
+    return [*places._line._all, *places._paused, *places._refused]
 
 
 class Complaints(logging.Handler):
@@ -187,8 +217,13 @@ def serving(**limits: float) -> Iterator[Edged]:
 class Peer:
     """A client on a raw socket, from host's address."""
 
-    def __init__(self, edged: Edged, host: str = HOST) -> None:
-        self.sock = socket.create_connection((HOST, edged.port), timeout=20, source_address=(host, 0))
+    def __init__(self, edged: Edged, host: str = HOST, window: int | None = None) -> None:
+        self.sock = socket.socket()
+        if window is not None:  # what this side takes in without reading it
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, window)
+        self.sock.settimeout(6)
+        self.sock.bind((host, 0))
+        self.sock.connect((HOST, edged.port))
         self._read = b""
 
     def __enter__(self) -> Peer:
@@ -235,11 +270,15 @@ class Peer:
 
     def upgrade(self, path: str = "/ws") -> Peer:
         """The WebSocket handshake; what comes after it is left to be read."""
-        self.send(f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
-                  "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
+        self.send(handshake(path))
         status, _, _ = self.reply()
         assert status == 101, status
         return self
+
+
+def handshake(path: str = "/ws", more: bytes = b"", body: bytes = b"") -> bytes:
+    return (b"GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n%s" % (path.encode(), more, body))
 
 
 def post(path: str, length: int, body: bytes = b"") -> bytes:
@@ -578,6 +617,38 @@ def test_a_refused_live_connection_gets_no_handshake():
         assert edged.app.paths == ["/held"]
 
 
+@pytest.mark.parametrize("request_bytes", [
+    handshake(more=b"X: 1\r\n" * 140), handshake("/" + "a" * 9000), handshake(more=b"X: " + b"a" * 9000 + b"\r\n"),
+    handshake(more=b"Content-Length: 5\r\n", body=b"hello"),
+    handshake(more=b"Transfer-Encoding: chunked\r\n", body=b"0\r\n\r\n"),
+], ids=["140 headers", "a long address", "a long header", "a body", "a chunked body"])
+def test_a_handshake_the_library_cannot_read_ends_its_connection(request_bytes: bytes):
+    """Catches a connection with no deadline that is never taken, without a login (the security review of step 2): the
+    WebSocket library notes such a handshake as failed, uvicorn looks for no failure there, and nobody answers."""
+    with serving(head_s=20) as edged, Peer(edged) as peer:
+        peer.send(request_bytes)
+        with contextlib.suppress(ConnectionError):
+            assert b" 101 " not in peer.rest()
+        wait_for(lambda: edged.stats.open == 0, 5, "the place to be freed")
+        assert edged.app.paths == []
+
+
+def test_a_handshake_the_app_does_not_answer_is_cut():
+    """Catches a connection counted as a live socket before it is one: until the app has accepted it, it has the head's
+    deadline and can be taken."""
+    with serving(head_s=0.5, connections_an_address=1) as edged:
+        with Peer(edged) as waiting:
+            waiting.send(handshake("/ws/late"))
+            assert waiting.ended()
+            assert edged.stats.head_timeouts == 1
+        with Peer(edged) as waiting:
+            waiting.send(handshake("/ws/late"))
+            wait_for(lambda: edged.app.paths == ["/ws/late"] * 2, 5, "the handshake")
+            with Peer(edged) as newcomer:
+                assert newcomer.send(GET).reply()[0] == 200
+            assert edged.stats.taken == 1
+
+
 def test_a_live_socket_counts_once_and_is_freed_at_its_end():
     """10. Catches a place lost, or counted twice, across the upgrade."""
     with serving(connections_an_address=2, head_s=0.4, keepalive_s=0.4, body_s=0.4) as edged:
@@ -588,6 +659,200 @@ def test_a_live_socket_counts_once_and_is_freed_at_its_end():
             assert edged.stats.open == 1
         assert edged.app.closed.wait(5)
         wait_for(lambda: edged.stats.open == 0, 5, "the place to be freed")
+
+
+# --- answers (tests 9, 14, 19, 26, 27, 30, 31) -----------------------------------------------------------------------------
+
+def ask(path: str, method: str = "GET") -> bytes:
+    return f"{method} {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
+
+
+@pytest.mark.parametrize("size", [64 * KIB, 0])
+def test_the_next_request_may_come_with_the_answers_last_byte(size: int):
+    """19. Catches a browser taken for a pipelining client: it asks for the next file the moment the last one has arrived,
+    while the app still has an empty message to send (93 of 300 before, check 7)."""
+    with serving() as edged, Peer(edged) as peer:
+        for _ in range(200):
+            status, _, body = peer.send(ask(f"/file/{size}")).reply()
+            assert (status, len(body)) == (200, size)
+        assert edged.stats.pipelined == 0
+        assert len(edged.app.paths) == 200
+
+
+def test_a_slow_reader_gets_every_byte():
+    """26 and 14. Catches a pause counted over the whole answer: each piece that leaves starts a new one, so a download
+    that takes several times PAUSED_S arrives whole."""
+    with serving(paused_s=0.6) as edged, Peer(edged, window=64 * KIB) as peer:
+        begun = time.monotonic()
+        peer.send(ask(f"/size/{3 * MIB}"))
+        got = bytearray()
+        while len(got) < 3 * MIB:
+            time.sleep(0.03)
+            data = peer.sock.recv(64 * KIB)
+            assert data, f"cut after {len(got)} bytes"
+            got += data
+        assert time.monotonic() - begun > 2 * 0.6
+        assert bytes(got).partition(b"\r\n\r\n")[2] + peer.sock.recv(KIB) == big(3 * MIB)
+        assert edged.stats.paused_cut == 0
+
+
+def test_a_reader_that_never_reads_is_cut():
+    """26 and 14. Catches an answer that waits for ever, and one written whole, which Windows takes whole and which then
+    never counts as unread (check 3)."""
+    with serving(paused_s=0.6) as edged, Peer(edged) as peer:
+        peer.send(ask(f"/size/{4 * MIB}"))
+        wait_for(lambda: edged.stats.held > 2 * MIB, 5, "the answer to wait")
+        wait_for(lambda: edged.stats.paused_cut == 1, 5, "the cut")
+        wait_for(lambda: edged.stats.held == 0, 5, "its bytes to be forgotten")
+
+
+def test_a_client_that_leaves_halfway_holds_nothing_more():
+    """26. Catches a closed tab whose download is held until PAUSED_S."""
+    with serving(paused_s=30) as edged:
+        with Peer(edged) as peer:
+            peer.send(ask(f"/size/{4 * MIB}"))
+            wait_for(lambda: edged.stats.held > 2 * MIB, 5, "the answer to wait")
+        wait_for(lambda: (edged.stats.held, edged.stats.open) == (0, 0), 3, "the end")
+        assert edged.stats.paused_cut == 0
+
+
+def test_unread_answers_stay_within_their_budget():
+    """14. Catches a budget that counts the transports' buffers alone, or is not checked: 12 clients that never read hold
+    12 answers of 2 MiB. An honest reader among them gets its whole answer."""
+    with serving(paused_max=6 * MIB, paused_s=30) as edged:
+        stuck = [Peer(edged).send(ask(f"/size/{2 * MIB}")) for _ in range(12)]
+        with Peer(edged) as honest:
+            assert honest.send(ask(f"/size/{2 * MIB}")).reply()[2] == big(2 * MIB)
+        assert edged.stats.buffer_cut >= 8
+        assert 4 * MIB < edged.stats.held_max <= 8 * MIB
+        for peer in stuck:
+            peer.sock.close()
+
+
+def test_a_client_that_holds_unread_answers_keeps_no_one_out():
+    """9. Catches paused connections that are never taken (at a cap full of them everyone else got a 503), or taken only
+    when nothing waits: the student's own connection was then the only one that waited, and 3 % of its requests were lost
+    (D-351)."""
+    with (serving(connections_an_address=40, connections_max=1000, paused_s=30) as edged,
+          churning(edged, ask(f"/size/{MIB}"), 60)):
+        wait_for(lambda: edged.stats.taken > 30, 20, "the attack to fill the cap")
+        for _ in range(400):
+            with Peer(edged) as student:
+                assert student.send(GET).reply()[0] == 200
+        assert edged.stats.refused == 0
+
+
+def test_at_a_cap_full_of_downloads_the_longest_paused_goes():
+    """9. Catches the most recently paused taken instead of the longest, and a refusal while one is paused."""
+    with serving(connections_an_address=2, paused_s=30) as edged, Peer(edged) as longest, Peer(edged) as later:
+        for k, peer in enumerate((longest, later), 1):
+            peer.send(ask(f"/size/{2 * MIB}"))
+            wait_for(lambda k=k: edged.stats.held > k * MIB, 5, "the answer to wait")
+        with Peer(edged) as newcomer:
+            assert newcomer.send(GET).reply()[0] == 200
+        with pytest.raises((ConnectionError, AssertionError)):
+            longest.reply()
+        assert later.reply()[2] == big(2 * MIB)
+
+
+@pytest.mark.parametrize("size", [300, MIB, 8 * MIB])
+@pytest.mark.parametrize("refused", [False, True], ids=["413", "503"])
+def test_an_early_answer_reaches_a_client_that_is_still_sending(size: int, refused: bool):
+    """27. Catches a connection closed with the request unread: the reset takes the answer with it, and the page says
+    "the server did not answer" (3 of 3 at 1 MiB before, C-2's note)."""
+    limits = {"connections_an_address": 1} if refused else {}
+    with serving(**limits) as edged, Peer(edged) as busy:
+        if refused:
+            busy.send(ask("/held"))
+            wait_for(lambda: edged.app.paths == ["/held"], 10, "the request")
+        for _ in range(20):
+            with Peer(edged) as page:
+                page.send(post("/early", size))
+                page.send(bytes(size))
+                assert page.reply()[0] == (503 if refused else 413)
+                assert page.rest() == b""
+        wait_for(lambda: edged.stats.open == 1, 5, "the places to be freed")
+
+
+def test_what_comes_after_an_early_answer_is_dropped_for_a_bounded_time():
+    """27. Catches a drain without an end: a client that never stops sending holds its connection."""
+    with serving(body_s=0.6) as edged, Peer(edged) as peer:
+        assert peer.send(post("/early", 10**9)).reply()[0] == 413
+        assert trickle_on(peer, 5) < 3
+        assert edged.stats.drained == 1
+
+
+def trickle_on(peer: Peer, seconds: float) -> float:
+    """Bytes sent after the server's side has ended, until it resets the connection: how long that took."""
+    begun = time.monotonic()
+    while time.monotonic() - begun < seconds:
+        try:
+            peer.send(b"x" * KIB)
+        except ConnectionError:
+            return time.monotonic() - begun
+        time.sleep(0.02)
+    raise AssertionError(f"not cut in {seconds} s")
+
+
+def test_a_stop_does_not_wait_for_a_connection_that_is_read_on():
+    """30. Catches a stop held up for as long as a refused upload still arrives (9.9 s, check 9)."""
+    with serving(body_s=20) as edged, Peer(edged) as drained, Peer(edged) as half_sent, Peer(edged) as idle:
+        assert drained.send(post("/early", 10**9, b"some")).reply()[0] == 413
+        half_sent.send(b"GET /ok HT")
+        assert idle.send(GET).reply()[0] == 200
+        assert edged.stop() < 2
+
+
+@pytest.mark.parametrize("request_line", [ask("/unchanged"), ask("/size/70000", "HEAD"), ask("/size/0"),
+                                          ask("/chunked"), ask("/size/200000"), ask("/file/65536")],
+                         ids=["304", "head", "empty", "chunked", "large", "file"])
+def test_an_answer_passes_unchanged(request_line: bytes):
+    """31. Catches an answer changed by being sent in pieces: byte for byte what uvicorn alone sends, a chunked body's
+    framing apart. A 304 comes at every load of a page that has not changed."""
+    with serving() as edged, Peer(edged) as peer:
+        ours = raw(peer, request_line)
+        assert peer.send(GET).reply()[0] == 200  # and the connection goes on
+        assert edged.stats.pipelined == 0
+    plain = uvicorn.Server(uvicorn.Config(App(), host=HOST, port=0, http="httptools", ws="none", log_config=None,
+                                          access_log=False, server_header=False))
+    thread = threading.Thread(target=plain.run, daemon=True)
+    thread.start()
+    wait_for(lambda: plain.started, 30, "the plain server")
+    with socket.create_connection(plain.servers[0].sockets[0].getsockname(), timeout=20) as sock:
+        sock.sendall(request_line)
+        theirs = until_quiet(sock)
+    plain.should_exit = True
+    thread.join(30)
+    assert unframed(ours) == unframed(theirs)
+
+
+def raw(peer: Peer, request: bytes) -> bytes:
+    peer.send(request)
+    return until_quiet(peer.sock)
+
+
+def until_quiet(sock: socket.socket) -> bytes:
+    """What comes until nothing has come for 0.3 s."""
+    got = sock.recv(256 * KIB)
+    sock.settimeout(0.3)
+    with contextlib.suppress(TimeoutError):
+        while data := sock.recv(256 * KIB):
+            got += data
+    sock.settimeout(20)
+    return got
+
+
+def unframed(answer: bytes) -> tuple[list[bytes], bytes]:
+    """An answer's head without its date, and its body without a chunked body's framing."""
+    head, _, body = answer.partition(b"\r\n\r\n")
+    lines = [line for line in head.split(b"\r\n") if not line.lower().startswith(b"date:")]
+    if b"transfer-encoding: chunked" in lines:
+        whole = b""
+        while body:
+            size, _, rest = body.partition(b"\r\n")
+            whole, body = whole + rest[:int(size, 16)], rest[int(size, 16) + 2:]
+        body = whole
+    return lines, body
 
 
 # --- what staff read ------------------------------------------------------------------------------------------------------

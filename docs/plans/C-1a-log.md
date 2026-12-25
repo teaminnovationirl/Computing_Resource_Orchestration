@@ -23,3 +23,12 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
 - The write side of the wrapper (close(), the half close, the pause) came with this step, since test 25 needs it; task 3's tests are seen failing by planting its bugs.
 - Every test's server also checks that asyncio logged nothing and that the registry is empty after the stop.
 - Run: test_edge.py, test_uploads.py and test_api_errors.py 99 passed. ruff 0, pyright 0.
+
+## Step 3, task 3: answers (2026-12-25)
+
+- app/edge.py: InPieces (an answer in pieces of 64 KiB, over with the last byte of its Content-Length). Tests 9, 14, 19, 26, 27, 30 and 31; the six that need InPieces were seen failing first, the others belong to close() of step 2 and are seen failing with planted bugs 23 and 24.
+- Test 9 found two faults:
+  - An answered connection whose last bytes still wait for one step of the loop (every answer on Windows) counted as idle and could be taken with them. Now one waiting byte is a pause for the registry; the app is made to wait past WRITE_HIGH as before. This also gives answers of up to 16 KiB that nobody reads their PAUSED_S.
+  - The approved order (paused ones only when nothing waits) lost 89 of 3,000 honest requests to a client holding unread answers at the cap. Asked; the owner chose one line for both (D-351): 0 of 4,500.
+- An automatic security review of step 2's commit: 1 finding, high, confirmed with 5 tests, adopted, fixed. A WebSocket handshake that the websockets library cannot read (over 128 headers, a line over 8,192 bytes, a body) got no answer and no end from uvicorn, and its connection was already counted as a live socket: no deadline, never taken, without a login. Now the head's deadline and the turn stay until the app accepts, and a handshake the library has given up is ended at once.
+- Run: test_edge.py 53 passed, test_connections.py 26 passed. ruff 0, pyright 0.

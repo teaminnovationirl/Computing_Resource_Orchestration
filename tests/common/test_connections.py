@@ -169,8 +169,8 @@ def test_a_live_socket_never_waits_again():
 
 # --- readers that do not read (rule 9) ---------------------------------------------------------------------------------
 
-def test_with_nothing_waiting_the_longest_paused_is_taken():
-    """Catches a refusal at a cap full of paused reads, and the most recently paused taken instead."""
+def test_at_a_cap_full_of_paused_reads_the_longest_paused_is_taken():
+    """Catches a refusal there, and the most recently paused taken instead."""
     peers = Peers(connections_an_address=2)
     longest, later = peers.reading(), peers.reading()
     assert not peers.new().refused
@@ -178,11 +178,25 @@ def test_with_nothing_waiting_the_longest_paused_is_taken():
     assert later not in peers.taken
 
 
-def test_a_waiting_connection_goes_before_a_paused_one():
-    """Catches a download cut while an idle connection could go."""
+def test_waiting_and_paused_connections_stand_in_one_line():
+    """Catches a paused connection taken only when none waits (D-351): with a cap full of unread answers, a student's
+    connection, open for a moment and its request on the way, was the only one that waited, and went first."""
+    peers = Peers(connections_an_address=3)
+    unread = [peers.reading(), peers.reading()]
+    student = peers.new()
+    for _ in range(2):
+        peers.handled()
+    assert peers.taken == unread
+    peers.new()
+    assert peers.taken == [*unread, student]
+
+
+def test_an_idle_connection_goes_before_a_download_that_reads_on():
+    """Catches an honest download cut while a connection could go that has done nothing for longer."""
     peers = Peers(connections_an_address=2)
-    peers.reading()
-    idle = peers.new()
+    download, idle = peers.reading(), peers.new()
+    peers.places.resumed(download)
+    peers.places.paused(download, 1)
     peers.new()
     assert peers.taken == [idle]
 
@@ -218,19 +232,23 @@ def test_a_resumed_connection_is_taken_only_once_it_waits():
     assert peers.taken == [place]
 
 
-def test_an_answered_connection_whose_bytes_still_wait_counts_as_paused():
-    """Catches the last piece of a download taken as an idle connection: it waits behind every idle one, and is idle
-    itself once the piece has left."""
+def test_an_answered_connection_is_idle_once_its_last_bytes_have_left():
+    """Catches a pause renewed by the answer's end, which would keep an unread download from its turn, and a download
+    just read to its end that still stands where its last pause began."""
     peers = Peers(connections_an_address=2)
-    download = peers.reading()
-    peers.places.arriving(download)  # answered whole, its last bytes unread
-    idle = peers.new()
+    unread, read = peers.reading(), peers.reading()
+    for place in (unread, read):
+        peers.places.arriving(place)  # answered whole, the last bytes still waiting
     peers.new()
-    assert peers.taken == [idle]
-    peers.places.resumed(download)
+    assert peers.taken == [unread]
+    later = peers.new()  # takes read's place, whose pause began before the last newcomer
+    assert peers.taken == [unread, read]
+    peers.places.working(later)
+    peers.places.paused(later, 1)
+    peers.places.arriving(later)
+    peers.places.resumed(later)
     peers.new()
-    assert len(peers.taken) == 2  # one of the two that wait, and nothing refused
-    assert peers.stats.refused == 0
+    assert later not in peers.taken
 
 
 # --- the refused ones --------------------------------------------------------------------------------------------------
@@ -375,7 +393,7 @@ class Recount:
 
     def __init__(self) -> None:
         self.open: list[Place] = []       # admitted, oldest first
-        self.waiting: list[Place] = []    # may be taken, oldest first
+        self.line: list[Place] = []       # may be taken: waiting or paused, the one that began first in front
         self.paused: list[Place] = []     # longest pause first
         self.waits_when_resumed: set[Place] = set()
         self.live: set[Place] = set()
@@ -385,7 +403,7 @@ class Recount:
         self.cut: list[Place] = []
 
     def drop(self, place: Place) -> None:
-        for places in (self.open, self.waiting, self.paused, self.refused):
+        for places in (self.open, self.line, self.paused, self.refused):
             if place in places:
                 places.remove(place)
         self.held.pop(place, None)
@@ -397,9 +415,9 @@ class Recount:
         """Whether the newcomer gets in."""
         own = [p for p in self.open if p.key == place.key]
         if len(own) >= ADDRESS_CAP:
-            choice = [p for p in self.waiting if p.key == place.key] or [p for p in self.paused if p.key == place.key]
+            choice = [p for p in self.line if p.key == place.key]
         elif len(self.open) >= TOTAL_CAP:
-            choice = self.waiting or self.paused
+            choice = self.line
         else:
             choice = None
         if choice == []:
@@ -410,7 +428,7 @@ class Recount:
         if choice is not None:
             self.end(choice[0])
         self.open.append(place)
-        self.waiting.append(place)
+        self.line.append(place)
         return True
 
     def end(self, place: Place) -> None:
@@ -444,10 +462,11 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
         buffered = rng.randint(1, 100)
         places.paused(place, buffered)
         model.held[place], model.buffered[place] = rest + buffered, buffered
-        if place in model.waiting:
-            model.waiting.remove(place)
-            model.waits_when_resumed.add(place)
         if place not in model.paused:
+            if place in model.line:
+                model.line.remove(place)
+                model.waits_when_resumed.add(place)
+            model.line.append(place)
             model.paused.append(place)
         model.fits(place)
 
@@ -472,14 +491,14 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
             places.arriving(place)
             if place in model.paused:
                 model.waits_when_resumed.add(place)
-            elif place not in model.waiting:
-                model.waiting.append(place)
+            elif place not in model.line:
+                model.line.append(place)
         elif move == "working":
             place = rng.choice(live)
             places.working(place)
             model.waits_when_resumed.discard(place)
-            if place in model.waiting:
-                model.waiting.remove(place)
+            if place in model.line and place not in model.paused:
+                model.line.remove(place)
         elif move == "answer":
             answer(rng.choice(live))
         elif move == "resume" and model.paused:
@@ -487,10 +506,11 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
             places.resumed(place)
             places.holds(place, 0)
             model.paused.remove(place)
+            model.line.remove(place)
             model.held[place] = model.buffered[place] = 0
             if place in model.waits_when_resumed:
                 model.waits_when_resumed.remove(place)
-                model.waiting.append(place)
+                model.line.append(place)
         elif move == "upgrade":
             place = rng.choice(live)
             places.upgraded(place)
@@ -498,7 +518,7 @@ def test_ten_thousand_random_steps_match_a_plain_recount():
             model.held.pop(place, None)
             model.buffered.pop(place, None)
             model.waits_when_resumed.discard(place)
-            for order in (model.waiting, model.paused):
+            for order in (model.line, model.paused):
                 if place in order:
                     order.remove(place)
         steps[move] += 1
