@@ -35,7 +35,7 @@ All on main, in merge order, each with its merge commit.
 - C-1b (9c951a8): one server, end to end on FakeRunner.
 - E1-3a (e7ee4be): DockerRunner and the judge image, real code in real containers.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
-- C-3 (built on slice/C-3, waiting for the owner's merge): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
+- C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 
 ## Code map
 
@@ -181,13 +181,12 @@ Last full results (2026-12-24, slice C-3 at its close, Python 3.13.5, PostgreSQL
 
 ## Build order
 
-D-316, the owner's order of 2026-12-11. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
+D-316, the owner's order of 2026-12-11, with D-345. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-3 (built, to be merged): the admin console, the job log, each role on its own page.
-2. C-1a (next), C-1c, E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
+1. C-1a (next), C-1c, E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
+2. E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
 3. X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2.
 4. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.
 
 - I-1, interactive Runs (proposal, D-336), after C-2 and before N-1.
-- E1-3b (the ML image, python_ml's zip, the GPU) comes after the in-semester review, with its own plan (D-262).
 - After Q-3: the end-semester review, then L-1 to L-3 and B-1 to B-6.

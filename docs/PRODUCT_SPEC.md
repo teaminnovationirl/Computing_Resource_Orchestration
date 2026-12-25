@@ -269,8 +269,9 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
-- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-4, E2-8, E4-8, the rest of C-5a,
-  C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2; X-4+6 and Q-3 last. (owner decision)
+- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-3b (since 2026-12-25, D-345),
+  E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2;
+  X-4+6 and Q-3 last. (owner decision)
 - I-1 comes after C-2 and before N-1 (D-336), and E2-8 also builds the playground memory of D-335. (proposal)
 - The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
   colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
