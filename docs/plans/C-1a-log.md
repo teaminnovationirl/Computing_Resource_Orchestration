@@ -70,3 +70,10 @@ Each step's results and each review pass's findings (CLAUDE.md, Planning and rec
 - Test 17: 72 KiB a silent connection, 75 KiB an idle one, 83 KiB a live socket (both ends' Python memory; the plan's bound is 100 KiB).
 - Tests 34 and 35: a CSV export of over 1 MiB read slowly arrives byte for byte; two uploads broken off by closed tabs leave no permit, no place, no spool file, and the student's next Run is taken.
 - test_server_options.py: 14 assert lines before, 15 after. The two protocol classes and the loop only; the loop's assertion is now one for each OS.
+
+## Step 7: planted bugs (2026-12-25)
+
+Each written into the file, only the tests that should catch it run, the file restored byte for byte.
+
+- The 13 approved ones (docs/plans/C-1.md, section 4) and the plan's 14 to 27: 27 of 27 caught. 15 twice, in the registry (test_connections) and in InPieces (test 14).
+- Seven of the build's own, for tests that had passed when first written: asyncio's logger not routed, frames not counted, waiting messages not counted, an answer without a body, a healthy socket cut at its close, any Python on Windows, frames counted for the whole connection. Six caught. The fourth (a 304 or a HEAD answer counted as under way until the app's last message) was not: test 31 only read the answer. A new test sends the next request with the head, and catches it.

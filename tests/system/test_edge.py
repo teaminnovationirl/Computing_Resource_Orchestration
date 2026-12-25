@@ -109,6 +109,7 @@ class App:
             await send({"type": "http.response.body", "body": b""})
         elif path == "/unchanged":
             await send({"type": "http.response.start", "status": 304, "headers": [(b"etag", b"1")]})
+            await asyncio.sleep(0.02)
             await send({"type": "http.response.body", "body": b""})
         else:
             size = 0
@@ -625,6 +626,20 @@ def test_the_next_request_may_come_with_the_answers_last_byte(size: int):
             assert (status, len(body)) == (200, size)
         assert edged.stats.pipelined == 0
         assert len(edged.app.paths) == 200
+
+
+@pytest.mark.parametrize("asked", [b"GET /unchanged", b"HEAD /file/200000"], ids=["304", "head"])
+def test_the_next_request_may_come_with_the_head_of_an_answer_without_a_body(asked: bytes):
+    """19. Catches such an answer counted as under way until the app's last message: the browser has all of it with its
+    head, and asks for the next file."""
+    with serving() as edged, Peer(edged) as browser:
+        for _ in range(10):
+            browser.send(asked + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                head += browser.sock.recv(4 * KIB)
+            assert browser.send(GET).reply()[0] == 200
+        assert edged.stats.pipelined == 0
 
 
 def test_a_slow_reader_gets_every_byte():
