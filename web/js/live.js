@@ -40,7 +40,8 @@ export function atMicros(at) {
 }
 
 // onStatus(status, detail): 'connecting', 'live', 'reconnecting' (detail: seconds), 'replaced', 'refused' (detail:
-// the topic) or 'signed-out'. Returns {close(), serverNow(), notAfter(at, asked)}: serverNow() is the server's time in
+// the topic) or 'signed-out'. Returns {close(), heardAgoS(), serverNow(), notAfter(at, asked)}: heardAgoS() is how long ago
+// this connection brought its last message, or began, null without one; serverNow() is the server's time in
 // ms since 1970, null before the first message; notAfter() takes a server time read at the earliest at asked, on
 // runtime.steady().
 export function connectLive({ topics = [], onEvent = () => {}, onResync = () => {}, onStatus = () => {} } = {}) {
@@ -183,6 +184,7 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
   connect();
   return {
     close: stop,
+    heardAgoS: () => (socket === null ? null : (runtime.steady() - heardAt) / 1000),
     serverNow: () => (ahead === null ? null : runtime.steady() + ahead),
     notAfter(at, asked) {
       const micros = atMicros(at);

@@ -26,7 +26,7 @@ const TICK_MIN_PCT = 2;  // at most 50 ticks a bar
 const POLICIES = { fcfs: 'first come, first served', need: 'by need class' };
 const RESUME = 'Resume';
 const CHECKING = 'Checking Docker, up to 20 s';
-const ANSWER_S = 30;  // the longest wait for a read or for Resume (a proposal): a database that restarts takes 20 s
+const ANSWER_S = 30;  // the longest wait for a read, for Apply and for Resume (a proposal): a database that restarts takes 20 s
 const STAFF = new Set(['faculty', 'administrator']);
 
 const pct = (part, whole) => `${Math.min(100, Math.max(0, (part * 100) / whole))}%`;
@@ -85,7 +85,7 @@ export function board(page, { title, console: full = false }) {
     table('worker-rows', 'Workers table', [['Job', 'num'], ['Attempt', 'num'], ['Status'], ['Last heartbeat']]));
   const grid = el('div', { class: full ? 'monitor console' : 'monitor' });
   const heard = el('p', { id: 'heard', class: 'heard', role: 'status' });  // for a screen reader alone
-  const alerts = full ? alertsPart(grid, title, (words) => put(heard, words)) : null;
+  const alerts = full ? alertsPart(grid, title, (words) => setText(heard, words), () => line?.heardAgoS() ?? null) : null;
   append(grid, el('section', { class: 'capacity', aria: { labelledby: 'capacity-title' } },
     el('h2', { id: 'capacity-title' }, 'Capacity'),
     el('p', { class: 'key' }, swatch('used'), 'in use', swatch('reserve'), 'reserved, never allocated',
@@ -100,15 +100,17 @@ export function board(page, { title, console: full = false }) {
 
   let live = liveText('connecting');
   let line = null;  // connectLive()'s answer
-  const failed = new Map();  // the kinds whose newest read failed, with its number: said in the status line
+  let up = false;  // the live line
+  const failed = new Map();  // the kinds whose newest read failed: its number and what the status line says of it
   let applying = false;
   let resuming = false;
-  let told = null;  // Apply's words in the status line: {policy, set}, until an event shows they no longer hold
-  const reading = new Map();  // the kinds with a read under way: how many, and whether to read again after them
+  let told = null;  // Apply's words in the status line: {policy, set, words}, until an event shows they no longer hold
+  const reading = new Map();  // the newest read of each kind: whether it is under way, and whether to read again after it
   const asked = {};
   const applied = {};
   let capAt = null;
   let capVersion = 0;  // capacity events applied, so a resources answer in flight is dropped
+  let capMissed = false;  // one was dropped for its older time: a clock that stepped back, so the bars are read
   let admAt = null;
   let admVersion = 0;
   let admShown = null;  // the state drawn last
@@ -119,27 +121,41 @@ export function board(page, { title, console: full = false }) {
   let trailing = null;
   let poll = null;
 
-  // The connection's words again, unless a failed read is still to be repeated.
+  // What the status line says between two events: that Apply is to be pressed again, a read that failed, a policy that was
+  // set, or the connection's words.
   function restore() {
-    if (failed.size === 0) status.set(...live);
+    const [last] = [...failed.values()].slice(-1);
+    if (told !== null && !told.set) status.set(told.words, 'error');
+    else if (last !== undefined) status.set(last.words, 'error');
+    else if (told !== null) status.set(told.words, 'info');
+    else status.set(...live);
+  }
+
+  function fail(name, ask, words) {
+    failed.delete(name);  // the newest stands last
+    failed.set(name, { ask, words });
+    restore();
   }
 
   // One read of a kind at a time: a server that gives no answer gets no pile of them, and Resume does not wait behind it.
   // What is asked for meanwhile is read once the answer is there. anew: beside the one under way, whose answer may be from
-  // before a gap in the events.
+  // before a gap in the events, or never come, on a connection that is gone; that one then counts no more.
   async function once(name, read, anew = false) {
-    const now = reading.get(name) ?? { count: 0, again: false };
-    if (now.count > 0 && !anew) {
-      now.again = true;
+    const before = reading.get(name);
+    if (before?.busy && !anew) {
+      before.again = true;
       return;
     }
-    now.count += 1;
+    const now = { busy: true, again: false };
     reading.set(name, now);
-    await read();
-    now.count -= 1;
-    if (now.count > 0 || !now.again) return;
-    now.again = false;
-    once(name, read);
+    try {
+      await read();
+    } catch (error) {  // a mistake of this page's: said, and the next read goes on
+      console.error(error);
+      fail(name, asked[name] ?? 0, 'This page could not show an answer of the server. The monitor tries again.');
+    }
+    now.busy = false;
+    if (now.again) once(name, read);
   }
 
   // The answer of the newest request of its kind, else null: the answer or the failure of an older one is dropped.
@@ -150,15 +166,13 @@ export function board(page, { title, console: full = false }) {
     if (ask < (applied[name] ?? 0)) return null;
     if (done.status !== 200 || done.data === null || typeof done.data !== 'object') {
       if (done.status !== 401) {
-        failed.set(name, ask);
-        status.set(done.status === 0 ? 'The server did not answer. The monitor tries again with the next update.'
-          : `${typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}`}.`,
-        'error');
+        fail(name, ask, done.status === 0 ? 'The server did not answer. The monitor tries again with the next update.'
+          : `${typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}`}.`);
       }
       return null;
     }
     applied[name] = ask;
-    if (failed.get(name) < ask) {
+    if (failed.get(name)?.ask < ask) {
       failed.delete(name);
       restore();
     }
@@ -333,7 +347,8 @@ export function board(page, { title, console: full = false }) {
   // the read needs the database: the words beside the alerts then say that something is wrong).
   function refresh(everything = false) {
     lastRefresh = runtime.now();
-    if (everything || failed.has('resources')) once('resources', readResources, everything);
+    if (everything || capMissed || (full && !up) || failed.has('resources')) once('resources', readResources, everything);
+    capMissed = false;
     if (staff && (everything || full || failed.has('status') || !admDoubt.hidden)) once('status', readStatus, everything);
     once('queue', readQueue, everything);
     once('jobs', readJobs, everything);
@@ -377,7 +392,11 @@ export function board(page, { title, console: full = false }) {
     if (full) showEvent(message);
     if (message.type === 'capacity' && Array.isArray(message.resources)) {
       const micros = newer(message.at, capAt);
-      if (micros === null) return;
+      if (micros === null) {
+        capMissed = true;
+        requestRefresh();
+        return;
+      }
       capAt = micros;
       capVersion += 1;
       drawBars(message.resources);
@@ -416,7 +435,7 @@ export function board(page, { title, console: full = false }) {
       applying = true;
       attr(applyButton, 'aria-disabled', 'true');  // not disabled: the pressed button keeps the focus
       const version = admVersion;
-      const done = await api('/api/admin/policy', { method: 'PUT', json: { policy: choice } });
+      const done = await api('/api/admin/policy', { method: 'PUT', json: { policy: choice }, waitS: ANSWER_S });
       applying = false;
       attr(applyButton, 'aria-disabled', 'false');
       if (done.status === 200 && typeof done.data?.policy === 'string') {
@@ -424,12 +443,12 @@ export function board(page, { title, console: full = false }) {
         if (version === admVersion) showPolicy(policy);
         admVersion += 1;  // a status asked for before this answer is older than it
         if (policyShown !== policy) return;  // a newer event has another administrator's
-        told = { policy, set: true };
-        status.set(`Policy set: ${named(POLICIES, policy)}.`, 'info');
+        told = { policy, set: true, words: `Policy set: ${named(POLICIES, policy)}.` };
+        status.set(told.words, 'info');
       } else if (done.status !== 401) {
-        told = { policy: choice, set: false };
-        status.set(done.status === 0 ? 'The server did not answer. Press Apply again.'
-          : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.`, 'error');
+        told = { policy: choice, set: false, words: done.status === 0 ? 'The server did not answer. Press Apply again.'
+          : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.` };
+        restore();
       }
     });
   }
@@ -476,7 +495,11 @@ export function board(page, { title, console: full = false }) {
     onResync: reload,
     onStatus(kind, detail) {
       live = liveText(kind, detail);
-      status.set(...live);
+      if (kind !== 'refused') up = kind === 'live';
+      if (kind === 'live') {
+        if (told?.set) told = null;
+        restore();  // a read that failed is not answered yet
+      } else status.set(...live);
       alerts?.live(kind);
       events?.live(kind);
     },

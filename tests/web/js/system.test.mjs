@@ -107,6 +107,19 @@ test('a capacity event redraws the bars at once when newer, to the microsecond; 
     assert.match(byId('meter-1').textContent, /6,000/);
   });
 
+test('a capacity event that is dropped for its older time has the bars read again', async () => {
+  const env = await monitor('administrator');
+  env.capacity(T(5), [{ ...CPU, allocated: 1000 }, RAM]);
+  await env.clock.advance(2200);
+  env.server.on('GET /api/resources', [200, [free({ ...CPU, allocated: 4000 }), free(RAM)]]);
+  env.capacity('2026-12-10T09:50:00.000001+00:00', [{ ...CPU, allocated: 4000 }, RAM]);  // the clock stepped back
+  await env.clock.advance(1100);
+  assert.equal(usedWidth(1), '50%');
+  const reads = env.count('GET /api/resources');
+  await env.clock.advance(10000);
+  assert.equal(env.count('GET /api/resources'), reads);
+});
+
 test('a resources answer is dropped when a capacity event came while it was in flight', async () => {
   const env = await monitor('student');
   env.server.on('GET /api/resources', undefined);
@@ -208,7 +221,10 @@ test('system events refresh the lists at most once per 1.1 s plus one trailing: 
 test('the poll: a hidden page sends nothing for 60 s; a visible one 2 requests every 5 s', async () => {
   const env = await monitor('administrator', { visible: false });
   const before = env.server.requests.length;
-  await env.clock.advance(60000);
+  for (let k = 0; k < 3; k += 1) {
+    await env.clock.advance(20000);
+    env.socket.receive({ type: 'ping', sent_at: T(1) });  // as the hub does: the live line stays
+  }
   assert.equal(env.server.requests.length, before);
   env.document.setVisibility('visible');
   await flush();
@@ -517,6 +533,40 @@ test('Apply waits for its answer: one PUT for two presses, and its words when no
   byId('apply').click();
   await flush();
   assert.equal(env.server.sent('PUT /api/admin/policy').length, 2);  // and it works again
+});
+
+test('Apply gives up after 30 s, says so, and its words outlast a failed read', async () => {
+  const env = await monitor();
+  env.server.on('PUT /api/admin/policy', undefined);
+  choose('need');
+  byId('apply').click();
+  await flush();
+  await env.clock.advance(20000);
+  env.socket.receive({ type: 'ping', sent_at: T(1) });
+  await env.clock.advance(9000);
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'true');
+  await env.clock.advance(1000);
+  assert.equal(byId('apply').getAttribute('aria-disabled'), 'false');
+  assert.match(says(), /did not answer\. Press Apply again/);
+  env.server.on('GET /api/queue', DOWN);
+  await env.clock.advance(5000);
+  assert.match(says(), /Press Apply again/);  // "the monitor tries again" would read as if Apply were repeated
+  env.admission(T(20), { policy: 'need' });
+  assert.match(says(), /internal error/);
+  env.server.on('GET /api/queue', [200, QUEUE]);
+  await env.clock.advance(5000);
+  assert.equal(says(), 'Live');
+});
+
+test('a new connection does not say Live over a read that failed', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/queue': DOWN } });
+  assert.match(says(), /internal error/);
+  env.server.on('GET /api/queue', undefined);
+  await env.reconnect();
+  assert.match(says(), /internal error/);
+  env.server.pending('GET /api/queue').at(-1).answer(200, QUEUE);
+  await flush();
+  assert.equal(says(), 'Live');
 });
 
 test('Apply keeps the focus while it waits, and says that it does', async () => {

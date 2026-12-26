@@ -61,7 +61,7 @@ const entries = () => byId('alerts-list').children;
 const texts = (name) => findAll(byId('alerts-list'), (node) => node.classList.contains(name)).map((node) => node.textContent);
 const line = () => byId('server-check');
 const red = () => line().classList.contains('silent');
-const UNANSWERED = 'The server does not answer this page. New alerts still come over the live line.';
+const UNANSWERED = 'The server does not answer this page in time. New alerts still come over the live line.';
 const HEARD = (age) => `This page last heard ${age} ago that the server checks itself. New problems may not show here.`;
 const delays = () => tagged(byId('event-rows'), 'tr').map((row) => row.children[2].textContent);
 
@@ -156,6 +156,10 @@ test('a screen reader hears of a new alert that holds, once, and of none that we
   assert.equal(heard.childNodes[0] === node, true);
   env.say('staff', LIST(4, [ALERT(4, 'holds'), ALERT(5, 'holds'), ALERT(2, 'over')]));
   assert.equal(heard.textContent, '2 new alerts.');
+  const [told] = heard.childNodes;
+  env.say('staff', LIST(5, [ALERT(6, 'holds'), ALERT(7, 'holds'), ALERT(4, 'over'), ALERT(5, 'over')]));
+  assert.equal(heard.textContent, '2 new alerts.');
+  assert.equal(heard.childNodes[0] === told, false);  // the same words once more are said once more
 });
 
 // --- 37: how long ago the server checked itself -----------------------------------------------------------------------
@@ -174,6 +178,27 @@ test('null says that the checks do not run', async () => {
   await console_({ watchdog: null });
   assert.equal(line().textContent, "The server's own checks do not run. New problems may not show here.");
   assert.equal(red(), true);
+});
+
+test('checks that do not run are said only while the server answers', async () => {
+  const env = await console_({ watchdog: null });
+  env.server.on('GET /api/admin/status', DOWN);
+  await env.clock.advance(20000);
+  assert.equal(line().textContent, UNANSWERED);
+  env.gone = true;
+  await env.clock.advance(60000);
+  assert.equal(line().textContent, 'The server does not answer this page in time. New problems may not show here.');
+});
+
+test('a page that has heard nothing yet says that it asks', async () => {
+  const env = await console_({ live: false });
+  env.server.on('GET /api/admin/status', undefined);
+  await start();
+  await flush();
+  assert.equal(line().textContent, 'Asking the server.');
+  assert.equal(red(), false);
+  await env.clock.advance(8000);
+  assert.match(line().textContent, /not known/);
 });
 
 test('the age grows while the reads fail, and turns red by itself', async () => {
@@ -200,7 +225,10 @@ test('the age grows too while a read gets no answer at all, as from a PC that is
   env.gone = true;
   await env.clock.advance(20000);
   assert.equal(red(), true);
-  await env.clock.advance(40000);  // by now the live line is given up too
+  await env.clock.advance(6000);
+  assert.equal(line().textContent, HEARD('27 s'));  // the live line is still open, but it brings nothing either
+  assert.equal(byId('alerts-quiet').hidden, true);  // "No alerts" is more than this page knows
+  await env.clock.advance(34000);  // by now the live line is given up too
   assert.equal(line().textContent, HEARD('1 min 1 s'));
   assert.equal(red(), true);
 });
@@ -418,6 +446,14 @@ test('the events say that they stopped with the live line, and that some are mis
   assert.equal(summary(), 'No event since this page opened. Those of the time without the live line are missing.');
   env.capacity({ agoS: 0.1 });
   assert.match(summary(), /^1 event since this page opened\..* Those of the time without the live line are missing\.$/);
+});
+
+test('a page whose live line never comes up says that no events come', async () => {
+  const env = await console_({ live: false });
+  assert.equal(byId('event-summary').textContent, 'No event since this page opened.');
+  env.socket.serverClose(1006);
+  assert.equal(byId('event-summary').textContent,
+    'No event since this page opened. The live line is down, so none come now.');
 });
 
 test('an event after the page was left for the login stops nothing', async () => {

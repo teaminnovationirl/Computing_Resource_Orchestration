@@ -12,6 +12,7 @@ import { clock, minutes, number, waited } from './words.js';
 
 const SILENT_S = 15;  // past it the age is red, as watchdog_silent is raised (hub.py's WATCHDOG_SILENT_S)
 const LATE_S = 2;  // an event that took longer is marked
+const HEARD_S = 25;  // the live line brings something each 20 s at least, a ping: past it nothing is promised of it
 const FRESH_S = 7;  // a read each 5 s (board.js's POLL_S) has answered by then, or the age it brought is old
 const EARLIER = 5;  // of those that no longer hold, shown before the button is pressed
 const KEPT_S = 86400;  // how long the server's list goes back (alerts.py's KEPT_S)
@@ -56,8 +57,8 @@ function fill({ node, parts }, alert, today) {
 
 // Appends the section to main; title is the page's, for the tab. show(list): the server's list, from either way;
 // age(seconds, asked): the watchdog's, null while none runs, and when it was asked for on runtime.steady(); failed(): the
-// status read failed; live(kind): connectLive's status. say(words) tells a screen reader.
-export function alertsPart(main, title, say) {
+// status read failed; live(kind): connectLive's status. say(words) tells a screen reader; heardAgoS() is connectLive's.
+export function alertsPart(main, title, say, heardAgoS) {
   const heading = el('h2', { id: 'alerts-title', tabIndex: -1 }, 'Alerts');
   const check = el('p', { id: 'server-check', class: 'server-check' });
   const quiet = el('p', { id: 'alerts-quiet', class: 'summary', hidden: true });
@@ -103,7 +104,6 @@ export function alertsPart(main, title, say) {
       list.replaceChildren(...nodes);
     }
     if (inside && document.activeElement !== held) (list.contains(held) ? held : heading).focus({ preventScroll: true });
-    quiet.hidden = shown.alerts.length > 0 || shown.more > 0;
     const old = Date.parse(shown.at) - Date.parse(shown.started_at) >= KEPT_S * 1000;
     put(quiet, old ? 'No alerts in the last 24 hours.'
       : `No alerts since the server started at ${minutes(shown.started_at, shown.at)}.`);
@@ -122,28 +122,30 @@ export function alertsPart(main, title, say) {
   function tell() {
     const now = runtime.steady();
     const stale = failing || now - freshFrom > FRESH_S * 1000;
-    const unanswered = 'The server does not answer this page. New alerts still come over the live line.';
-    let words = '';
+    const heard = up ? heardAgoS() : null;
+    const hears = heard !== null && heard < HEARD_S;  // an open line that brings nothing may be a PC that is gone
+    const unanswered = `The server does not answer this page in time. ${
+      hears ? 'New alerts still come over the live line.' : 'New problems may not show here.'}`;
+    let words;
     let silent = true;
-    if (asking && !stale) {
-      words = 'Asking the server again.';
+    if (!stale && (asking || read === null)) {
+      words = asking ? 'Asking the server again.' : 'Asking the server.';
       silent = false;
     } else if (read === null) {
-      silent = stale;
-      if (stale && shown === null) words = 'The server has not answered. Whether it has alerts is not known.';
-      else if (stale) words = up ? unanswered : 'The server does not answer this page. New problems may not show here.';
+      words = shown === null ? 'The server has not answered. Whether it has alerts is not known.' : unanswered;
     } else if (read.age === null) {
-      words = "The server's own checks do not run. New problems may not show here.";
+      words = stale ? unanswered : "The server's own checks do not run. New problems may not show here.";
     } else {
       const age = read.age + (stale ? (now - read.at) / 1000 : 0);
       silent = age > SILENT_S;
       if (!silent) words = `The server checked itself ${waited(age)} ago.`;
       else if (!stale) words = `The server last checked itself ${waited(age)} ago. New problems may not show here.`;
-      else if (up) words = unanswered;
+      else if (hears) words = unanswered;
       else words = `This page last heard ${waited(age)} ago that the server checks itself. New problems may not show here.`;
     }
     put(check, words);
     check.classList.toggle('silent', silent);
+    quiet.hidden = shown === null || shown.alerts.length > 0 || shown.more > 0 || (silent && !hears);
   }
 
   function seen() {
@@ -190,6 +192,7 @@ export function alertsPart(main, title, say) {
       if (shown !== null) announce(list);
       shown = list;
       draw();
+      tell();
     },
     age(seconds, asked) {
       failing = false;
@@ -243,7 +246,7 @@ export function eventsPart(main) {
     live(kind) {
       if (kind === 'refused') return;
       if (kind === 'live') up = true;
-      else if (up !== null) {
+      else if (up !== null || kind !== 'connecting') {
         up = false;
         missed = true;
       }

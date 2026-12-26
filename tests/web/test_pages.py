@@ -381,12 +381,13 @@ def _number(script: str, name: str) -> float:
 def test_the_consoles_waits_fit_what_they_wait_for():
     """Catches a number that another one has outgrown (C-1c's code review, pass 3, finding 13): the button names Docker's
     two calls and gives up only after them; the age of the last look goes stale only after a missed read; the live line is
-    given up only after two missed pings."""
+    given up only after two missed pings, and counted on for new alerts only until one is late."""
     asks = int(2 * DOCKER_CALL_S)  # docker info and docker image inspect
     assert f"'Checking Docker, up to {asks} s'" in (WEB / "js" / "board.js").read_text(encoding="utf-8")
     assert _number("board.js", "ANSWER_S") > asks
     assert _number("alerts.js", "FRESH_S") > _number("board.js", "POLL_S")
     assert _number("live.js", "SILENT_S") > 2 * PING_EVERY_S
+    assert PING_EVERY_S < _number("alerts.js", "HEARD_S") < _number("live.js", "SILENT_S")
 
 
 @pytest.mark.parametrize(("name", "words"), [("KINDS", KINDS), ("LANGUAGES", LANGUAGES)])

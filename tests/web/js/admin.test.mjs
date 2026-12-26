@@ -103,6 +103,9 @@ test('a job link keeps its focus through a refresh, in each of the three tables'
 
 test('a visible console sends 4 reads every 5 s, a hidden one none', async () => {
   const env = await page();
+  env.socket.open();
+  env.socket.hello(['user:ADM001'], 'administrator');
+  await flush();
   const before = env.server.requests.length;
   await env.clock.advance(5000);
   assert.deepEqual(env.server.requests.slice(before).map((sent) => sent.path),
@@ -318,6 +321,59 @@ test('what changed while a read was under way is read again once it is answered'
   first.answer(200, QUEUE);
   await flush();
   assert.equal(rows('queue-rows').length, 0);
+});
+
+test('a read that hangs on the old connection does not hold up the ones after a reconnect', async () => {
+  const env = await page();
+  env.socket.open();
+  env.socket.hello(['user:ADM001'], 'administrator');
+  await flush();
+  env.server.on('GET /api/queue', undefined);
+  await env.clock.advance(5000);
+  assert.equal(env.server.pending('GET /api/queue').length, 1);
+  env.server.on('GET /api/queue', [200, []]);
+  env.socket.serverClose(1006);
+  await env.clock.advance(2000);
+  env.socket.open();
+  env.socket.hello(['user:ADM001'], 'administrator');
+  await flush();
+  assert.equal(rows('queue-rows').length, 0);
+  env.server.on('GET /api/queue', [200, QUEUE]);
+  await env.clock.advance(5000);
+  assert.equal(rows('queue-rows').length, 1);
+});
+
+test('an answer that cannot be drawn is said, and the next one is read all the same', async () => {
+  const env = await page();
+  const errors = [];
+  const { error } = globalThis.console;
+  globalThis.console.error = (...args) => errors.push(args);
+  const broken = byId('queue-summary');
+  const appended = broken.appendChild;
+  broken.appendChild = () => { throw new Error('test: the drawing broke'); };
+  env.server.on('GET /api/queue', [200, []]);
+  try {
+    await env.clock.advance(5000);
+  } finally {
+    globalThis.console.error = error;
+    broken.appendChild = appended;
+  }
+  assert.match(byId('status').textContent, /could not show/);
+  assert.equal(errors.length, 1);
+  await env.clock.advance(5000);
+  assert.equal(byId('queue-summary').textContent, 'No job is waiting.');
+  assert.doesNotMatch(byId('status').textContent, /could not show/);
+});
+
+test('without the live line the bars are read too', async () => {
+  const env = await page();
+  env.socket.open();
+  env.socket.hello(['user:ADM001'], 'administrator');
+  await flush();
+  env.socket.serverClose(4409);
+  const reads = env.server.sent('GET /api/resources').length;
+  await env.clock.advance(10000);
+  assert.equal(env.server.sent('GET /api/resources').length, reads + 2);
 });
 
 test('a text that stays is left alone: a selection in the reason, and the status line for a screen reader', async () => {
