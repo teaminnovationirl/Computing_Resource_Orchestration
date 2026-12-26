@@ -37,7 +37,7 @@ All on main, in merge order, each with its merge commit.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 - C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
-- C-1c (ready to merge, not yet on main): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
+- C-1c (174200a): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
 
 ## Code map
 
@@ -187,10 +187,10 @@ Last full results (2026-12-26, slice C-1c at its close, Python 3.13.5, PostgreSQ
 
 ## Build order
 
-D-356, the owner's order of 2026-12-26, with the split of D-359. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
+D-369, the owner's order of 2026-12-26; docs/plans/lean-build.md has the kind of each slice (D-368) and what is dropped. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-1d (next: the limits on requests and log lines; docs/plans/C-1c.md, parts 4 and 5), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
-2. E1-4, E4-10 (accounts), C-6 (their pages), E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
-3. I-1 (interactive Runs, a proposal, D-336), X-3, K-1 (the starter problems), B-5 (the copy check), N-1, N-2, X-7, X-2, X-5.
-4. O-1 (backup, restore, updates), W-1, W-2, R-1 (the release).
-5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything. Then L-1 to L-3, B-1 to B-4 and B-6.
+1. E1-4 (now), E4-10 with C-6 (accounts and their pages), E2-8, E4-8, C-5a, C-5b, E2-9: a whole evaluation.
+2. C-4 (the lab PC), X-3 (teachers make problems), X-1 with X-2, E4-9 with C-2, K-1 (the starter problems), B-5 (the copy check).
+3. I-1 (the live terminal), E1-3b with X-7 (the ML image, zips, the GPU), N-1 with N-2 (the notebook).
+4. X-5 with C-1d (HTTPS, the limits on requests and log lines), O-1 (backup, restore, updates), W-2, R-1 (the release).
+5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.

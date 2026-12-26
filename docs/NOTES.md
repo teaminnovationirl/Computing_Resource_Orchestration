@@ -27,14 +27,6 @@ Moved from docs/SUMMARY.md on 2026-12-23 (D-318).
 - The hub's protocol (E4-4, D-237; web/js/live.js speaks it, C-5a and C-5b reuse it): open WS /ws/events and send {"type": "auth", "token"} at once (4401 after 5 s without it); the answer is {"type": "hello", "user_id", "role", "topics"} (user:<id> and, for staff, staff; a student in a lab sitting also evaluation:<id>). Capacity and admission come on the system topic: {"type": "subscribe", "topic": "system"} (refused to a student in a lab sitting); monitor:<id> takes an id. A subscribe is answered {"type": "subscribed", "topic", "id"} or, whatever the reason, {"type": "refused", "topic", "id"}. Answer {"type": "ping"} (every 20 s) with {"type": "pong"}: a socket silent for 40 s closes 4408. At most 4 KiB a message and 10 a second. Every event carries topic, seq (per socket and topic, from 1, no gaps) and sent_at; a new socket starts again at 1, so the page refetches what it shows on every connect and reconnect, ignores an event whose `at` is older than the last it saw for that job (an event can be lost after COMMIT or arrive out of order, D-47), and fetches the job (GET /api/jobs/{id}) once a terminal state arrives (the event carries only the verdict). Close codes: 4401 sends the page to the login; 4409 (replaced by a newer page of the same user, a fourth socket) is not retried by itself: the page reconnects when its user comes back to it (a focus or visibilitychange event), then refetches (the owner, D-238); 4408, 4429, 1001, 1011, 1013 and a refused handshake (HTTP 403) are retried as the note above says; 1008 and 1009 mean the page sent something malformed. A student's job_state holds type, job_id, state, verdict, sitting_id, rejudge_of and at; staff also get user_id and reason, and admission's in_doubt. Alerts come on the topic staff as one message with the whole list, right after the hello and at each change, at most once a second (C-1c): {type: "alerts", at, rev, started_at, alerts, more}; a list with a higher rev replaces the last one, and a new started_at begins anew. GET /api/admin/status carries the same list.
 - Built in web/js/login.js (D-297; D-226): the login page retries a 429 by itself after its Retry-After: the bcrypt slots answer 429 "the server is busy" when 4 checks run and none frees within 2 s, and an exam start of 300 logins from one address relies on the retry (tests/e4/test_login_burst.py).
 
-## C-1d
-
-The second slice of docs/plans/C-1c.md (D-359): its parts 4 and 5.
-
-- For C-1d, from C-1a (D-349, the owner's amendment 3): a limit on how many requests one login may have in progress at once, sized so that a student with several pages open never meets it, beside the staff alert that names the address; the numbers are C-1c's to propose. The edge bounds connections and bytes, not valid requests: one PC that floods them still takes its share of the pool and the CPU, and can hold all 3,000 places of its address. The limit also counts requests without a valid token, by address: they hold places that cannot be taken while they wait for a thread (review 2, finding 8).
-- For C-1d, from C-1a's review 2, finding 7 (the owner's D-346 and D-351 stand): at a full cap or a full budget, who is cut goes by age, so a client that replaces its connections or its unread answers fast enough has honest slow readers cut. The limit by login narrows the first case.
-- For C-1d, from C-1a's review 2, finding 9 (older than C-1a): a student with a login can write INFO lines to server.log without a limit, hub_socket_replaced above all: 200 bytes a line that name the user, hours to turn the log over.
-
 ## E1-4
 
 - For E1-4 (D-201): scripts/add_problem.py refuses a problem whose largest derived limit over the four languages, for a Submit of its cases or a Run of 5 inputs, exceeds code_eval's or code_run's maximum; E1 cannot import `derived_time_limit_s`, so keep a copy and a parity test, as test_profiles.py does for the factors. For X-7 (D-197): the import scan of section 12, with its measured budget.
@@ -42,7 +34,6 @@ The second slice of docs/plans/C-1c.md (D-359): its parts 4 and 5.
 ## E4-10
 
 - For E4-10 (D-356, D-357): users gains columns and there are new tables, a change to the baseline. Its plan shows the exact columns and tables to the owner before anything is built, with the row for PRODUCT_SPEC section 23; the ER diagram is the owner's. The plan also says what becomes of a student's data when they leave: block, export or erase.
-- For E4-10 and X-3, from C-1c's plan (D-359): a new route that takes an upload (a class list, a problem's cases) counts in C-1d's limit on requests like POST /api/jobs, from its head on, and a sign up tells the limit its login, as the login route does.
 
 ## C-6
 
@@ -115,6 +106,7 @@ Read also: "The reset scripts rebuild DB_NAME" and "Hooks" under This machine an
 
 - For C-4, from the owner's runs on Linux of 2026-12-26 (a VM, Python 3.13.18): tests/system/test_edge.py, test_connections.py and test_log_routing.py ran on Linux for the first time: 126 passed, 3 skipped, 4 failed, all in test_edge.py. The three that use unread() fail because it stops at the first waiting byte: 12,367 bytes waited, under WRITE_HIGH, so the next request rightly starts; they pass when it waits for more than 16 KiB. test_a_client_that_holds_unread_answers_keeps_no_one_out lost 3 of 400 requests, because its attacker goes through 300 places in about 0.36 s there. With the shipped caps and two attackers in processes of their own (14,000 connects a second or more), 7 of 150 honest requests were reset by silent connections and 3 of 150 by unread answers; the median answer took 1 ms. C-4 measures this on the lab PC and decides.
 - For C-4, from the product slices (D-358): the pilot starts from an install without the demo data, on Docker Engine.
+- For C-4 (D-370, the owner's answer to D-367): a program that a sleep of the PC carried past its time limit ends as it does today, so a server's PC must never sleep. C-4 turns the sleep off on the lab PC, and its guide says so.
 
 ## X-1
 
@@ -171,30 +163,34 @@ No note of its own. Read: "For E1-4 (D-201)" under E1-4; "For E1-3b (D-262" unde
 
 ## X-2
 
+- For X-2 (D-370, the owner's yes to D-366): Resume also tries to write a small file under DATA_DIR's runs folder and refuses while it cannot; X-2 watches the disk anyway.
 - For X-2, from C-1c's plan (D-360, the owner's amendment 1): its plan says which pauses its guard may end, since docs/IMPLEMENTATION_PLAN.md section 10.8 would end any, an administrator's own and "sandbox failing" included.
 - For X-2, from C-1c's code review (pass 2, finding 3): POST /api/admin/resume reads the pause, asks Docker for up to 20 s and then ends whatever pause is in force. With a second thing that pauses, it must end only the one it read: compare the reason under E2's lock and answer 409 when it changed.
 - For X-2, from C-1c's plan (the incident-thinker): right programs get "time limit exceeded" because the PC is slow, and nobody notices. X-2 watches the PC's load; a check on verdicts alone would only guess, and 14 starts at once come close to it.
 
-## X-5
+## X-5 with C-1d
 
-Read also: "For X-3" under X-3; "Open (A-4, E4-1 and E3-3 incident passes)" under X-4+6.
+C-1d is parts 4 and 5 of docs/plans/C-1c.md (tasks 7 to 9), built here (D-369). Read also: "For X-3" under X-3; "Open (A-4, E4-1 and E3-3 incident passes)" under X-4+6.
 
 - For E2 and X-5, from E4-5+6+7 (E47-SF-3): a released job whose last end is E4's and whose retries are used up, left by a restart between its release and its requeue (a third loss), keeps D-199's files (payload.zip or prog.py, a Run's inputs/), since only requeue()'s retries-used branch drops them and reconcile's released row reads only jobs with retries left (plan 10.7). E2's resync or X-5's housekeeping drops them; rare (a third loss and a restart in that window).
 - For X-5, from C-1a (D-348, the owner's amendment 2): the edge's own accept loop speaks no TLS, so over HTTPS on Windows the server falls back to asyncio's, which one client that resets connections stops for good. X-5 is not done until tests 28 and 29 of tests/system/test_edge.py pass over HTTPS, whether the edge's loop learns TLS or a program in front ends it. With a program in front every connection comes from one address, so the edge's caps, the login throttle and the hub need the client's real address, the program must pass the Host header on (else the hub's Origin check refuses every page, D-240), and a test connects a live socket with a browser's Origin through it.
 - For X-5, from C-3's security pass (both older than C-3): every engine role can read users.password_hash and login_sessions; a grant of users (user_id, role) alone would do for E1 to E3 and the login role. A staff tab closed without Log out may be reopened with its login (sessionStorage, 8 h; not tried in Edge): a shorter login for staff is the owner's to decide.
 
+- For C-1d, from C-1a (D-349, the owner's amendment 3): a limit on how many requests one login may have in progress at once, sized so that a student with several pages open never meets it, beside the staff alert that names the address; the numbers are C-1c's to propose. The edge bounds connections and bytes, not valid requests: one PC that floods them still takes its share of the pool and the CPU, and can hold all 3,000 places of its address. The limit also counts requests without a valid token, by address: they hold places that cannot be taken while they wait for a thread (review 2, finding 8).
+- For C-1d, from C-1a's review 2, finding 7 (the owner's D-346 and D-351 stand): at a full cap or a full budget, who is cut goes by age, so a client that replaces its connections or its unread answers fast enough has honest slow readers cut. The limit by login narrows the first case.
+- For C-1d, from C-1a's review 2, finding 9 (older than C-1a): a student with a login can write INFO lines to server.log without a limit, hub_socket_replaced above all: 200 bytes a line that name the user, hours to turn the log over.
+- For C-1d, from C-1c's plan (D-359, changed by D-369): it covers every route that exists by then. The routes that take an upload (E4-10's class list, X-3's cases) count from their head on, as POST /api/jobs does, and a sign up tells the limit its login, as the login route does.
+
 ## O-1
 
 - For O-1 (D-356): it ends D-321's rule that a new version rebuilds the database. Its numbered changes of the schema run at the start, after a backup.
-
-## W-1
-
-- For W-1 (D-241, the owner's answer of 2026-12-04): the Windows client is a WebView, so it sends an Origin like a browser, and D-240's "no Origin (the Windows client)" does not hold. W-1 loads its pages from the server's own address, or the hub refuses its socket; a test proves it.
 
 ## W-2
 
 Read also: "For W-2 and C-4" under C-4.
 
+- For W-2 (D-370): it checks that the PC never sleeps, and says so when it may.
+- For W-2 (D-241; W-1, for which it was written, is dropped): if its window is a WebView, it sends an Origin like a browser, so it loads its pages from the server's own address, or the hub refuses its socket; a test proves it.
 - For W-2, from the product slices (D-356): it shows E4-10's setup code, and has O-1's backup, restore and update as buttons, so it needs O-1 as well.
 - For W-2, from C-1c's plan (the incident-thinker): no alert says that no new connection gets in, or that the server's address on the LAN changed, since the watchdog looks from inside. The server's window can ask the server from outside, by its LAN address.
 
@@ -213,7 +209,7 @@ Read also: "For E2-8, C-5a and X-4+6" under E2-8; "For C-2 and C-5a, from E4-3" 
 - Open (A-4, E4-1 and E3-3 incident passes): no lock_timeout, statement_timeout or idle_in_transaction_session_timeout is set, so a stuck lock holder keeps its pool connection, other callers wait up to 30 s for one, and transition() and release() wait behind it; a lock_timeout would raise 55P03, which retrying() does not retry. A proposal for the X slices. Find a holder with pg_stat_activity and pg_blocking_pids, end it with pg_terminate_backend. The leaks query of db/invariants.sql lists ended jobs still holding an allocation (capacity.py refuses while any is open); alerts on release ms over 2000 or on leaks are proposals for E4-5+6+7 and X-4+6. Committed but undispatched jobs after a crash are left to the startup reconciliation (E4-5+6+7). The E2-4 incident pass proposed a watchdog that warns when E2's lock is held over 10 s, lock_timeout 5 s and statement_timeout 10 s for E2's role, and a resync heartbeat (D-127); C-1's watchdog now covers the lock and cycle ages (PRODUCT_SPEC section 20, D-184), and lock_timeout and statement_timeout stay proposals for the X slices. C-1's log rotation (moved from X-5, D-184) must go through logging's own rotating handler, which reopens the file; a rename from outside leaves the FileHandler writing to the old file (Q1-05).
 - For X-4+6 and C-5a, measured in C-1c: of 300 Submits sent in the same instant the server accepted 69 within the page's 3 retries; the others got 503 "the server is busy" four times, because every client retries in the same half second and E2's lock takes 8 waiters (D-209 has the sitting's side of it). The remedies to weigh are more retries, a wider jitter, or both.
 
-## E1-3b (right after C-1d, with its own plan, D-345)
+## E1-3b (with X-7, just before the notebook, D-369)
 
 Read also: "For any slice that changes the python_ml archive rules" under Every slice; "For C-4, or E1-3b if the lab PC comes first" under C-4.
 
