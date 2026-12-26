@@ -895,3 +895,65 @@ def test_a_job_whose_recover_fails_again_after_its_recovery_waits_60_s_again_for
         assert seen == [1, 1, 2, 2]
         assert job_state(job) == "queued" and retries_of(job) == 2 and recovery.kept() == {}
     assert_invariants(settled=True)
+
+
+# ---- what C-1c's watchdog reads -------------------------------------------------------------------------------------
+
+def test_a_pass_counts_once_it_has_ended_and_failures_count_in_a_row(db: TempDb, ports: Ports, liveness: Liveness):
+    """Catches a pass that counts when it is handed over (planted bug 3): one that hangs would look well for ever. A pass
+    that failed has ended too, and failed_passes() counts them in a row, which a good one ends."""
+    clock = FakeClock()
+    entered, let_go = threading.Event(), threading.Event()
+    outcomes: list[Exception | None] = [None, RuntimeError("test"), RuntimeError("test"), None, RuntimeError("test")]
+
+    class Held(RecoveryPass):
+        def run(self) -> None:
+            entered.set()
+            assert let_go.wait(10)
+            error = outcomes.pop(0)
+            if error is not None:
+                raise error
+
+    with clocked(clock) as recovery:
+        held = Held(recovery, liveness)
+        assert held.start() and entered.wait(10)
+        clock.advance(5.0)
+        assert recovery.pass_ran_at() is None
+        let_go.set()
+        assert recovery.wait_idle(10)
+        seen = [(recovery.pass_ran_at(), recovery.failed_passes())]
+        for _ in range(4):
+            clock.advance(PASS_S)
+            assert held.start() and recovery.wait_idle(10)
+            seen.append((recovery.pass_ran_at(), recovery.failed_passes()))
+        assert seen == [(5.0, 0), (35.0, 1), (65.0, 2), (95.0, 0), (125.0, 1)]
+    assert_invariants()
+
+
+def test_the_longest_recover_counts_from_when_it_began(db: TempDb, ports: Ports):
+    """Catches a recover that hangs unseen while its job keeps its CPU and memory (the incident-thinker's sixth finding),
+    and one that only waited for a thread shown as stuck: the time counts from when it began, not from when it was handed
+    over, and its entry goes with it (D-157). closed says that recovery takes nothing any more."""
+    clock = FakeClock()
+    first_gate, second_gate = threading.Event(), threading.Event()
+    recovery = Recovery(threads=1, clock=clock)
+    first, second = make_job("running"), make_job("running")
+    try:
+        assert recovery.longest_recover() is None and not recovery.closed
+        ports.e1.gate = first_gate
+        assert recovery.submit(first, REASON_LOST, 0) and ports.e1.entered.wait(10)
+        ports.e1.entered.clear()
+        ports.e1.gate = second_gate
+        assert recovery.submit(second, REASON_LOST, 0)
+        clock.advance(30.0)
+        assert recovery.longest_recover() == (first, 0.0)
+        first_gate.set()
+        assert ports.e1.entered.wait(10)
+        clock.advance(7.0)
+        assert recovery.longest_recover() == (second, 30.0)
+    finally:
+        first_gate.set()
+        second_gate.set()
+        assert recovery.shutdown(10)
+    assert recovery.longest_recover() is None and recovery.closed
+    assert_invariants(settled=True)

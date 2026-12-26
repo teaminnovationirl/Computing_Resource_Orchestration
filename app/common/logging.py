@@ -15,11 +15,12 @@ import logging
 import os
 import sys
 import threading
+from collections import deque
 from datetime import UTC, datetime
-from io import TextIOWrapper
+from io import TextIOWrapper, UnsupportedOperation
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TextIO
 
 from app.common.clock import Clock, RealClock
 
@@ -48,6 +49,8 @@ _HANDSHAKE: Final = ('%s - "WebSocket ', "connection open", "connection closed",
                      "HTTP response sent")
 PEER_WARNING_S: Final = 60.0
 KINDS_MAX: Final = 256
+WINDOW_LINES: Final = 2000     # lines that wait for the server's window at most: a proposal of the C-1c plan
+WINDOW_STOP_S: Final = 1.0     # what a stop gives the window's writer
 _STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
 
 
@@ -95,11 +98,100 @@ log: Final = EventLog()
 class _PrivateLog(RotatingFileHandler):
     """server.log, and the new file each rollover starts, created for the server's user alone (0600 on POSIX): the lines
     hold user_ids, addresses and tracebacks (C-1b's security review, finding 5). A file made before keeps its mode;
-    reset_db.sh makes logs/ 700."""
+    reset_db.sh makes logs/ 700. A line it cannot write (a full disk; on Windows an editor that holds the file open at its
+    rotation) is counted in unwritten with the reason, for the watchdog's log_not_written (C-1c); logging's own answer, a
+    traceback on stderr, would wait for a paused window with this handler's lock held."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+        self.unwritten: tuple[int, str] = (0, "")
 
     def _open(self) -> TextIOWrapper:
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # the text layer translates
         return open(os.open(self.baseFilename, flags, 0o600), "a", encoding=self.encoding, errors=self.errors)
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Called by emit() in its except block, with this handler's lock held."""
+        exc = sys.exc_info()[1]
+        self.unwritten = (self.unwritten[0] + 1, f"{type(exc).__name__}: {exc}")
+
+
+class _Window(logging.Handler):
+    """The server's window (stdout), written by a daemon thread of its own (C-1c): a window that takes no output (text
+    selected in the old Windows console, Ctrl+S) once stopped every thread that logged, and so the server. At most
+    WINDOW_LINES lines wait; past them the oldest goes, and a line window_lines_missed says how many are missing where
+    they would have stood. server.log has every line either way. The writer writes to a descriptor of its own where the
+    stream has one, so a write that hangs holds no lock that Python's exit asks for."""
+
+    def __init__(self, stream: TextIO) -> None:
+        super().__init__()
+        self._stream = stream
+        try:
+            self._fd: int | None = os.dup(stream.fileno())
+        except (UnsupportedOperation, OSError, ValueError):  # a stream without a descriptor, as a test's
+            self._fd = None
+        self._changed = threading.Condition(threading.Lock())  # guards the three below, never held across a write
+        self._lines: deque[str] = deque()
+        self._missed = 0
+        self._ended = False
+        self._writer = threading.Thread(target=self._write_lines, daemon=True, name="log-window")
+        self._writer.start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record)
+        except Exception as exc:  # noqa: BLE001 (server.log counts the same failure; the window says which event it was)
+            line = json.dumps({"level": "ERROR", "event": "log_line_failed", "line": str(record.msg),
+                               "error": f"{type(exc).__name__}: {exc}"})
+        with self._changed:
+            if self._ended:
+                return
+            if len(self._lines) >= WINDOW_LINES:
+                self._lines.popleft()
+                self._missed += 1
+            self._lines.append(line)
+            self._changed.notify()
+
+    def close(self) -> None:
+        """Lets the writer write what waits, WINDOW_STOP_S at most. A second call returns at once: configure() and a stop
+        close it for each logger that has it."""
+        with self._changed:
+            first, self._ended = not self._ended, True
+            self._changed.notify()
+        if first:
+            self._writer.join(WINDOW_STOP_S)
+        super().close()
+
+    def _write_lines(self) -> None:
+        try:
+            while True:
+                with self._changed:
+                    while not self._lines and not self._ended:
+                        self._changed.wait()
+                    if not self._lines:
+                        return
+                    missed, self._missed = self._missed, 0
+                    line = self._lines.popleft()
+                notice = json.dumps({"event": "window_lines_missed", "lines": missed}) + "\n" if missed else ""
+                try:
+                    self._put(f"{notice}{line}\n")
+                except (OSError, ValueError):  # the window was closed; server.log has the line
+                    with self._changed:
+                        self._missed += missed + 1
+                        if self._ended:
+                            return
+        finally:
+            if self._fd is not None:
+                os.close(self._fd)
+
+    def _put(self, text: str) -> None:
+        if self._fd is None:
+            self._stream.write(text)
+            self._stream.flush()
+            return
+        data = text.encode()
+        while data:
+            data = data[os.write(self._fd, data):]
 
 
 class Repeats(logging.Filter):
@@ -172,6 +264,9 @@ class FailedRequests(Repeats):
         return _fault(record) if record.msg == "api_failed" else None
 
 
+_file: _PrivateLog | None = None  # the server.log that configure() opened last
+
+
 def to_stderr() -> None:
     """For a worker child (app/e1_execution/worker.py), whose stdout is its protocol and whose stderr is its attempt's
     worker.txt: LOGGER's records at WARNING and above go to stderr as the same JSON lines as server.log's, every field
@@ -187,9 +282,11 @@ def to_stderr() -> None:
 
 
 def configure(data_dir: Path, clock: Clock | None = None) -> None:
-    """Send the records of every logger of ROUTED to stdout and data_dir/logs/server.log as JSON lines, the file
-    rotated past LOG_MAX_BYTES and uvicorn's per-peer lines held back on clock (real time unless given); main.py calls
-    this once at startup. Calling it again replaces the handlers and the filter."""
+    """Send the records of every logger of ROUTED to stdout, through a thread of its own (_Window), and to
+    data_dir/logs/server.log as JSON lines, the file rotated past LOG_MAX_BYTES and uvicorn's per-peer lines held back on
+    clock (real time unless given); main.py calls this once at startup. Calling it again replaces the handlers and the
+    filter."""
+    global _file
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     for logger in ROUTED:
@@ -202,8 +299,11 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
                 logger.removeFilter(old_filter)
         logger.addFilter(repeats(clock if clock is not None else RealClock()))
     formatter = _JsonLines()
-    file = _PrivateLog(log_dir / "server.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
-    for handler in (logging.StreamHandler(sys.stdout), file):
+    _file = _PrivateLog(log_dir / "server.log")
+    handlers: list[logging.Handler] = [_file]
+    if sys.stdout is not None:  # a program without a window (pythonw) has none
+        handlers.append(_Window(sys.stdout))
+    for handler in handlers:
         handler.setFormatter(formatter)
         for logger in ROUTED:
             logger.addHandler(handler)
@@ -213,3 +313,17 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         logger.setLevel(logging.WARNING)
     for logger in ROUTED:
         logger.propagate = False
+
+
+def unwritten() -> tuple[int, str]:
+    """How many lines server.log could not take since configure(), and the last reason (C-1c)."""
+    return (0, "") if _file is None else _file.unwritten
+
+
+def wait_written() -> None:
+    """Returns once no thread is writing to server.log, which on a disk that hangs is never: for the thread that asks the
+    disk (C-1c), never for one that others wait for."""
+    file = _file
+    if file is not None:
+        file.acquire()
+        file.release()

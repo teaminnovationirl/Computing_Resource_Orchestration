@@ -19,7 +19,8 @@ from app.config import Config
 from app.e1_execution.files import Files
 from app.e1_execution.launcher import Launcher
 from app.e1_execution.sandbox import SandboxError, SandboxRunner
-from app.e1_execution.supervisor import WORKER_JOIN_S, Context, StartBreaker, Supervisor, stop_and_confirm
+from app.e1_execution.supervisor import (WORKER_JOIN_S, Context, ServerFaults, StartBreaker, Supervisor,
+                                         stop_and_confirm)
 
 SUPERVISOR_JOIN_S: Final = 5.0  # real seconds: an abandoned supervisor's thread ends at its next look
 _SANDBOX_NAME: Final = re.compile(r"job-([0-9]{1,18})-a[0-9]{1,3}")  # Supervisor.name: the job's id, then the attempt
@@ -34,8 +35,10 @@ class E1Service:
         self._lock = threading.Lock()  # guards the registry and _closed only; nothing else is done while it is held
         self._supervisors: dict[int, Supervisor] = {}
         self._closed = False
+        self._dispatched = False  # this server has started an attempt of its own (stop() reads it)
         files = Files(config.data_dir, max_inputs=config.run_max_inputs, max_input_bytes=config.stdin_max_bytes)
-        self._ctx = Context(config, runner, launcher, self._clock, files, StartBreaker(self._clock), self._forget)
+        self._ctx = Context(config, runner, launcher, self._clock, files, StartBreaker(self._clock),
+                            ServerFaults(), self._forget)
 
     def dispatch(self, job_id: int, allocation_id: int, limits: Limits, file_ref: str) -> int:
         """Message 5 (plan 9.7): the job's next attempt, numbered 1 to 3, is inserted and handed to a supervisor
@@ -56,6 +59,7 @@ class E1Service:
             if self._closed:  # shutdown() came while the attempt was inserted: it starts no supervisor
                 raise RuntimeError(f"job {job_id}: E1 is shut down")
             self._supervisors[job_id] = supervisor
+            self._dispatched = True
         try:
             supervisor.start()
         except Exception:  # noqa: BLE001 (no thread to run it: the attempt ends here, logged and alerted)
@@ -74,7 +78,8 @@ class E1Service:
         open attempt closes as worker_lost (not_started when it never started), and its folder goes after that
         COMMIT: a lost attempt has no result. The payload stays: the job may be requeued (D-199). Since no result is
         kept, the sandboxes are killed at once, with no grace (E1-3's design 6, D-251 item 5, D-252 c); a supervisor's
-        own stop at a deadline keeps STOP_GRACE_S."""
+        own stop at a deadline keeps STOP_GRACE_S. Each attempt closed counts as the server's fault (faults()), but not
+        before this server has dispatched one: the reconciliation at its start stops what the last server left open."""
         assert_outside_tx("e1.stop")
         with self._lock:
             supervisor = self._supervisors.pop(job_id, None)
@@ -86,9 +91,15 @@ class E1Service:
         if supervisor is not None and not supervisor.join_worker(WORKER_JOIN_S):
             log.warning("worker_not_joined", engine="E1", job_id=job_id)
         closed = retrying(partial(_close_open_attempts, job_id))
-        for attempt_no, attempt_id in closed:
+        for attempt_no, attempt_id, user_id in closed:
+            if self._dispatched:
+                self._ctx.faults.ended(user_id, by_server=True)
             self._ctx.files.remove_run(job_id, attempt_no, attempt_id)
-        log.info("stop", engine="E1", job_id=job_id, closed=[attempt_no for attempt_no, _ in closed])
+        log.info("stop", engine="E1", job_id=job_id, closed=[attempt_no for attempt_no, _, _ in closed])
+
+    def faults(self) -> tuple[int, int]:
+        """How many attempts in a row have ended by the server's fault, and of how many users (C-1c)."""
+        return self._ctx.faults.in_a_row()
 
     def remove_leftovers(self) -> list[str]:
         """Plan 10.7's container row (D-244), E1-3's design 7: at startup, after the reconciliation and before E2's
@@ -249,10 +260,11 @@ def _live_jobs(job_ids: list[int]) -> list[int]:
     return [job_id for (job_id,) in rows]
 
 
-def _close_open_attempts(job_id: int) -> list[tuple[int, int]]:
-    """(attempt_no, attempt_id) of each attempt it closes."""
+def _close_open_attempts(job_id: int) -> list[tuple[int, int, str]]:
+    """(attempt_no, attempt_id, the job's user_id) of each attempt it closes."""
     with tx("E1") as t:
         rows = t.execute("UPDATE attempts SET ended_at = clock_timestamp(), "
                          "end_reason = CASE WHEN started_at IS NULL THEN 'not_started' ELSE 'worker_lost' END "
-                         "WHERE job_id = %s AND ended_at IS NULL RETURNING attempt_no, attempt_id", (job_id,)).fetchall()
-    return [(attempt_no, attempt_id) for attempt_no, attempt_id in rows]
+                         "WHERE job_id = %s AND ended_at IS NULL RETURNING attempt_no, attempt_id, "
+                         "(SELECT j.user_id FROM jobs j WHERE j.job_id = attempts.job_id)", (job_id,)).fetchall()
+    return [(attempt_no, attempt_id, user_id) for attempt_no, attempt_id, user_id in rows]

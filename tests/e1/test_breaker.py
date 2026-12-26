@@ -21,7 +21,7 @@ from app.config import Config
 from app.e1_execution import supervisor as supervisor_module
 from app.e1_execution.files import Files, RunFolder
 from app.e1_execution.sandbox import SandboxError, SandboxSpec
-from app.e1_execution.supervisor import StartBreaker
+from app.e1_execution.supervisor import ServerFaults, StartBreaker
 from app.e2_scheduling import E2Service
 from tests.e1.rig import Job, Rig, text
 from tests.helpers import TempDb, assert_invariants, logged
@@ -318,3 +318,38 @@ def test_a_stop_that_cannot_be_confirmed_still_counts(rig: Rig, clock: FakeClock
 def fake_spec(rig: Rig, job: Job) -> SandboxSpec:
     return SandboxSpec(f"job-{job.job_id}-a1", Limits(1000, 256, None, 28), rig.data, rig.data,
                        {"orch.job_id": str(job.job_id)})
+
+
+# ---- ServerFaults: what C-1c's jobs_failing reads ---------------------------------------------------------------------
+
+def test_faults_in_a_row_count_attempts_and_users_and_a_good_end_ends_the_row():
+    """Catches the server's own failures seen only as each student's bad luck (the incident-thinker's first finding), and
+    one student's program that breaks its own sandbox taken for them: the row counts the users too."""
+    faults = ServerFaults()
+    assert faults.in_a_row() == (0, 0)
+    for user in ("a", "b", "c"):
+        faults.ended(user, by_server=True)
+    assert faults.in_a_row() == (3, 3)
+    faults.ended("d", by_server=False)
+    assert faults.in_a_row() == (0, 0)
+    for _ in range(10):
+        faults.ended("a", by_server=True)
+    assert faults.in_a_row() == (10, 1)
+
+
+def test_ends_at_once_are_each_counted_once():
+    """Supervisors end attempts on threads of their own: 8 at once, 100 times."""
+    for _ in range(RACES):
+        faults, barrier = ServerFaults(), threading.Barrier(8)
+
+        def end(n: int, faults: ServerFaults = faults, barrier: threading.Barrier = barrier) -> None:
+            barrier.wait(timeout=10)
+            for _ in range(5):
+                faults.ended(f"u{n}", by_server=True)
+
+        threads = [threading.Thread(target=end, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert faults.in_a_row() == (40, 8)

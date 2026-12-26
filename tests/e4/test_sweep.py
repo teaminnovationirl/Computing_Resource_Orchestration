@@ -20,8 +20,9 @@ import pytest
 
 from app.common.clock import FakeClock
 from app.common.db import Tx
+from app.common.types import Failing as FailingTurn
 from app.config import Config
-from app.e4_monitoring.liveness import Liveness, LivenessSweep, Lost, open_liveness_pool
+from app.e4_monitoring.liveness import ClockJumped, Liveness, LivenessSweep, Lost, open_liveness_pool
 from tests.e4.workers import Pool, age, row_of, running_attempt
 from tests.helpers import TempDb, assert_invariants, logged
 
@@ -432,4 +433,52 @@ def test_a_backward_jump_of_the_database_clock_is_a_stall_too(db: TempDb, lpool:
         step(clock)  # 8.0
         assert marked(lost) == [(attempt, job)]
     assert [(r["reason"], round(r["jump_s"])) for r in logged(json_log, "sweep_stalled")] == [("clock_jump", -5)]
+    assert_invariants()
+
+
+# ---- what C-1c's watchdog reads -------------------------------------------------------------------------------------
+
+def test_a_failure_of_the_sweep_that_comes_and_goes_is_still_seen(db: TempDb, lpool: Pool, clock: FakeClock,
+                                                                  cfg: Config):
+    """Catches a failure that one good sweep hides from the watchdog: failing() keeps when a tick last failed, and says
+    whether a sweep has succeeded since. The quiet ticks after a failure are no success."""
+    liveness = Failing(lpool, clock, cfg.lost_after_s, fails=1)
+    with sweeping(liveness, clock, cfg) as (sweep, _, _):
+        assert sweep.failing() is None
+        step(clock)  # 1.0: fails
+        assert sweep.failing() == FailingTurn(1.0, True)
+        for _ in range(5):  # 2.0 to 6.0: quiet
+            step(clock)
+        assert sweep.failing() == FailingTurn(1.0, True)
+        step(clock)  # 7.0: a good sweep
+        assert sweep.failing() == FailingTurn(1.0, False)
+        liveness.fails = 1
+        step(clock)  # 8.0: fails again
+        assert sweep.failing() == FailingTurn(8.0, True)
+    assert_invariants()
+
+
+@pytest.mark.parametrize("why", ["late", "failed", "clock_jump"])
+def test_last_look_moves_only_with_a_sweep_that_looked(db: TempDb, lpool: Pool, clock: FakeClock, cfg: Config,
+                                                       json_log: Path, why: str):
+    """Catches the watchdog told of a sweep that ticks on and never looks: always late, always failing, or meeting a
+    clock that jumps, it marks nobody lost, and a dead worker's job keeps its CPU and memory. calm_since() is the last
+    stall's time, which the recovery pass waits from."""
+    liveness = Failing(lpool, clock, cfg.lost_after_s, fails=0,
+                       error=dropped if why == "failed" else lambda: ClockJumped(5.0))
+    with sweeping(liveness, clock, cfg) as (sweep, _, _):
+        assert (sweep.last_look(), sweep.calm_since()) == (0.0, 0.0)
+        step(clock)  # 1.0
+        assert (sweep.last_look(), sweep.calm_since()) == (1.0, 0.0)
+        for _ in range(3):
+            stalled = clock.monotonic() + (4.5 if why == "late" else 1.0)
+            liveness.fails = 0 if why == "late" else 1
+            step(clock, 4.5 if why == "late" else 1.0)
+            assert (sweep.last_look(), sweep.calm_since()) == (1.0, stalled)
+            for _ in range(5):  # quiet: nobody is looked at
+                step(clock)
+        assert sweep.last_look() == 1.0
+        step(clock)  # 6 s after the last stall: a good sweep
+        assert sweep.last_look() == clock.monotonic()
+    assert [r["reason"] for r in logged(json_log, "sweep_stalled")][:1] == [why]
     assert_invariants()

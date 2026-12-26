@@ -26,6 +26,7 @@ from app.config import Config
 from app.e1_execution import supervisor
 from app.e1_execution.files import Files, RunFolder
 from app.e1_execution.launcher import Eof, SubprocessLauncher, ThreadLauncher
+from app.e1_execution.sandbox import SandboxError
 from app.e1_execution.supervisor import Supervisor
 from app.e1_execution.worker import Line
 from app.e2_scheduling import E2Service
@@ -648,3 +649,72 @@ def test_a_python_ml_job_on_a_runner_without_ml_ends_before_any_sandbox(rig: Rig
     assert rig.attempts(job) == [(1, None, False, "not_started", None)]
     assert rig.runner.specs == [] and not (rig.payload(job) / "prog.py").exists()
     assert_invariants(settled=True)
+
+
+# ---- the ends that count as the server's fault (C-1c, jobs_failing) -----------------------------------------------------
+
+def test_the_ends_by_the_servers_fault_are_counted_and_a_good_end_starts_again(rig: Rig,
+                                                                              monkeypatch: pytest.MonkeyPatch):
+    """Catches an end of the server's left out of the count: a sandbox that does not start, one that breaks, a bug in the
+    supervisor and a supervisor that has no thread. A job's own bad files count for nothing and end no row; a program that
+    ran is a good end, a memory kill too."""
+    def one(*markers: str) -> tuple[int, int]:
+        rig.run(rig.job("cpu_bound", "prog.c", text("prog.c", *markers)))
+        return rig.e1.faults()
+
+    def broken(self: Supervisor) -> None:
+        raise RuntimeError("test: a bug")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.runner, "start_error", SandboxError("test: Docker does not answer"))
+        assert one("print 1") == (1, 1)
+    assert one("no-such-marker") == (2, 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(Supervisor, "_running_once", broken)
+        assert one("print 1") == (3, 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(Supervisor, "start", broken)
+        rig.start(rig.job("cpu_bound", "prog.c", text("prog.c", "print 1")))
+    assert rig.e1.faults() == (4, 4)
+    missing = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    (rig.payload(missing) / "prog.c").unlink()
+    rig.run(missing)
+    assert rig.e1.faults() == (4, 4) and rig.reasons(missing)[-2][0] == "cancelled"
+    assert one("oom") == (0, 0)
+    assert one("no-such-marker") == (1, 1)
+    assert one("print 1") == (0, 0)
+    assert_invariants(settled=True)
+
+
+def test_a_time_limit_is_a_good_end(rig: Rig, clock: FakeClock):
+    """Catches a class whose programs all loop taken for a server that fails (jobs_failing's closest normal event)."""
+    rig.run(rig.job("cpu_bound", "prog.c", text("prog.c", "no-such-marker")))
+    assert rig.e1.faults() == (1, 1)
+    job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=2)
+    rig.start(job)
+    clock.wait_for_waiters(3)
+    clock.advance(2.0)
+    rig.settle(job)
+    assert rig.attempts(job)[0][3:] == ("timeout", None) and rig.e1.faults() == (0, 0)
+
+
+def test_a_lost_worker_counts_and_the_last_servers_attempts_do_not(db: TempDb, tmp_path: Path, clock: FakeClock):
+    """Catches programs that all die with their worker seen by nobody, and a restart in a full lab that looks like one:
+    the reconciliation stops the attempts that the last server left open before this one has dispatched any, and
+    server_restarted already tells of them."""
+    launcher = lambda runner: Scripted(Line("compiled", ok=True), Eof())  # noqa: E731 (a worker that dies at once)
+    old = Rig(db, tmp_path / "data", clock, launcher=launcher)
+    left = [old.job("cpu_bound", "prog.c", text("prog.c", "print 1")) for _ in range(3)]
+    for job in left:
+        old.run(job)
+    new = Rig(db, tmp_path / "data", clock, launcher=launcher)
+    for job in left:
+        new.e1.stop(job.job_id)
+    assert new.e1.faults() == (0, 0)
+    lost = new.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    new.run(lost)
+    assert new.e1.faults() == (0, 0)  # E4 has not found it yet
+    new.e1.stop(lost.job_id)
+    assert new.e1.faults() == (1, 1)
+    new.e1.stop(lost.job_id)  # nothing is open any more
+    assert new.e1.faults() == (1, 1)

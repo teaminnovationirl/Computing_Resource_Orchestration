@@ -27,7 +27,7 @@ from app.e4_monitoring import recovery as recovery_module
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import LivenessSweep
 from app.main import INSTANCE_LOCK_KEY
-from tests.helpers import logged
+from tests.helpers import logged, reset_logging
 from tests.system.support import (SLEEP_C, STUDENT, STUDENT_PASSWORD, Served, StartFailed, SysDb, finished, login,
                                   pool_on, settled_invariants, state_of, submit, submitted, wait_for)
 
@@ -100,6 +100,7 @@ def test_a_database_url_that_does_not_parse_is_never_printed(serve: Serve, sysdb
         serve(bad)
     [refused] = logged(server_log(data_dir), "database_url_invalid")
     assert (refused["step"], refused["reason"]) == ("pool", "DATABASE_URL does not parse")
+    reset_logging()  # the window has a writer of its own (C-1c): closing it waits for the lines
     printed = capsys.readouterr()
     assert SECRET not in server_log(data_dir).read_text(encoding="utf-8") + printed.out + printed.err + caplog.text
     assert undone(data_dir) == ["data_dir_lock"]

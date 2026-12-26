@@ -182,7 +182,29 @@ class Recovery:
         self._alerted: set[tuple[str, int]] = set()  # (kind, job_id) alerted since the job's recover last returned
         self._pass_in_flight = False
         self._pass_failure: tuple[str, str] | None = None  # touched only by the one pass in flight
+        self._pass_ran_at: float | None = None  # when the last pass ended, on the clock
+        self._failed_passes = 0
+        self._began: dict[int, float] = {}  # job_id: when its running recover began, on the clock
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """shutdown() has begun: nothing is recovered any more."""
+        return self._closed
+
+    def pass_ran_at(self) -> float | None:
+        """When a pass last ended, failed ones too; None before the first. One that hangs has not ended (C-1c)."""
+        return self._pass_ran_at
+
+    def failed_passes(self) -> int:
+        """How many passes in a row have failed (C-1c)."""
+        return self._failed_passes
+
+    def longest_recover(self) -> tuple[int, float] | None:
+        """The job whose recover has run longest and when that began; None while none runs. One that waits for a thread
+        does not run yet (C-1c)."""
+        with self._lock:
+            return min(self._began.items(), key=lambda entry: entry[1], default=None)
 
     def submit(self, job_id: int, reason: str, retries: int) -> bool:
         """recover() on the executor; never blocks. False, with nothing done, while the job's recover is in flight, or
@@ -254,6 +276,8 @@ class Recovery:
         return idle
 
     def _recover(self, job_id: int, reason: str, retries: int) -> None:
+        with self._lock:
+            self._began[job_id] = self._clock.monotonic()
         try:
             recover(job_id, reason, retries)
         except Exception as exc:  # noqa: BLE001 (decision 5: kept for the next pass, logged once per change)
@@ -265,7 +289,7 @@ class Recovery:
                 self._raising_since.pop(job_id, None)
                 self._alerted -= {(kind, job_id) for kind in ("stop_not_confirmed", "recover_failing")}
         finally:
-            self._settle(lambda: self._in_flight.discard(job_id))
+            self._settle(partial(self._recover_ended, job_id))
 
     def _failed(self, job_id: int, reason: str, retries: int, exc: Exception) -> None:
         """A recover that did not finish, kept for the next pass: a released job is in no pass query, so only this
@@ -295,17 +319,24 @@ class Recovery:
         if alert:
             _alert(kind, job_id)
 
+    def _recover_ended(self, job_id: int) -> None:
+        self._in_flight.discard(job_id)
+        self._began.pop(job_id, None)
+
     def _pass(self, run: Callable[[], object]) -> None:
         try:
             run()
         except Exception as exc:  # noqa: BLE001 (D-224: the next pass runs in 30 s; logged once per change)
+            self._failed_passes += 1
             failure = failure_key(exc)
             if failure != self._pass_failure:
                 self._pass_failure = failure
                 log.exception("recovery_pass_failed", engine="E4")
         else:
+            self._failed_passes = 0
             self._pass_failure = None
         finally:
+            self._pass_ran_at = self._clock.monotonic()
             self._settle(self._pass_ended)
 
     def _pass_ended(self) -> None:

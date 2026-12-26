@@ -43,8 +43,8 @@ from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
-from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
-                                       disk_error, is_upload, length_of, read_upload)
+from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, Places, RateLimit,
+                                       Spool, disk_error, is_upload, length_of, read_upload)
 
 INTERNAL: Final = "internal error"
 NOT_READ: Final = "the request could not be read"
@@ -184,7 +184,7 @@ class E4State:
     auth: Auth
     rate: RateLimit
     ml_slots: MlSlots
-    uploads: threading.BoundedSemaphore
+    uploads: Places
     queue: QueueView
     body_cap: int
     cancel_rate: RateLimit
@@ -192,6 +192,9 @@ class E4State:
     exports: threading.BoundedSemaphore
     hub: Hub
     upload_s: float = UPLOAD_S
+    # How many requests ended in an internal error, and the last one's method and route; changed on the event loop only,
+    # where the watchdog's callback reads it (C-1c)
+    failed_requests: tuple[int, str] = (0, "")
 
 
 def caps_for(workload_type: str, config: Config) -> Caps:
@@ -216,7 +219,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     and its lifespan starts the hub on uvicorn's loop (app.state.hub.start(loop), then await stop())."""
     body_cap = max(caps_for(kind, config).body_bytes for kind in (ML, CODE_RUN, CODE_EVAL))
     state = E4State(config, clock, auth if auth is not None else Auth(config, clock), RateLimit(clock),
-                    MlSlots(ML_SLOTS), threading.BoundedSemaphore(UPLOADS_MAX), QueueView(clock), body_cap,
+                    MlSlots(ML_SLOTS), Places(UPLOADS_MAX), QueueView(clock), body_cap,
                     RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX),
                     threading.BoundedSemaphore(EXPORTS_MAX), Hub(clock))
     app.state.e4 = state
@@ -350,6 +353,15 @@ async def _changed(_request: Request, _exc: Exception) -> JSONResponse:
     return error_response(ApiError(409, CHANGED))
 
 
+def _route_of(request: Request) -> str:
+    """The declared path of the request's route, never the path as it was sent. FastAPI 0.164 keeps an included router's
+    routes without their prefix, and install() gives every router of the API the one prefix /api."""
+    path: str = getattr(request.scope.get("route"), "path", "")
+    if not path:
+        return "a page"
+    return path if path.startswith("/api/") or not request.url.path.startswith("/api/") else f"/api{path}"
+
+
 async def _failed(request: Request, exc: Exception) -> JSONResponse:
     """Anything an endpoint raised that no handler maps: logged with its traceback, answered without its text. It runs
     outside the edge middleware (Starlette's outermost layer), so it adds the security headers itself."""
@@ -357,6 +369,8 @@ async def _failed(request: Request, exc: Exception) -> JSONResponse:
         raise exc
     except Exception:  # noqa: BLE001 (re-raised only to log its traceback; the answer never echoes it)
         log.exception("api_failed", engine="E4", method=request.method, path=request.url.path)
+    state = state_of(request)
+    state.failed_requests = (state.failed_requests[0] + 1, f"{request.method} {_route_of(request)}")
     response = error_response(ApiError(500, INTERNAL))
     response.headers.update(dict((*SECURITY_HEADERS, NO_STORE)))
     return response

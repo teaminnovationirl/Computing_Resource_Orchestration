@@ -165,6 +165,31 @@ class StartBreaker:
             self._failures.clear()
 
 
+class ServerFaults:
+    """The attempts in a row that ended by the server's fault, and of how many users, for the watchdog's jobs_failing
+    (C-1c): a sandbox that did not start or broke, a bug here, a worker that was lost. Any other end of a program that ran
+    ends the row, a time or memory limit too: the server did its part. One user's program that breaks its own sandbox
+    stays one user, however often it runs. Holds at most the user_ids of the accounts. Thread-safe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._attempts = 0
+        self._users: set[str] = set()
+
+    def ended(self, user_id: str, by_server: bool) -> None:
+        with self._lock:
+            if by_server:
+                self._attempts += 1
+                self._users.add(user_id)
+            else:
+                self._attempts = 0
+                self._users.clear()
+
+    def in_a_row(self) -> tuple[int, int]:
+        with self._lock:
+            return self._attempts, len(self._users)
+
+
 # Failures to prepare a job's files that every job meets, by errno: a disk that is full, read only, failing or out of
 # file handles (the silent-failure review of E1-2).
 SYSTEMIC_ERRNOS: Final = frozenset(number for number in (getattr(errno, name, None) for name in (
@@ -224,6 +249,7 @@ class Context:
     clock: Clock
     files: Files
     breaker: StartBreaker
+    faults: ServerFaults
     forget: Callable[[Supervisor], None]  # takes an ended supervisor out of the service's registry
 
 
@@ -314,8 +340,10 @@ class Supervisor:
         of E1-2). Never raises: what cannot be done is logged and left to the reconciliation at startup."""
         self._alert("dispatch_failed")
         try:
-            type_code = self._cancel(SERVER_FAILED, "crash")
-            if type_code is not None:
+            job = self._cancel(SERVER_FAILED, "crash")
+            if job is not None:
+                type_code, user_id = job
+                self._ctx.faults.ended(user_id, by_server=True)
                 self._release()
                 self._ctx.files.drop_ended_job_files(self.job_id, type_code, self.file_ref)
         except Exception:  # noqa: BLE001 (the database is down too: alerted above, left to the reconciliation)
@@ -397,7 +425,9 @@ class Supervisor:
                 return
             if ended is None:
                 return
-            type_code, moved = ended
+            type_code, user_id, moved = ended
+            if moved:
+                self._ctx.faults.ended(user_id, by_server=True)
             self._release()
             if moved:
                 self._ctx.files.drop_ended_job_files(self.job_id, type_code, self.file_ref)
@@ -429,23 +459,24 @@ class Supervisor:
                 clock.wait(threading.Event(), min(wait_s, left))
                 wait_s = min(wait_s * 2, SAVE_BACKOFF_MAX_S)
 
-    def _abort_once(self) -> tuple[str, bool] | None:
-        """The job ended as the server's failure if it is allocated or running: (its type, True). One that has
-        ended already (the fault came after its end committed) is only released: (its type, False). None for any
+    def _abort_once(self) -> tuple[str, str, bool] | None:
+        """The job ended as the server's failure if it is allocated or running: (its type, its user, True). One that has
+        ended already (the fault came after its end committed) is only released: the same with False. None for any
         other state, which is not E1's to end."""
         with tx("E1") as t:
-            row = t.execute("SELECT state, type_code FROM jobs WHERE job_id = %s FOR UPDATE", (self.job_id,)).fetchone()
+            row = t.execute("SELECT state, type_code, user_id FROM jobs WHERE job_id = %s FOR UPDATE",
+                            (self.job_id,)).fetchone()
             if row is None:
                 return None
-            state, type_code = row
+            state, type_code, user_id = row
             if state in ("completed", "failed", "cancelled"):
-                return type_code, False
+                return type_code, user_id, False
             if state not in ("allocated", "running"):
                 return None
             t.execute(_CLOSE, ("crash", None, None, self.attempt_id))
             transition(t, self.job_id, "cancelled" if state == "allocated" else "failed", "E1", SERVER_FAILED,
                        expected=state)
-            return type_code, True
+            return type_code, user_id, True
 
     def _attempt(self) -> None:
         try:
@@ -694,6 +725,7 @@ class Supervisor:
         job = self._job
         if job is None:
             raise RuntimeError("an attempt ends only after its job was read")
+        self._ctx.faults.ended(job.user_id, by_server=outcome.end_reason == "crash")
         self._release()
         self._ctx.files.drop_ended_job_files(self.job_id, job.type_code, self.file_ref)
         self._keep_result(outcome)
@@ -992,9 +1024,12 @@ class Supervisor:
         try:
             if not self._stop_and_confirm():
                 return
-            type_code = self._cancel(reason, "not_started" if error is None else "crash")
-            if type_code is None:
+            job = self._cancel(reason, "not_started" if error is None else "crash")
+            if job is None:
                 return
+            type_code, user_id = job
+            if counted:
+                self._ctx.faults.ended(user_id, by_server=True)
             self._release()
             self._ctx.files.drop_ended_job_files(self.job_id, type_code, self.file_ref)
             self._remove_run()
@@ -1002,9 +1037,9 @@ class Supervisor:
             if trip:
                 self._pause_admission()
 
-    def _cancel(self, reason: str, end_reason: str) -> str | None:
-        """The attempt's end and allocated to cancelled, in one tx("E1"); the job's type, or None when the job was
-        no longer allocated (then it is not E1's to end, and the attempt closes as not_started)."""
+    def _cancel(self, reason: str, end_reason: str) -> tuple[str, str] | None:
+        """The attempt's end and allocated to cancelled, in one tx("E1"); the job's type and user, or None when the job
+        was no longer allocated (then it is not E1's to end, and the attempt closes as not_started)."""
         try:
             return retrying(partial(self._cancel_once, reason, end_reason))
         except IllegalTransition:
@@ -1013,15 +1048,14 @@ class Supervisor:
             self._remove_run()
             return None
 
-    def _cancel_once(self, reason: str, end_reason: str) -> str:
+    def _cancel_once(self, reason: str, end_reason: str) -> tuple[str, str]:
         with tx("E1") as t:
-            row = t.execute("SELECT type_code FROM jobs WHERE job_id = %s", (self.job_id,)).fetchone()
+            row = t.execute("SELECT type_code, user_id FROM jobs WHERE job_id = %s", (self.job_id,)).fetchone()
             if row is None:
                 raise NotFound(f"job {self.job_id}")
             t.execute(_CLOSE, (end_reason, None, None, self.attempt_id))
             transition(t, self.job_id, "cancelled", "E1", reason, expected="allocated")
-            type_code: str = row[0]
-            return type_code
+            return row[0], row[1]
 
     def _admission_paused(self) -> bool | None:
         """E2's admission state, for a tripped breaker, read outside every lock; None when E2 cannot say, which keeps

@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 Language = Literal["c", "cpp", "java", "py"]  # jobs.language (D-317)
 
@@ -110,13 +110,25 @@ class SubmitResult:
 class AdmissionState:
     """E2Port.admission_state() (PRODUCT_SPEC section 17): the admission event's fields (D-123) and how long
     E2's lock has been held (None while it is free) and since the last admission cycle ended (None before
-    the first), in seconds of E2's clock, for the admin status and C-1's watchdog."""
+    the first), in seconds of E2's clock, for the admin status and C-1's watchdog. held_recent_s and waited_recent_s are
+    the longest that anyone held E2's lock and waited for it of late, what is going on included, so that nothing between
+    two looks is missed; queued counts the queued jobs (C-1c)."""
     paused: bool
     reason: str | None
     policy: str
     in_doubt: int | None
     lock_held_s: float | None
     last_cycle_s: float | None
+    held_recent_s: float = 0.0
+    waited_recent_s: float = 0.0
+    queued: int = 0
+
+
+class Failing(NamedTuple):
+    """What a loop says of its failed turns (C-1c): when one last failed, on the loop's clock, and whether none has
+    succeeded since. A failure that comes and goes is so seen as well."""
+    at: float
+    still: bool
 
 
 @dataclass(frozen=True)

@@ -9,9 +9,10 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any, LiteralString
 
@@ -23,7 +24,7 @@ from psycopg_pool import PoolTimeout
 
 import app.common.db as common_db
 from app.common.db import (Engine, assert_outside_tx, close_pool, in_transaction, init_pool, open_pool, retrying,
-                            tx)
+                            troubles, tx)
 from tests.helpers import TempDb, assert_invariants
 
 RACES = 100
@@ -526,3 +527,89 @@ def test_open_pool_keeps_its_options_and_its_own_wait_for_a_connection(db: TempD
             assert time.monotonic() - started < 5
     finally:
         own.close()
+
+
+# ---- troubles(): what C-1c's watchdog reads ----------------------------------------------------------------------
+
+def _publish(event: dict[str, Any]) -> None:
+    """A publish hook as transition() registers one, on a hub that fails."""
+    raise RuntimeError(f"test: the hub refused {event['type']}")
+
+
+def test_a_failing_hook_is_counted_with_its_name_and_nothing_is_published(db: TempDb):
+    """Catches db.py publishing an alert itself (question f of the plan): a hook that fails because the hub does would
+    alert through the same hub, whose failure is a hook's again. It only counts, also when the hook is the publish
+    itself; the name is the function's, so an event's fields never reach a page through it."""
+    before = troubles().failed_hooks
+
+    def broken() -> None:
+        raise ConnectionError("test: dispatch failed")
+
+    with tx("E2") as cur:
+        cur.after_commit(broken)
+        cur.after_commit(lambda: None)
+    seen = troubles()
+    assert seen.failed_hooks == before + 1 and seen.last_hook.endswith("broken")
+    with tx("E2") as cur:
+        cur.after_commit(partial(_publish, {"type": "job_state", "user_id": "01FE24BCS901"}))
+    seen = troubles()
+    assert (seen.failed_hooks, seen.last_hook) == (before + 2, "_publish")
+    assert db.stubs.hub.events == []
+
+
+REFUSE: LiteralString = ("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                         "$$ BEGIN RAISE EXCEPTION 'No space left on device' USING ERRCODE = '53100'; END $$")
+AT_COMMIT: LiteralString = ("CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON workload_types "
+                            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()")
+
+
+def _read_only(db: TempDb) -> None:
+    with tx("E2") as cur:
+        cur.execute("SET TRANSACTION READ ONLY")
+        cur.execute(NEW_TYPE, ("read_only",))
+
+
+def _disk_full(db: TempDb) -> None:
+    with tx("E2") as cur:
+        cur.execute("DO $$ BEGIN RAISE EXCEPTION 'No space left on device' USING ERRCODE = '53100'; END $$")
+
+
+def _disk_full_at_commit(db: TempDb) -> None:
+    with psycopg.connect(db.owner_url, autocommit=True) as owner:
+        owner.execute(REFUSE)
+        owner.execute(AT_COMMIT)
+    with tx("E2") as cur:
+        cur.execute(NEW_TYPE, ("full",))
+
+
+def _dropped(db: TempDb) -> None:
+    with tx("E2") as cur:
+        row = cur.execute("SELECT pg_backend_pid()").fetchone()
+        assert row is not None
+        with psycopg.connect(db.owner_url, autocommit=True) as owner:
+            owner.execute("SELECT pg_terminate_backend(%s, 5000)", (row[0],))
+        cur.execute("SELECT 1")
+
+
+def _duplicate(db: TempDb) -> None:
+    with tx("E2") as cur:
+        cur.execute(NEW_TYPE, ("twice",))
+        cur.execute(NEW_TYPE, ("twice",))
+
+
+@pytest.mark.parametrize(("fault", "counted"), [
+    (_read_only, "25006"), (_disk_full, "53100"), (_disk_full_at_commit, "53100"), (_dropped, None),
+    (_duplicate, None)], ids=["read only", "disk full", "disk full at COMMIT", "a dropped connection", "a duplicate key"])
+def test_only_a_write_the_database_refuses_counts_as_one(db: TempDb, fault: Callable[[TempDb], None],
+                                                         counted: str | None):
+    """Catches a database that answers reads and refuses every write unseen (the incident-thinker's fifth finding), also
+    when it says so only at COMMIT, and a restart or a caller's own mistake counted as one."""
+    before = troubles()
+    with pytest.raises(psycopg.Error):
+        fault(db)
+    after = troubles()
+    if counted is None:
+        assert after == before
+    else:
+        assert (after.refused_writes, after.sqlstate) == (before.refused_writes + 1, counted)
+    assert_invariants()
