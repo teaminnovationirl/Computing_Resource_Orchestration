@@ -21,7 +21,9 @@ from starlette.routing import Match, Mount
 
 from app.config import Config
 from app.e1_execution.judge import _NAMES as VERDICT_WORDS
+from app.e4_monitoring.alerts import KEPT_S
 from app.e4_monitoring.api import CSP, JOBS_PAGE, WORKERS_MAX
+from app.e4_monitoring.hub import WATCHDOG_SILENT_S
 from app.e4_monitoring.joblog import KINDS, LANGUAGES
 from app.main import WEB, create_app
 
@@ -30,7 +32,7 @@ PINNED: Final = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
 # The slice's files, part by part (D-225): A's base and login, B's playground, C's monitor
 SLICE: Final = ("index.html", "css/app.css", "js/api.js", "js/live.js", "js/dom.js", "js/page.js", "js/login.js",
                  "playground.html", "js/playground.js", "system.html", "js/system.js", "js/words.js", "js/table.js",
-                 "jobs.html", "js/jobs.js", "job.html", "js/job.js", "admin.html", "js/admin.js", "js/board.js")
+                 "jobs.html", "js/jobs.js", "job.html", "js/job.js", "admin.html", "js/admin.js", "js/board.js", "js/alerts.js")
 # Section 18's names (D-293, D-328)
 PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html", "jobs.html", "job.html", "admin.html"})
 # Sinks that parse markup or run text as code (C-5a's innerHTML check, D-292); a comment naming one fails too
@@ -53,6 +55,7 @@ PAGE_LITERAL: Final = re.compile(r"['\"`]/?([A-Za-z0-9_-]+\.html)\b")
 # The server's numbers a script holds a copy of, since no route serves them
 COPIED: Final = {("board.js", "JOBS_PAGE"): JOBS_PAGE, ("jobs.js", "JOBS_PAGE"): JOBS_PAGE,
                  ("board.js", "WORKERS_MAX"): WORKERS_MAX,
+                 ("alerts.js", "SILENT_S"): int(WATCHDOG_SILENT_S), ("alerts.js", "KEPT_S"): int(KEPT_S),
                  ("playground.js", "SOURCE_MAX_BYTES"): Config.source_max_bytes,
                  ("playground.js", "STDIN_MAX_BYTES"): Config.stdin_max_bytes}
 
@@ -255,11 +258,13 @@ def test_a_long_queue_leaves_the_running_list_in_its_place():
     assert [row.endswith("fr") for row in rows] == [False, False, True], rows
 
 
-def test_the_consoles_queue_is_its_last_row():
-    """Catches a long queue that pushes the running jobs or the workers down the console (C-3, as D-312's above)."""
+def test_the_consoles_queue_pushes_only_the_events_down():
+    """Catches a long queue that pushes the running jobs or the workers down the console (C-3, as D-312's above). The
+    alerts stand first and the events, at most 50, last (C-1c)."""
     areas = re.findall(r"\.console \{[^{}]*?grid-template-areas: ([^;]*);", stylesheet())
-    assert areas == ['"capacity" "admission" "running" "workers" "queue"',
-                     '"capacity capacity" "admission admission" "running workers" "queue queue"']
+    assert areas == ['"alerts" "capacity" "admission" "running" "workers" "queue" "events"',
+                     '"alerts alerts" "capacity capacity" "admission admission" "running workers" "queue queue" '
+                     '"events events"']
 
 
 def phone() -> dict[str, dict[str, str]]:

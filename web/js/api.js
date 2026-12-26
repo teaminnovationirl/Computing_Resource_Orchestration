@@ -9,6 +9,7 @@ export const runtime = {
   setInterval: (fn, ms) => globalThis.setInterval(fn, ms),
   clearInterval: (id) => globalThis.clearInterval(id),
   now: () => Date.now(),
+  steady: () => performance.now(),  // for measuring: nobody can set it, and it counts from a time of its own
   random: () => Math.random(),
 };
 

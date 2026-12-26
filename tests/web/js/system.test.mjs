@@ -580,3 +580,12 @@ test('the job in doubt leaves with the event that settles it; a reconnect reads 
   assert.equal(env.count('GET /api/admin/status'), before + 1);
   assert.match(byId('admission-state').textContent, /Paused: restarted/);
 });
+
+test('Resume is for administrators only, on the monitor as on the console', async () => {
+  for (const role of ['student', 'faculty', 'administrator']) {
+    const env = await monitor(role);
+    env.admission(T(3), { paused: true, reason: 'sandbox failing' });
+    assert.match(byId('admission-state').textContent, /Paused: sandbox failing/, role);
+    assert.equal(byId('resume') === null, role !== 'administrator', role);
+  }
+});

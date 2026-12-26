@@ -91,3 +91,22 @@ Rulings:
 
 - Every test file of steps 1 to 4 and of the Resume button once more, on 06fb60e, in three parts: tests/common, seven files of E2, test_startup and test_resume 464 passed, 1 skipped (POSIX only); test_alerts, the five hub files, test_api_reads, test_api_errors, test_roles and test_uploads 200 passed; test_supervisor, test_breaker, test_dispatch, test_sweep, test_recovery and test_reconcile 139 passed. ruff 0 and pyright 0 on the whole project. No test database was left behind.
 - Not run: the full suite, the pages' tests and the tests marked docker. The planted bugs (1 to 26 and the two of amendment 1) and the reviews are steps 7 to 9.
+
+## Step 5: the console (2026-12-26)
+
+- D-364 accepted by the owner. web/js/alerts.js (alertsPart, eventsPart); board.js (the status read at each refresh of the console, Resume beside the reason); live.js (serverNow(), notAfter()); api.js (runtime.steady); words.js (minutes()); app.css.
+- New tests: alerts.test.mjs 26 (36 to 42 of the plan), admin.test.mjs 6 (Resume 5, Apply's answer against an older status read), system.test.mjs 1 (who has Resume); two more rows of the numbers a script copies. Seen failing first: 35 of 240 Node tests, and both rows.
+- Adapted as the plan says: 4 reads a poll instead of 3; Alerts first and Events last in the console's order, in admin.test.mjs and in test_pages.py's grid areas. Two of my new tests were wrong before they passed: a page cannot be 3 s behind at its hello, and a link that is hidden and has no address is none.
+- Runs: Node 240 of 240 (before: 207); pytest tests/web 42 passed; ruff 0.
+- Seen in Edge against a made-up server, 1,366 px and 360 px: no alert, 5 alerts, 40 at once, the pause with its refusal; nothing wider than the screen, no script error.
+
+Rulings:
+- The numbers and the address stand below "What to do", not above it as the plan's sketch has them: three alerts' words say "the address below" and "the line below".
+- Of the alerts that no longer hold, five are shown and a button shows the others, so that a bad day never pushes the capacity bars off the screen for 24 hours. Those that hold are always all shown.
+- "No alerts since the server started" becomes "No alerts in the last 24 hours" once the server has run that long, because older ones have left the list.
+- While reads come, the age is what the last one said; it counts up only once a read failed, or 7 s after the last one. The plan's failed() alone would miss a PC that is gone, whose reads never end.
+- serverNow() has one more bound than the plan: the status read's own time (notAfter). The promptest message alone keeps a step back of the server's clock that is smaller than the gap between two messages, and the drift between two PCs' clocks, seconds a day, would mark every event late on a console that stays open.
+- The list of alerts is not among the events: its `at` is when the list was read, not when something happened.
+- The console reads the status at every refresh, so at most once per 1.1 s while events come, not only once per 5 s as the plan's cost says; one GET beside the three it already sends.
+- Resume shows on the system monitor too, for administrators, as the policy switch beside it does.
+- An answer to Apply makes a status that was asked for before it too old to be drawn: with a read every 5 s the old policy could have come back for a moment.

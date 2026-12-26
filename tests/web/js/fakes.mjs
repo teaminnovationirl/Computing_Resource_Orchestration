@@ -549,6 +549,8 @@ export const flush = async () => {
   for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
+const STEADY_FROM = 777_000;  // the steady clock counts from a time of its own: only differences mean anything
+
 export class FakeClock {
   constructor() {
     this.t = 0;
@@ -559,7 +561,9 @@ export class FakeClock {
     this.setInterval = (fn, ms = 0) => this.#add(fn, ms, Math.max(1, ms));
     this.clearTimeout = (id) => this.timers.delete(id);
     this.clearInterval = (id) => this.timers.delete(id);
-    this.now = () => this.t;
+    this.step = 0;  // how far somebody has set this computer's clock since the page opened; the steady one never moves
+    this.now = () => this.t + this.step;
+    this.steady = () => this.t + STEADY_FROM;
   }
 
   #add(fn, ms, every) {
@@ -625,7 +629,7 @@ export function install({ path = '/', protocol = 'http:', token = null, random =
   URL.revokeObjectURL = (url) => document.files.delete(url);
   Object.assign(runtime, {
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval,
-    clearInterval: clock.clearInterval, now: clock.now, random: () => dice(),
+    clearInterval: clock.clearInterval, now: clock.now, steady: clock.steady, random: () => dice(),
   });
   if (token !== null) keepToken(token);
   return {
