@@ -778,6 +778,16 @@ def test_what_ended_between_two_looks_still_counts(clock: Stepping, kind: str):
     assert [second for second, one in found_in(World(clock), scenario, 30) if one.kind == kind] == list(range(3, 13))
 
 
+def test_e2s_lock_is_judged_by_its_own_age(clock: Stepping):
+    """Catches the age of the last cycle read for the lock's (planted bug 7). Right after a start or a wake-up what the
+    lock remembers does not count yet, so only its own age tells of a hold that goes on; and a cycle that ended long ago,
+    as in a pause, is no hold."""
+    held = found_in(World(clock), lambda w, t: w.e2(lock_held_s=float(t)), 10, since=clock.monotonic())
+    assert [second for second, one in held if one.kind == "e2_lock_held"] == [6, 7, 8, 9, 10]
+    old = found_in(World(clock), lambda w, t: w.e2(last_cycle_s=60.0 + t), 10)
+    assert [one.kind for _, one in old] == []
+
+
 def test_the_disk_is_low_until_it_has_clearly_more(clock: Stepping):
     """Catches an alert that comes and goes with every file: it begins under 15% and 20 GiB and ends at 16% or 22."""
     world, free = World(clock), [15.0, 14.9, 15.9, 16.0, 15.0, 14.9, 15.9]

@@ -110,3 +110,26 @@ Rulings:
 - The console reads the status at every refresh, so at most once per 1.1 s while events come, not only once per 5 s as the plan's cost says; one GET beside the three it already sends.
 - Resume shows on the system monitor too, for administrators, as the policy switch beside it does.
 - An answer to Apply makes a status that was asked for before it too old to be drawn: with a read every 5 s the old policy could have come back for a moment.
+
+## Step 6: the whole server (2026-12-26)
+
+- New tests: test_watchdog_system.py 3 (43 to 45 of the plan); Page in tests/system/support.py keeps the lists of alerts it gets. 3 passed in 22 s. They passed at once, since steps 1 to 4 had built what they test; each was then seen failing on a planted bug of its own (S1 to S3 below).
+- Measured on a throwaway container of the image already here, fsync and synchronous_commit on, FakeRunner, the pages' requests from a process of their own:
+
+| What | Measured | Limit | Margin | The table's |
+| --- | --- | --- | --- | --- |
+| A cycle that starts 14 jobs, E2's lock held | 0.92 to 0.95 s; 1.13 s during 300 Submits | 5 s | 3.9 s | 4 s |
+| The longest wait for the lock: 8 submits in line behind that cycle | 0.36 to 0.38 s; 1.38 s during 300 Submits | 2 s | 0.6 s | 0.7 s |
+| 300 Submits at once, retried as the page does: all 16 places for uploads taken at every look | 0.4 s | 15 s | 14.6 s | 10 s |
+| The same: all 40 request threads busy and others waiting | 1.2 s | 15 s | 13.8 s | 10 s |
+| 300 pages at once, 4 reads each | 2.0 s, the last page served after 6 s | 15 s | 13 s | 10 s |
+
+- No alert came in any of them, and no margin is under half of the table's, so no number changes.
+- A database restart with 40 jobs running and waiting, 15 s without a database: e2_lock_held alone ("for 6 s"), over 26 s after the database was back; five pages loaded meanwhile waited 20 s and got their answers; all 40 jobs ended released.
+- For later slices: of 300 Submits sent in the same instant 69 were accepted within the page's 3 retries, the others got 503 "the server is busy" four times (8 waiters for E2's lock, 16 places for uploads, every client retrying in the same half second). It was so before this slice (D-209); a note for C-5a and X-4+6.
+
+## Step 7: planted bugs (2026-12-26)
+
+- Each against only the file that should catch it, then restored (git status clean after each run): 1 to 20 of the plan (8, 12 and 19 in both places the plan names), the two of amendment 1, S1 to S3 for the system tests, 21 to 26 and seven more for the pages (no bound from the status read, an older list that wins, no "paused" in the title, Resume silent while it checks, a refusal swallowed, two presses that ask twice, Resume for faculty). 41 runs, all caught in the end.
+- 7 (the lock check reads the cycle's age) was not caught at first: the row of the table sets the lock's age and what the lock remembers together. New test test_e2s_lock_is_judged_by_its_own_age catches it.
+- 13 (the hub's check not switched off at a stop) ran first against the wrong file; test_alerts.py catches it.
