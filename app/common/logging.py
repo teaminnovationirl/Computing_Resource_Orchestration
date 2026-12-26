@@ -31,17 +31,23 @@ LIBRARY: Final = logging.getLogger("psycopg")
 # uvicorn's own lines (its start and stop, a failed startup's traceback, a request the app failed); uvicorn logs
 # them only to its stderr otherwise (E47-SF-1). Its access log stays off (edge.py).
 UVICORN: Final = logging.getLogger("uvicorn.error")
-ROUTED: Final = (LOGGER, LIBRARY, UVICORN)
+# asyncio's lines at WARNING and above: an exception in a callback of the edge (app/edge.py) above all, which reaches no
+# caller. Each fault is written at most once in PEER_WARNING_S, since a client may be able to repeat it (Faults).
+ASYNCIO: Final = logging.getLogger("asyncio")
+ROUTED: Final = (LOGGER, LIBRARY, UVICORN, ASYNCIO)
 # server.log rotates (Q1-05, D-184): at most LOG_BACKUPS old files of LOG_MAX_BYTES each beside it (proposals).
 LOG_MAX_BYTES: Final = 50 * 1024 * 1024
 LOG_BACKUPS: Final = 5
-# uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3): its INFO line for each WebSocket
-# handshake (the peer's address, path and query, up to 8 KiB) is dropped, as the hub keeps its own per-socket lines at
-# DEBUG (D-119); each of its WARNING messages (a malformed request, an unsupported upgrade) is written at most once in
-# PEER_WARNING_S, with the number held back since (a proposal; C-1a's edge_summary will count them). Its lifecycle
-# lines and ERRORs pass.
-_HANDSHAKE: Final = '%s - "WebSocket '
+# uvicorn's lines that any peer can cause at will (C-1b's security review, finding 3), and those of the websockets library,
+# which writes to the same logger: their INFO lines for each WebSocket handshake (uvicorn's with the peer's address, path
+# and query, up to 8 KiB) are dropped, as the hub keeps its own per-socket lines at DEBUG (D-119); each WARNING message (a
+# malformed request, an unsupported upgrade) is written at most once in PEER_WARNING_S, with the number held back since (a
+# proposal). So is each fault, a line with a traceback, of uvicorn, of asyncio and of the API (api_failed): a request that
+# meets one can be sent again and again (C-1a's review 2, finding 1). uvicorn's lifecycle lines and other ERRORs pass.
+_HANDSHAKE: Final = ('%s - "WebSocket ', "connection open", "connection closed", "connection rejected",
+                     "HTTP response sent")
 PEER_WARNING_S: Final = 60.0
+KINDS_MAX: Final = 256
 _STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
 
 
@@ -96,32 +102,74 @@ class _PrivateLog(RotatingFileHandler):
         return open(os.open(self.baseFilename, flags, 0o600), "a", encoding=self.encoding, errors=self.errors)
 
 
-class PeerLines(logging.Filter):
-    """uvicorn.error's filter: the per-handshake INFO lines dropped, each WARNING message written at most once in
-    PEER_WARNING_S on clock (the next one written carries held_back, the number dropped since). Keyed by the message's
-    format string, of which uvicorn has a handful, so the table stays small."""
+class Repeats(logging.Filter):
+    """Lines that a peer can repeat, each kind written at most once in PEER_WARNING_S on clock; the next one written
+    carries held_back, the number dropped since. A subclass's kind() names the kind of a record, None for one that always
+    passes."""
 
     def __init__(self, clock: Clock) -> None:
         super().__init__()
         self._clock = clock
         self._lock = threading.Lock()
-        self._written: dict[str, tuple[float, int]] = {}  # message -> (when last written, how many held back since)
+        self._written: dict[str, tuple[float, int]] = {}  # kind -> (when last written, how many held back since)
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        raise NotImplementedError
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno == logging.INFO and str(record.msg).startswith(_HANDSHAKE):
-            return False
-        if record.levelno != logging.WARNING:
+        key, now = self.kind(record), self._clock.monotonic()
+        if key is None:
             return True
-        key, now = str(record.msg), self._clock.monotonic()
         with self._lock:
+            if len(self._written) >= KINDS_MAX and key not in self._written:
+                self._written.clear()
             last = self._written.get(key)
             if last is not None and now - last[0] < PEER_WARNING_S:
                 self._written[key] = (last[0], last[1] + 1)
                 return False
             self._written[key] = (now, 0)
         if last is not None and last[1]:
-            record.__dict__["fields"] = {"held_back": last[1]}
+            record.__dict__["fields"] = {**getattr(record, "fields", {}), "held_back": last[1]}
         return True
+
+
+def _fault(record: logging.LogRecord) -> str | None:
+    """The exception's type and the line that raised it; None for a record without one."""
+    step = record.exc_info[2] if record.exc_info else None
+    if record.exc_info is None or step is None:
+        return None
+    while step.tb_next is not None:
+        step = step.tb_next
+    return f"{record.exc_info[0]} {step.tb_frame.f_code.co_filename}:{step.tb_lineno}"
+
+
+class PeerLines(Repeats):
+    """uvicorn.error's filter: the per-handshake INFO lines dropped, and a kind is the format string of a WARNING, of which
+    uvicorn has a handful, or a fault."""
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        return str(record.msg) if record.levelno == logging.WARNING else _fault(record)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno == logging.INFO and str(record.msg).startswith(_HANDSHAKE):
+            return False
+        return super().filter(record)
+
+
+class Faults(Repeats):
+    """asyncio's filter. Its messages come formatted, with the addresses of objects in them, so a kind is a fault, or the
+    message's first words where there is none."""
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        return _fault(record) or str(record.msg)[:30]
+
+
+class FailedRequests(Repeats):
+    """The filter of the application's own logger: api_failed alone, by its fault. Everything else passes, a job's
+    failures and the alerts above all."""
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        return _fault(record) if record.msg == "api_failed" else None
 
 
 def to_stderr() -> None:
@@ -148,10 +196,11 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         for old in logger.handlers[:]:
             logger.removeHandler(old)
             old.close()
-    for old_filter in UVICORN.filters[:]:
-        if isinstance(old_filter, PeerLines):
-            UVICORN.removeFilter(old_filter)
-    UVICORN.addFilter(PeerLines(clock if clock is not None else RealClock()))
+    for logger, repeats in ((UVICORN, PeerLines), (ASYNCIO, Faults), (LOGGER, FailedRequests)):
+        for old_filter in logger.filters[:]:
+            if isinstance(old_filter, Repeats):
+                logger.removeFilter(old_filter)
+        logger.addFilter(repeats(clock if clock is not None else RealClock()))
     formatter = _JsonLines()
     file = _PrivateLog(log_dir / "server.log", maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
     for handler in (logging.StreamHandler(sys.stdout), file):
@@ -160,6 +209,7 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
             logger.addHandler(handler)
     for logger in (LOGGER, UVICORN):
         logger.setLevel(logging.INFO)
-    LIBRARY.setLevel(logging.WARNING)  # the pool's INFO line for every connection it hands out stays out
+    for logger in (LIBRARY, ASYNCIO):  # the pool's INFO line for every connection it hands out stays out
+        logger.setLevel(logging.WARNING)
     for logger in ROUTED:
         logger.propagate = False

@@ -33,7 +33,7 @@ from tests.system.support import (SLEEP_C, STUDENT, STUDENT_PASSWORD, Served, St
 
 pytestmark = pytest.mark.system
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
-STARTED = ["data_dir", "data_dir_lock", "logging", "open_files", "pool", "schema", "instance_lock", "runner", "liveness",
+STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool", "schema", "instance_lock", "runner", "liveness",
            "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops"]
 # On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
 STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
@@ -104,6 +104,19 @@ def test_a_database_url_that_does_not_parse_is_never_printed(serve: Serve, sysdb
     assert SECRET not in server_log(data_dir).read_text(encoding="utf-8") + printed.out + printed.err + caplog.text
     assert undone(data_dir) == ["data_dir_lock"]
     settled_invariants(sysdb.app_url)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows needs one version of Python")
+def test_another_python_on_windows_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path,
+                                              monkeypatch: pytest.MonkeyPatch):
+    """D-347: refused before the port is bound (StartFailed's check), with one line that names the version it needs."""
+    monkeypatch.setattr(main_module, "PYTHON_ON_WINDOWS", (3, 99))
+    with pytest.raises(StartFailed):
+        serve()
+    [refused] = logged(server_log(data_dir), "python_refused")
+    assert (refused["level"], refused["step"]) == ("ERROR", "python")
+    assert "3.99" in refused["reason"]
+    assert undone(data_dir) == ["data_dir_lock"]
 
 
 def test_a_missing_table_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path):

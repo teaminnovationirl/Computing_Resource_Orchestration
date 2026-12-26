@@ -44,7 +44,7 @@ from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
-                                       disk_error, read_upload)
+                                       disk_error, is_upload, length_of, read_upload)
 
 INTERNAL: Final = "internal error"
 NOT_READ: Final = "the request could not be read"
@@ -67,7 +67,7 @@ CSP: Final = ("default-src 'self'; script-src 'self'; object-src 'none'; base-ur
 SECURITY_HEADERS: Final = (("content-security-policy", CSP), ("x-content-type-options", "nosniff"),
                            ("referrer-policy", "no-referrer"))
 # A query string's bytes, checked before anything parses it: the job log's longest is about 250, and each unknown name
-# costs an error object on the event loop, 16,000 of them in the 64 KiB uvicorn lets through (D-342; a proposal)
+# costs an error object on the event loop, 16,000 of them in the 64 KiB uvicorn lets through (D-342, D-344)
 QUERY_MAX: Final = 1024
 QUERY_TOO_LONG: Final = "the address is too long"
 # Every /api answer is never stored by a browser or a proxy: lab PCs are shared (security review of E4-3; proposal)
@@ -256,8 +256,7 @@ class EdgeMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        upload = scope["method"] == "POST" and scope["path"] == "/api/jobs"
-        cap = self.upload_cap if upload else JSON_BODY_MAX
+        cap = self.upload_cap if is_upload(scope) else JSON_BODY_MAX
         no_store = scope["path"].startswith("/api/")
         seen = 0
         # Set once the counted body passes the cap: whatever the app answers then closes the connection, or uvicorn's
@@ -298,7 +297,7 @@ class EdgeMiddleware:
 def _content_length(scope: Scope) -> int | None:
     for name, value in scope.get("headers", []):
         if name.lower() == b"content-length":
-            return int(value) if value.isdigit() else None
+            return length_of(value.decode("ascii")) if value.isdigit() else None
     return None
 
 

@@ -3,6 +3,7 @@ The options as uvicorn loads them, then the ones the edge relies on, on the real
 trusted (the login throttle and the hub count by the TCP peer), and no Server header names the software."""
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Iterator
 
@@ -13,10 +14,9 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
-from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
-from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 
-from app.edge import uvicorn_config
+import app.edge
+from app.edge import CappedHttp, CappedWebSockets, uvicorn_config
 from tests.system.support import wait_for
 
 
@@ -40,7 +40,7 @@ def peer_url() -> Iterator[str]:
 
 def test_the_options_as_uvicorn_loads_them():
     """Catches a changed option: the standard library's event loop (on Linux "auto" is uvloop, which no test here
-    runs), uvicorn's protocol classes named (C-1a swaps its own in), no forwarded headers, the 8 KiB frame cap without
+    runs), the edge's two protocol classes and, on Windows, its loop, no forwarded headers, the 8 KiB frame cap without
     compression, the lifespan on, logging left to the app, no access log and no Server header, keepalive 5 s, pings
     every 20 s and 10 s of grace at a stop."""
     config = uvicorn_config(Starlette(), host="127.0.0.1", port=0)
@@ -50,11 +50,14 @@ def test_the_options_as_uvicorn_loads_them():
     assert factory is not None
     loop = factory()
     try:
-        assert type(loop).__module__.partition(".")[0] == "asyncio", type(loop)
+        if sys.platform == "win32":
+            assert type(loop) is app.edge.AcceptLoop
+        else:
+            assert type(loop).__module__.partition(".")[0] == "asyncio", type(loop)
     finally:
         loop.close()
-    assert config.http_protocol_class is HttpToolsProtocol
-    assert config.ws_protocol_class is WebSocketsSansIOProtocol
+    assert config.http_protocol_class is CappedHttp
+    assert config.ws_protocol_class is CappedWebSockets
     assert (config.proxy_headers, config.ws_max_size, config.ws_per_message_deflate) == (False, 8192, False)
     assert (config.lifespan, config.log_config, config.access_log, config.server_header) == ("on", None, False, False)
     assert (config.timeout_keep_alive, config.ws_ping_interval, config.ws_ping_timeout) == (5, 20.0, 20.0)

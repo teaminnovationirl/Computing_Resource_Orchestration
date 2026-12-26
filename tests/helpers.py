@@ -28,7 +28,7 @@ from psycopg import errors
 
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
-from app.common.logging import LIBRARY, ROUTED, PeerLines
+from app.common.logging import LIBRARY, ROUTED, Repeats
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
@@ -322,7 +322,7 @@ def reset_logging() -> None:
         for handler in logger.handlers[:]:
             logger.removeHandler(handler)
             handler.close()
-        for peer_filter in [entry for entry in logger.filters if isinstance(entry, PeerLines)]:
+        for peer_filter in [entry for entry in logger.filters if isinstance(entry, Repeats)]:
             logger.removeFilter(peer_filter)
         logger.propagate = True
         logger.setLevel(logging.WARNING if logger is LIBRARY else logging.NOTSET)

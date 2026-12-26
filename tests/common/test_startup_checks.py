@@ -23,8 +23,10 @@ from app.e1_execution.fake_runner import FakeRunner
 from app.e1_execution.launcher import SubprocessLauncher, ThreadLauncher
 from app.e1_execution.sandbox import SandboxError
 from app.common.clock import Clock, RealClock
+from app.edge import LIMITS
 from app.main import (FOLDERS, NOFILE_NEEDED, STATIC_PATH_MAX, TABLES, DataDirLock, StartRefused, _sandbox, _Seams,
-                      _Steps, _stop, check_data_dir, check_dsn, create_app, folder_refusal, main, raise_open_files)
+                      _Steps, _stop, check_data_dir, check_dsn, check_python, create_app, folder_refusal, main,
+                      raise_open_files)
 from tests.helpers import ROOT, logged
 
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
@@ -111,6 +113,11 @@ def test_a_low_hard_limit_and_a_refused_raise_are_warned(json_log: Path):
     assert {line["needed"] for line in logged(json_log, "open_files_low")} == {NOFILE_NEEDED}
 
 
+def test_the_open_files_the_server_needs_follow_the_edges_caps():
+    """Catches a cap on connections raised without the limit that carries it: past it, accepts fail."""
+    assert NOFILE_NEEDED == LIMITS.connections_max + LIMITS.refusals_max + 1056 == 5120
+
+
 def test_an_infinite_hard_limit_raises_the_soft_one_to_what_is_needed(json_log: Path):
     limits = FakeLimits(256, -1)
     assert raise_open_files(limits) == NOFILE_NEEDED
@@ -127,6 +134,22 @@ def test_a_database_url_that_does_not_parse_is_refused_by_name(url: str):
         check_dsn(url)
     assert refused.value.reason == "DATABASE_URL does not parse"
     assert SECRET not in "".join(traceback.format_exception(refused.value))
+
+
+@pytest.mark.parametrize(("platform", "version", "refused"), [
+    ("win32", (3, 12), True), ("win32", (3, 14), True), ("win32", (3, 13), False),
+    ("linux", (3, 11), False), ("linux", (3, 14), False)])
+def test_windows_takes_only_the_python_the_edge_was_checked_with(platform: str, version: tuple[int, int], refused: bool):
+    """Catches a server that starts on Windows with a Python whose asyncio the edge's accept loop was never tried on (D-347):
+    what fails then is every connection, or the stop. Linux keeps asyncio's own loop."""
+    if not refused:
+        check_python(platform, version)
+        return
+    with pytest.raises(StartRefused) as raised:
+        check_python(platform, version)
+    assert raised.value.event == "python_refused"
+    assert "3.13" in raised.value.reason and "%d.%d" % version in raised.value.reason
+    assert "\n" not in raised.value.reason
 
 
 def test_a_bad_setting_exits_2_naming_it(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):

@@ -269,8 +269,9 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
-- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-4, E2-8, E4-8, the rest of C-5a,
-  C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2; X-4+6 and Q-3 last. (owner decision)
+- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-3b (since 2026-12-25, D-345),
+  E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2;
+  X-4+6 and Q-3 last. (owner decision)
 - I-1 comes after C-2 and before N-1 (D-336), and E2-8 also builds the playground memory of D-335. (proposal)
 - The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
   colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
@@ -1252,6 +1253,10 @@ failure.
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
 | Run and Submit requests | 1 per 2 s a student (staff exempt), a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits and for students only (D-226); the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
+| Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351); proposal (D-353) |
+| A request's head and body | a head of 16 KiB in 10 s; a JSON body in 10 s, an upload's in 130 s; one request at a time, no trailers | one parse of 16 KiB | deadlines and caps before more is parsed | C-1a | owner decision (D-346) |
+| Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB and one answer | the longest paused is cut | C-1a | owner decision (D-346); proposal (what counts, D-352) |
+| A live socket's frames | 100 a second, 16 messages waiting, 256 KiB unread | 128 KiB queued a socket | slices of 4 KiB; 1008 or a cut past a limit | C-1a | owner decision (D-346, D-350) |
 | Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
 | Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |
 | Roster, problems, tags | 500 students, 20 problems, 8 tags of 24 characters | 528 rows | CHECKs and the writing code | E2-8, X-3 | proposal |

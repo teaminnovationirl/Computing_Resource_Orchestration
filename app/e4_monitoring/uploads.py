@@ -31,6 +31,7 @@ from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
+from starlette.types import Scope
 
 from app.common.clock import Clock, RealClock
 from app.common.errors import ApiError
@@ -69,6 +70,12 @@ IN_FLIGHT: Final = 2                  # 2 at once (section 19, D-226)
 RATE_KEYS_MAX: Final = 10_000
 RATE_SWEEP_S: Final = 60.0            # how often the buckets that are full again are forgotten
 RATE_LIMITED: Final = "too many requests: wait and try again"
+
+
+def is_upload(scope: Scope) -> bool:
+    """Whether an HTTP request is POST /api/jobs, the one route that takes files: the edge middleware gives its body
+    the largest upload's cap (api.py), and the edge its long deadline (app/edge.py)."""
+    return scope["method"] == "POST" and scope["path"] == "/api/jobs"
 
 
 @dataclass(frozen=True)
@@ -258,6 +265,12 @@ async def _receive_within(receive: Callable[[], Any], seconds: float) -> Mutable
         return await receive()
 
 
+def length_of(digits: str) -> int:
+    """A Content-Length's digits as a number, however many there are: int() raises past 4,300, and 5,000 zeros are as good
+    as one. Of more than 20 others the first 20 will do: they are past every cap."""
+    return int(digits.lstrip("0")[:20] or "0")
+
+
 def read_upload(request: Request, spool: Spool, *, input_names: tuple[str, ...], body_cap: int, upload_s: float,
                 decide: Callable[[dict[str, str]], Caps]) -> Upload:
     """The request's multipart body: text fields kept, file parts spooled (see the module's docstring). ApiError:
@@ -275,7 +288,7 @@ def read_upload(request: Request, spool: Spool, *, input_names: tuple[str, ...],
     length = request.headers.get("content-length")
     if length is not None and not (length.isascii() and length.isdigit()):
         raise ApiError(400, NOT_PARSED)
-    declared = None if length is None else int(length)
+    declared = None if length is None else length_of(length)
     if declared is not None and declared > body_cap:
         raise ApiError(413, TOO_LARGE)
     upload = Upload()

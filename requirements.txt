@@ -1,6 +1,8 @@
 # Pinned from pip freeze on Python 3.13.5; re-check on the VM (D-36).
 fastapi==0.164.0
-uvicorn[standard]==0.54.0      # includes the websockets package used by bench/
+uvicorn[standard]==0.54.0      # with the two below: app/edge.py relies on their insides, and test_edge.py's
+websockets==17.4               # test_the_versions_the_edge_was_checked_with says what to do before one changes
+httptools==0.9.0
 psycopg[binary,pool]==3.3.9
 psycopg-pool==3.3.3            # the pool extra does not pin it
 pydantic==2.14.3

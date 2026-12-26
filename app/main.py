@@ -5,7 +5,7 @@ starts the engines in plan 12.1's order and stops them in reverse, and main() ru
 
 uvicorn binds the port only once the lifespan's startup has ended, so no request arrives before E4's reconciliation
 (FR-14) and E2's rebuild; a startup that fails undoes the steps it did and uvicorn exits with code 3 without ever
-binding. Until C-1a the edge has no bounds on slow connections, and until C-1c no watchdog watches the loops (D-253).
+binding. app/edge.py bounds every connection (C-1a). Until C-1c no watchdog watches the loops (D-253).
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ from app.e4_monitoring.api import install as install_api
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import E4Service, Liveness, LivenessSweep, Pool, open_liveness_pool
 from app.e4_monitoring.recovery import GRACE_S, Recovery, RecoveryPass, reconcile
-from app.edge import uvicorn_config
+from app.edge import LIMITS, PYTHON_ON_WINDOWS, uvicorn_config
 
 if sys.platform == "win32":
     import msvcrt
@@ -85,9 +85,9 @@ INSTANCE_LOCK_KEY: Final = 0x43524F5359533031
 # liveness pool keeps its own (decision 7).
 MAIN_POOL_OPTIONS: Final = ("-c idle_in_transaction_session_timeout=30s -c statement_timeout=30s "
                             "-c lock_timeout=5s")
-# Open files the server may need (a proposal): C-1a's 3,000 connections, the pools' 43 and room for files, pipes and
-# workers. C-1a derives it from CONNECTIONS_MAX.
-NOFILE_NEEDED: Final = 4096
+# Open files the server may need: the edge's connections, those it is refusing, and 1,056 for the pools' 43, files, pipes
+# and workers (C-1a).
+NOFILE_NEEDED: Final = LIMITS.connections_max + LIMITS.refusals_max + 1056
 # Each step of the stop is bounded, in real seconds (plan 12.1's order; proposals).
 ADMISSION_STOP_S: Final = 5.0
 SWEEP_STOP_S: Final = 5.0
@@ -228,6 +228,14 @@ def _rlimits() -> Rlimits | None:
         return cast(Rlimits, importlib.import_module("resource"))
     except ImportError:
         return None
+
+
+def check_python(platform: str, version: tuple[int, int]) -> None:
+    """On Windows the edge accepts connections with parts of asyncio that belong to one version of Python (edge.AcceptLoop):
+    with any other the server does not start (D-347). On Linux it uses asyncio's own loop."""
+    if platform == "win32" and version != PYTHON_ON_WINDOWS:
+        raise StartRefused("python_refused", "on Windows the server needs Python %d.%d, and this is Python %d.%d: make "
+                                             ".venv again with that version" % (*PYTHON_ON_WINDOWS, *version))
 
 
 def check_dsn(url: str) -> None:
@@ -413,6 +421,8 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             log.info("data_dir", path=str(cfg.data_dir.resolve()))
             if owner is None:
                 log.info("data_dir_owner_unchecked", reason="Windows: who may write DATA_DIR is NTFS's to decide")
+        with steps.step("python"):
+            check_python(sys.platform, sys.version_info[:2])
         with steps.step("open_files"):
             limits = _rlimits()
             if limits is not None:
