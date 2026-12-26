@@ -25,6 +25,7 @@ from typing import Any, Final, Protocol
 import httpx
 import psycopg
 import uvicorn
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from websockets.sync.client import ClientConnection, connect
 
 from app.common.db import close_pool, init_pool, tx
@@ -226,6 +227,49 @@ class Peer:
 def handshake(path: str = "/ws", more: bytes = b"", body: bytes = b"") -> bytes:
     return (b"GET %s HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
             b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n%s\r\n%s" % (path.encode(), more, body))
+
+
+class Relay:
+    """Stands between a server and its database on a loopback port of its own. mute() makes the connections open now go
+    silent, as a network that fails: nothing passes and neither side learns of it. Later connections pass."""
+
+    def __init__(self, url: str) -> None:
+        there = conninfo_to_dict(url)
+        self._database = (str(there["host"]), int(there["port"] or 5432))
+        self._server = socket.create_server((HOST, 0))
+        self._pairs: list[tuple[socket.socket, socket.socket]] = []
+        self._muted: set[socket.socket] = set()
+        self.url = make_conninfo(url, host=HOST, port=self._server.getsockname()[1])
+        threading.Thread(target=self._accept, name="relay", daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                near, _ = self._server.accept()
+            except OSError:
+                return  # close()
+            far = socket.create_connection(self._database)
+            self._pairs.append((near, far))
+            for source, to in ((near, far), (far, near)):
+                threading.Thread(target=self._pass_on, args=(source, to), name="relay", daemon=True).start()
+
+    def _pass_on(self, source: socket.socket, to: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                if source not in self._muted:
+                    to.sendall(data)
+            if source not in self._muted:
+                to.shutdown(socket.SHUT_WR)
+        except OSError:
+            return  # one side is gone
+
+    def mute(self) -> None:
+        self._muted.update(one for pair in self._pairs for one in pair)
+
+    def close(self) -> None:
+        self._server.close()
+        for one in [one for pair in self._pairs for one in pair]:
+            one.close()
 
 
 @contextmanager

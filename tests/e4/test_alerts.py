@@ -262,6 +262,7 @@ def test_every_kind_that_the_server_raises_has_words_without_dashes():
         raised |= _raised_in(ast.parse(path.read_text(encoding="utf-8"), str(path)))
     assert raised >= RAISED, f"the walk no longer finds {sorted(RAISED - raised)}"
     assert raised <= WORDS.keys(), f"no words for {sorted(raised - WORDS.keys())}"
+    assert WORDS.keys() - raised == {"requests_refused"}, "words for a kind that nothing raises"  # C-1d raises that one
     for kind, words in {**WORDS, "": GENERAL}.items():
         for text in (words.what, words.do):
             assert text.endswith(".") and text.isascii() and " - " not in text and "--" not in text, (kind, text)

@@ -34,7 +34,7 @@ from app.common.db import Tx, assert_outside_tx, retrying, tx
 from app.common.errors import ApiError, IllegalTransition, NotFound
 from app.common.logging import log
 from app.common.ports import engines
-from app.common.types import (AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
+from app.common.types import (LOCK_RECENT_S, AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
                               SubmitRequest, SubmitResult, User, Vector)
 from app.config import Config
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
@@ -59,11 +59,10 @@ RETRY_AFTER_S: Final = 2
 # More submits than this already waiting for E2's lock answer 503 at once (security review of E2-7, a proposal): the
 # 3 s bound limits how long a request thread waits, this how many of the server's 40 wait at once.
 SUBMIT_WAITERS_MAX: Final = 8
-# What E2's lock remembers for the watchdog (C-1c, proposals): the holds and waits longer than this, this many of each,
-# and how far back admission_state() looks. A look comes once a second.
+# What E2's lock remembers for the watchdog (C-1c, proposals): the holds and waits longer than this, this many of each.
+# admission_state() looks LOCK_RECENT_S back; a look comes once a second.
 LOCK_LONG_S: Final = 1.0
 LOCK_KEPT: Final = 64
-LOCK_RECENT_S: Final = 10.0
 STAFF: Final = ("faculty", "administrator")  # not limited (section 15); every other role is, so a new one fails closed
 # The benchmark types, for faculty and administrators only (the KPI runs): any other role gets 403 (the owner's decision
 # of 2026-12-01, D-207, a deviation from FR-02). A tuple: membership by ==, so a workload_type that is not text is no

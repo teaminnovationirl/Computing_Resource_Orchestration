@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Final, Literal, NamedTuple
 
 Language = Literal["c", "cpp", "java", "py"]  # jobs.language (D-317)
 
@@ -106,13 +106,18 @@ class SubmitResult:
     need_class: int
 
 
+# How far back E2's lock remembers the longest hold and wait for admission_state() (C-1c, a proposal)
+LOCK_RECENT_S: Final = 10.0
+SANDBOX_FAILING: Final = "sandbox failing"  # the reason of a pause that E1's breaker asks for (D-216)
+
+
 @dataclass(frozen=True)
 class AdmissionState:
     """E2Port.admission_state() (PRODUCT_SPEC section 17): the admission event's fields (D-123) and how long
     E2's lock has been held (None while it is free) and since the last admission cycle ended (None before
     the first), in seconds of E2's clock, for the admin status and C-1's watchdog. held_recent_s and waited_recent_s are
-    the longest that anyone held E2's lock and waited for it of late, what is going on included, so that nothing between
-    two looks is missed; queued counts the queued jobs (C-1c)."""
+    the longest that anyone held E2's lock and waited for it in the last LOCK_RECENT_S, what is going on included, so that
+    nothing between two looks is missed; queued counts the queued jobs (C-1c)."""
     paused: bool
     reason: str | None
     policy: str

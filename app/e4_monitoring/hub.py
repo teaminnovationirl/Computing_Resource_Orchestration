@@ -227,6 +227,7 @@ class Hub:
         self._alerts_sent_at: float | None = None
         self._last_look: Callable[[], float] | None = None   # the watchdog's, set by watch() from any thread
         self._ticked_at = 0.0
+        self._good_tick_at = 0.0                             # the last tick whose parts all went well
         self._awake_since = 0.0                              # the start, or the last tick that came STALLED_S late
         self._silent = False                                 # watchdog_silent holds
         self._unlogged: tuple[str, float] | None = None      # its line, written one tick after the message left
@@ -243,7 +244,7 @@ class Hub:
             if self._loop is not None or self._stopping.is_set():
                 raise RuntimeError("Hub.start(): a hub starts once")
             self._loop = loop
-        self._ticked_at = self._awake_since = self._clock.monotonic()
+        self._ticked_at = self._good_tick_at = self._awake_since = self._clock.monotonic()
         self._ticker = threading.Thread(target=self._tick_loop, name="hub-ticker", daemon=True)
         self._ticker.start()
 
@@ -840,6 +841,8 @@ class Hub:
                     log.exception("hub_tick_failed", engine="E4", part=part)
             else:
                 self._tick_failures.pop(part, None)
+        if not self._tick_failures:
+            self._good_tick_at = now
 
     def _check_watchdog(self, now: float) -> None:
         """Who watches the watchdog (docs/plans/C-1c.md, question a): watchdog_silent holds while it has not looked for
@@ -918,6 +921,11 @@ class Hub:
         """Seconds since the watchdog's last look ended; None while none runs."""
         last_look = self._last_look
         return None if last_look is None else max(0.0, self._clock.monotonic() - last_look())
+
+    def last_tick(self) -> float:
+        """When the hub last ticked with every part of it done, the start before the first: a hub that ticks and no longer
+        checks its pages is silent too (C-1c)."""
+        return self._good_tick_at
 
     def users(self) -> dict[str, int]:
         """The authenticated sockets of each user; read on the loop."""

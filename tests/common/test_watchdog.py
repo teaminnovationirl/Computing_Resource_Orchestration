@@ -5,18 +5,28 @@ catches."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, NamedTuple, TypeVar
 
+import psycopg
 import pytest
 
 import app.watchdog as watchdog_module
+from app.common import db as db_module
 from app.common.clock import FakeClock
+from app.common.db import Troubles, tx
+from app.common.types import AdmissionState, Failing
+from app.e4_monitoring.alerts import WORDS
 from app.e4_monitoring.hub import WATCHDOG_SILENT_S, Hub
-from app.watchdog import (CHECK_FAILING_S, CLEAR_S, REPEAT_S, Check, Found, Held, Look, Probe, Rise, Watchdog)
+from app.watchdog import (CHECK_FAILING_S, CLEAR_S, REPEAT_S, Check, Disk, Found, Held, Look, Parts, Probe, Rise, Seen,
+                          Watchdog, checks_of)
 from tests.e4.sockets import Driver, hub_app, tick
-from tests.helpers import logged
+from tests.helpers import TempDb, assert_invariants, logged
+
+T = TypeVar("T")
 
 
 class Board:
@@ -463,3 +473,417 @@ def test_a_stop_ends_the_thread_and_its_probes_and_a_probe_that_hangs_holds_noth
         gate.set()
     probes[1].join(10)
     assert not probes[1].is_alive()
+
+
+# --- the checks (31, 32) --------------------------------------------------------------------------------------------------
+
+GIB = 1 << 30
+
+
+@dataclass
+class Asked(Generic[T]):
+    """A probe as the checks see it."""
+    value: T | None
+    good_at: float
+    error: Exception | None = None
+
+
+class Loop:
+    """E2's admission loop and E4's sweep, as the checks see them."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.failed: Failing | None = None
+        self.looked_at = self.calm = 0.0
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def failing(self) -> Failing | None:
+        return self.failed
+
+    def last_look(self) -> float:
+        return self.looked_at
+
+    def calm_since(self) -> float:
+        return self.calm
+
+    def turn(self, now: float, fails: bool) -> None:
+        """One turn, which fails or does not."""
+        if fails:
+            self.failed = Failing(now, True)
+        elif self.failed is not None:
+            self.failed = self.failed._replace(still=False)
+
+
+class Repair:
+    """E4's recovery, as the checks see it."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.ran_at: float | None = None
+        self.failures = 0
+        self.recover: tuple[int, float] | None = None
+
+    def pass_ran_at(self) -> float | None:
+        return self.ran_at
+
+    def failed_passes(self) -> int:
+        return self.failures
+
+    def longest_recover(self) -> tuple[int, float] | None:
+        return self.recover
+
+
+@dataclass
+class Uploads:
+    most: int = 16
+    free: int = 16
+
+
+class World:
+    """What the checks read, of a healthy server until a scenario changes it. turn() brings its times up to date."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.began = clock.monotonic()
+        self.admission, self.sweep, self.recovery, self.uploads = Loop(), Loop(), Repair(), Uploads()
+        self.sweep.calm = self.began
+        self.state = AdmissionState(False, None, "fcfs", None, None, 0.3)
+        self.programs = 0
+        self.faults = (0, 0)
+        self.disk: Asked[Disk] = Asked(Disk(49 * GIB, 35 * GIB), self.began)
+        self.database: Asked[float] = Asked(0.0, self.began)
+        self.lock_lost = False
+        self.stuck = False  # the event loop
+        self.posted: list[Callable[[], None]] = []
+        self.seen = Seen(hub_ticked_at=self.began, busy=3, places=40, waiting=0, failed=7, failed_at="GET /api/me",
+                         refused=20, busiest=("10.0.0.5", 9))
+        self.troubles = Troubles(4, "Hub.publish", 5, "53100")
+        self.unwritten = (40, "No space left on device")
+
+    def turn(self) -> None:
+        now = self.clock.monotonic()
+        self.sweep.looked_at = now
+        self.recovery.ran_at = now - (now - self.began) % 30
+        self.disk.good_at = self.database.good_at = now - (now - self.began) % 10
+        self.seen = self.seen._replace(hub_ticked_at=now)
+
+    def e2(self, **changes: Any) -> None:
+        self.state = replace(self.state, **changes)
+
+    def loop(self, **changes: Any) -> None:
+        self.seen = self.seen._replace(**changes)
+
+    def post(self, call: Callable[[], None]) -> None:
+        self.posted.append(call)
+        self.run_posted()
+
+    def run_posted(self) -> None:
+        while self.posted and not self.stuck:
+            self.posted.pop(0)()
+
+    def parts(self) -> Parts:
+        return Parts(admission=self.admission, sweep=self.sweep, recovery=self.recovery, uploads=self.uploads,
+                     state=lambda: self.state, running=lambda: self.programs, faults=lambda: self.faults,
+                     disk=self.disk, database=self.database, lock_lost=lambda: self.lock_lost, post=self.post,
+                     seen=lambda: self.seen, troubles=lambda: self.troubles, unwritten=lambda: self.unwritten)
+
+
+Scenario = Callable[[World, int], None]
+
+
+def found_in(world: World, scenario: Scenario, seconds: int, since: float | None = None,
+             checks: list[tuple[str, Check]] | None = None) -> list[tuple[int, Found]]:
+    """One look a second for seconds, the scenario in force; what was found, with its second. Ages count from 100 s before
+    the scenario unless since is given."""
+    checks = checks if checks is not None else checks_of(world.parts())
+    since = world.began - 100.0 if since is None else since
+    found: list[tuple[int, Found]] = []
+    for second in range(seconds + 1):
+        world.turn()
+        scenario(world, second)
+        world.run_posted()
+        look = Look(world.clock.monotonic(), since)
+        found += [(second, one) for _, check in checks for one in check(look)]
+        world.clock.advance(1.0)
+    return found
+
+
+class Row(NamedTuple):
+    """A check: its closest normal event, during which it finds nothing, and what is wrong past its limit, with the
+    second at which it is first found and what it then says."""
+    near: Scenario
+    past: Scenario
+    second: int
+    said: Found
+    near_for: int = 100
+
+
+def _comes_and_goes(loop: Callable[[World], Loop]) -> Scenario:
+    """One turn in ten fails."""
+    return lambda w, t: loop(w).turn(w.clock.monotonic(), t % 10 == 0)
+
+
+def _database_restarts(loop: Callable[[World], Loop]) -> Scenario:
+    return lambda w, t: loop(w).turn(w.clock.monotonic(), 5 <= t < 25)
+
+
+def _failed_requests(*seconds: int) -> Scenario:
+    return lambda w, t: w.loop(failed=7 + sum(t >= second for second in seconds), failed_at="POST /api/jobs")
+
+
+def _old_tick(w: World, _t: int) -> None:
+    w.loop(hub_ticked_at=w.began)
+
+
+def _stuck_for(seconds: int) -> Scenario:
+    """The event loop runs nothing for so long, the hub's ticks and the callback of the look among it."""
+    def scenario(w: World, t: int) -> None:
+        w.stuck = 1 <= t < 1 + seconds
+        if w.stuck or t == 1 + seconds:  # the callback runs before the hub's next tick
+            w.loop(hub_ticked_at=w.began)
+    return scenario
+
+
+def _nothing(_w: World, _t: int) -> None:
+    pass
+
+
+ROWS: dict[str, Row] = {
+    "admission_loop_died": Row(
+        _nothing, lambda w, t: setattr(w.admission, "alive", False), 0, Found("admission_loop_died", "0 jobs wait")),
+    "admission_cycle_failed": Row(
+        _database_restarts(lambda w: w.admission), _comes_and_goes(lambda w: w.admission), 60,
+        Found("admission_cycle_failed", "for 60 s")),
+    "admission_stalled": Row(
+        lambda w, t: w.e2(queued=12, last_cycle_s=float(t % 5)), lambda w, t: w.e2(queued=12, last_cycle_s=float(t)), 5,
+        Found("admission_stalled", "no try has ended for 5 s; 12 jobs wait")),
+    "e2_lock_held": Row(
+        lambda w, t: w.e2(lock_held_s=float(t % 6), held_recent_s=5.0),
+        lambda w, t: w.e2(lock_held_s=float(t), held_recent_s=float(t)), 6, Found("e2_lock_held", "for 6 s")),
+    "submit_waiting": Row(
+        lambda w, t: w.e2(waited_recent_s=2.0), lambda w, t: w.e2(waited_recent_s=2.4 if t >= 3 else 0.0), 3,
+        Found("submit_waiting", "somebody waited 2.4 s")),
+    "admission_in_doubt": Row(
+        lambda w, t: w.e2(in_doubt=7 if t < 15 else 8 if t < 44 else None),  # two jobs, one after the other
+        lambda w, t: w.e2(in_doubt=7, queued=1), 30, Found("admission_in_doubt", "for 30 s; 1 job waits", job_id=7)),
+    "admission_paused": Row(
+        lambda w, t: w.e2(paused=True, reason="maintenance"),  # an administrator's, and nobody waits
+        lambda w, t: w.e2(paused=True, reason="sandbox failing"), 60,
+        Found("admission_paused", "reason: sandbox failing; 0 jobs wait")),
+    "queue_standing": Row(
+        lambda w, t: w.e2(queued=12) if t < 55 else setattr(w, "programs", 1),
+        lambda w, t: w.e2(queued=12), 60, Found("queue_standing", "12 jobs wait")),
+    "jobs_failing": Row(
+        lambda w, t: setattr(w, "faults", (40, 2)), lambda w, t: setattr(w, "faults", (3, 3)), 0,
+        Found("jobs_failing", "the last 3 programs, of 3 users")),
+    "uploads_full": Row(
+        lambda w, t: setattr(w.uploads, "free", 0 if t % 14 else 1), lambda w, t: setattr(w.uploads, "free", 0), 15,
+        Found("uploads_full", "all 16 for 15 s")),
+    "liveness_sweep_died": Row(
+        _nothing, lambda w, t: setattr(w.sweep, "alive", False), 0, Found("liveness_sweep_died")),
+    "sweep_failing": Row(
+        _database_restarts(lambda w: w.sweep), _comes_and_goes(lambda w: w.sweep), 60,
+        Found("sweep_failing", "for 60 s")),
+    "sweep_silent": Row(
+        lambda w, t: setattr(w.sweep, "looked_at", w.began + t - t % 12),
+        lambda w, t: setattr(w.sweep, "looked_at", w.began), 30, Found("sweep_silent", "for 30 s")),
+    "recovery_pass_failing": Row(
+        lambda w, t: setattr(w.recovery, "failures", 2), lambda w, t: setattr(w.recovery, "failures", 3), 0,
+        Found("recovery_pass_failing", "3 times in a row")),
+    "recovery_pass_silent": Row(
+        lambda w, t: setattr(w.recovery, "ran_at", None if t < 210 else w.began + 210),
+        lambda w, t: setattr(w.recovery, "ran_at", w.began), 300, Found("recovery_pass_silent", "for 5 minutes"), 500),
+    "recover_stuck": Row(
+        lambda w, t: setattr(w.recovery, "recover", (7, w.began + t - t % 180)),
+        lambda w, t: setattr(w.recovery, "recover", (7, w.began)), 240,
+        Found("recover_stuck", "for 4 minutes", job_id=7), 500),
+    "recovery_closed": Row(
+        _nothing, lambda w, t: setattr(w.recovery, "closed", True), 0, Found("recovery_closed")),
+    "clocks_apart": Row(
+        lambda w, t: setattr(w.database, "value", -30.0 if t < 50 else -2.0),
+        lambda w, t: setattr(w.database, "value", -2.5), 60,
+        Found("clocks_apart", "the database's is 2.5 s behind")),
+    "disk_low": Row(
+        lambda w, t: setattr(w.disk, "value", Disk(1000 * GIB, 20 * GIB) if t % 2 else Disk(100 * GIB, 15 * GIB)),
+        lambda w, t: setattr(w.disk, "value", Disk(49 * GIB, 7 * GIB)), 0,
+        Found("disk_low", "7.0 of 49.0 GiB free")),
+    "disk_silent": Row(
+        lambda w, t: setattr(w.disk, "good_at", w.began + t - t % 21),  # a sleeping disk starts in 10 s
+        lambda w, t: setattr(w.disk, "good_at", w.began), 30, Found("disk_silent", "for 30 s")),
+    "log_not_written": Row(
+        _nothing, lambda w, t: setattr(w, "unwritten", (43, "Access is denied") if t >= 3 else (40, "")), 3,
+        Found("log_not_written", "3 lines: Access is denied")),
+    "database_unreachable": Row(
+        lambda w, t: setattr(w.database, "good_at", w.began + t - t % 31),
+        lambda w, t: (setattr(w.database, "good_at", w.began),
+                      setattr(w.database, "error", psycopg.OperationalError("connection refused\nIs it on?")))[0], 45,
+        Found("database_unreachable", "for 45 s: OperationalError: connection refused")),
+    "database_refuses_writes": Row(
+        _nothing, lambda w, t: setattr(w, "troubles", Troubles(4, "", 6, "53100") if t >= 3 else w.troubles), 3,
+        Found("database_refuses_writes", "its disk is full (53100)")),
+    "instance_lock_lost": Row(
+        _nothing, lambda w, t: setattr(w, "lock_lost", True), 0, Found("instance_lock_lost")),
+    "event_loop_stuck": Row(_stuck_for(4), _stuck_for(400), 6, Found("event_loop_stuck", "for 5 s")),
+    "hub_ticker_silent": Row(_stuck_for(40), _old_tick, 30, Found("hub_ticker_silent", "for 30 s")),
+    "requests_waiting": Row(
+        lambda w, t: w.loop(busy=40, waiting=250 if t % 14 else 0), lambda w, t: w.loop(busy=40, waiting=12), 15,
+        Found("requests_waiting", "all 40 for 15 s; 12 requests wait")),
+    "requests_failing": Row(
+        _failed_requests(1, 302, 601), _failed_requests(1, 302, 600), 600,
+        Found("requests_failing", "3 in 10 minutes, the last at POST /api/jobs"), 700),
+    "connections_refused": Row(
+        _nothing, lambda w, t: w.loop(refused=22 if t >= 3 else 20, busiest=("10.0.0.9", 3000) if t <= 3 else None), 3,
+        Found("connections_refused", "2 in the last minute; 3000 open", "10.0.0.9")),
+    "after_commit_failed": Row(
+        _nothing, lambda w, t: setattr(w, "troubles", Troubles(5 if t >= 3 else 4, "Hub.publish", 5, "")), 3,
+        Found("after_commit_failed", "Hub.publish")),
+}
+
+
+def test_every_check_has_a_row_and_its_words(clock: Stepping):
+    """Catches a check added to the table without its limit tested, and one whose alert no page can explain."""
+    names = [name for name, _ in checks_of(World(clock).parts())]
+    assert sorted(names) == sorted(ROWS)
+    assert set(names) <= set(WORDS)
+
+
+def test_a_healthy_server_has_no_alert_for_an_hour(clock: Stepping):
+    assert found_in(World(clock), _nothing, 3600) == []
+
+
+@pytest.mark.parametrize("kind", ROWS)
+def test_a_check_finds_nothing_at_its_closest_normal_event_and_its_kind_past_its_limit(clock: Stepping, kind: str):
+    """Catches a limit set too close to what happens every day, and one that never comes or comes late."""
+    row = ROWS[kind]
+    assert [one for one in found_in(World(clock), row.near, row.near_for) if one[1].kind == kind] == []
+    past = [one for one in found_in(World(clock), row.past, row.second + 1) if one[1].kind == kind]
+    assert past[0] == (row.second, row.said)
+
+
+def test_a_pause_does_not_count_for_a_job_in_doubt(clock: Stepping):
+    """Catches 'in doubt' raised for a pause: the job cannot be settled while no cycle runs."""
+    def scenario(w: World, t: int) -> None:
+        w.e2(in_doubt=7, paused=20 <= t < 100)
+    found = found_in(World(clock), scenario, 140)
+    assert [second for second, one in found if one.kind == "admission_in_doubt"][0] == 130
+
+
+@pytest.mark.parametrize("kind", ["e2_lock_held", "submit_waiting"])
+def test_what_ended_between_two_looks_still_counts(clock: Stepping, kind: str):
+    """Catches the longest hold and wait of the last 10 s left out: one of 5.6 s may end between two looks."""
+    def scenario(w: World, t: int) -> None:
+        w.e2(lock_held_s=None, held_recent_s=5.6 if 3 <= t < 13 else 0.0, waited_recent_s=5.6 if 3 <= t < 13 else 0.0)
+    assert [second for second, one in found_in(World(clock), scenario, 30) if one.kind == kind] == list(range(3, 13))
+
+
+def test_the_disk_is_low_until_it_has_clearly_more(clock: Stepping):
+    """Catches an alert that comes and goes with every file: it begins under 15% and 20 GiB and ends at 16% or 22."""
+    world, free = World(clock), [15.0, 14.9, 15.9, 16.0, 15.0, 14.9, 15.9]
+    found = found_in(world, lambda w, t: setattr(w.disk, "value", Disk(100 * GIB, int(free[t] * GIB))), 6)
+    assert [second for second, one in found if one.kind == "disk_low"] == [1, 2, 5, 6]
+    big = [21.0, 19.9, 21.9, 22.0]
+    found = found_in(World(clock), lambda w, t: setattr(w.disk, "value", Disk(1000 * GIB, int(big[t] * GIB))), 3)
+    assert [second for second, one in found if one.kind == "disk_low"] == [1, 2]
+
+
+def test_failed_requests_are_over_after_2_minutes_without_one(clock: Stepping):
+    found = found_in(World(clock), _failed_requests(1, 2, 3), 200)
+    assert [second for second, one in found if one.kind == "requests_failing"] == list(range(3, 123))
+
+
+def test_a_wake_up_raises_none_of_them(clock: Stepping):
+    """Catches a laptop that wakes up to a list of alerts: every age spans the sleep, some for a while longer. The
+    watchdog itself says server_stalled."""
+    world = World(clock)
+    checks = checks_of(world.parts())
+    assert found_in(world, _nothing, 20, checks=checks) == []
+    slept_at = clock.monotonic()
+    clock.advance(7200.0)
+    woke_at = clock.monotonic()
+
+    def waking(w: World, t: int) -> None:
+        old, slept = slept_at, clock.monotonic() - slept_at
+        w.sweep.calm = woke_at
+        w.recovery.ran_at = old if t < 209 else w.recovery.ran_at
+        w.recovery.recover = (7, old) if t < 170 else None
+        w.sweep.looked_at = old if t < 12 else w.sweep.looked_at
+        w.sweep.turn(clock.monotonic(), 2 <= t < 20)
+        w.admission.turn(clock.monotonic(), 2 <= t < 20)
+        w.disk.good_at = old if t < 10 else w.disk.good_at
+        w.database.good_at = old if t < 25 else w.database.good_at
+        w.database.value = -7200.0 if t < 30 else 0.0
+        w.stuck = t < 2
+        w.loop(hub_ticked_at=old) if t < 3 else None
+        w.e2(queued=3 if t < 40 else 0, last_cycle_s=slept if t < 3 else 0.3, lock_held_s=slept if t < 3 else None,
+             held_recent_s=slept if t < 3 else 7203.0 if t < 13 else 0.0,
+             waited_recent_s=slept if t < 1 else 7201.0 if t < 11 else 0.0, in_doubt=7 if t < 20 else None)
+
+    assert found_in(world, waking, 400, since=woke_at, checks=checks) == []
+
+
+def test_a_callback_that_fails_on_the_loop_is_the_checks_failure(clock: Stepping):
+    """Catches an error swallowed on the event loop, after which the loop would look stuck for ever."""
+    world = World(clock)
+
+    def broken() -> Seen:
+        raise RuntimeError("test: no such count")
+
+    checks = dict(checks_of(replace(world.parts(), seen=broken)))
+    assert list(checks["event_loop_stuck"](Look(1000.0, 0.0))) == []
+    with pytest.raises(RuntimeError, match="no such count"):
+        list(checks["event_loop_stuck"](Look(1001.0, 0.0)))
+
+
+def test_one_callback_at_a_time_waits_on_a_loop_that_is_stuck(clock: Stepping):
+    """Catches a callback a second piling up on it."""
+    world = World(clock)
+    found_in(world, _stuck_for(60), 50)
+    assert len(world.posted) == 1
+
+
+def test_a_publish_that_fails_after_a_commit_is_one_alert_tried_and_no_loop(db: TempDb, clock: Stepping,
+                                                                            json_log: Path):
+    """Question f. Catches after_commit_failed raised through the hub that has just failed a hook, whose failure would be
+    a hook's again: the alert is tried once, one line says that it failed, and nothing tries again within REPEAT_S."""
+    tried: list[str] = []
+
+    def publish(event: dict[str, Any]) -> None:
+        tried.append(event["type"])
+        raise RuntimeError("test: the hub is broken")
+
+    dog = Watchdog(checks_of(replace(World(clock).parts(), troubles=db_module.troubles)), clock, publish)
+    dog.look()
+    with tx("E2") as cur:
+        cur.after_commit(partial(publish, {"type": "job_state"}))
+    assert tried == ["job_state"]
+    for _ in range(5):
+        clock.advance(1.0)
+        dog.look()
+    assert tried == ["job_state", "alert"]
+    [line] = logged(json_log, "alert_failed")
+    assert (line["type"], line["kind"], line["error"]) == ("alert", "after_commit_failed",
+                                                           "RuntimeError: test: the hub is broken")
+    assert db.stubs.hub.events == []
+    assert_invariants()
+
+
+def test_the_hubs_last_good_tick_is_one_whose_parts_all_went_well(clock: Stepping, driver: Driver, json_log: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch):
+    """Catches a hub that ticks but no longer checks its pages, taken for one that does."""
+    tick(driver, clock, 1.0)
+    good = clock.monotonic()
+    assert driver.hub.last_tick() == good
+
+    def broken(_now: float) -> None:
+        raise RuntimeError("test: the timers are broken")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(driver.hub, "_timers", broken)
+        tick(driver, clock, 1.0)
+        tick(driver, clock, 1.0)
+        assert driver.hub.last_tick() == good
+    tick(driver, clock, 1.0)
+    assert driver.hub.last_tick() == clock.monotonic()
+    assert len(logged(json_log, "hub_tick_failed")) == 1

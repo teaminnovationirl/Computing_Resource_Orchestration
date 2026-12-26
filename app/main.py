@@ -5,7 +5,8 @@ starts the engines in plan 12.1's order and stops them in reverse, and main() ru
 
 uvicorn binds the port only once the lifespan's startup has ended, so no request arrives before E4's reconciliation
 (FR-14) and E2's rebuild; a startup that fails undoes the steps it did and uvicorn exits with code 3 without ever
-binding. app/edge.py bounds every connection (C-1a). Until C-1c no watchdog watches the loops (D-253).
+binding. app/edge.py bounds every connection (C-1a). The watchdog (app/watchdog.py, C-1c) starts last and stops first, so
+neither a start nor a stop raises an alert.
 """
 from __future__ import annotations
 
@@ -15,11 +16,15 @@ import errno
 import importlib
 import ipaddress
 import os
+import selectors
+import shutil
 import stat
 import sys
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
@@ -29,6 +34,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.pq import ExecStatus
 from psycopg.rows import TupleRow
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
@@ -39,7 +45,7 @@ from starlette.types import Scope
 import app.e3_allocation as e3
 from app.common.clock import Clock, RealClock
 from app.common.db import CONNECT_TIMEOUT_S, close_pool, init_pool, tx
-from app.common.logging import configure, log
+from app.common.logging import configure, log, wait_written
 from app.common.ports import Engines, install
 from app.config import Config
 from app.e1_execution.docker_runner import DockerRunner, worker_env
@@ -50,11 +56,13 @@ from app.e1_execution.service import E1Service
 from app.e3_allocation.capacity import CapacityError, load_docker
 from app.e2_scheduling.loop import AdmissionLoop
 from app.e2_scheduling.service import E2Service
+from app.e4_monitoring.api import E4State
 from app.e4_monitoring.api import install as install_api
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import E4Service, Liveness, LivenessSweep, Pool, open_liveness_pool
 from app.e4_monitoring.recovery import GRACE_S, Recovery, RecoveryPass, reconcile
-from app.edge import LIMITS, PYTHON_ON_WINDOWS, uvicorn_config
+from app.edge import LIMITS, PYTHON_ON_WINDOWS, Edge, uvicorn_config
+from app.watchdog import Disk, Parts, Probe, Seen, Watchdog, checks_of
 
 if sys.platform == "win32":
     import msvcrt
@@ -88,7 +96,13 @@ MAIN_POOL_OPTIONS: Final = ("-c idle_in_transaction_session_timeout=30s -c state
 # Open files the server may need: the edge's connections, those it is refusing, and 1,056 for the pools' 43, files, pipes
 # and workers (C-1a).
 NOFILE_NEEDED: Final = LIMITS.connections_max + LIMITS.refusals_max + 1056
+# How long the watchdog's probe waits for one answer on the instance lock's connection, in real seconds, and how often it
+# looks meanwhile whether the server stops (C-1c, proposals).
+LOCK_ANSWER_S: Final = 10.0
+LOCK_LOOK_S: Final = 0.5
 # Each step of the stop is bounded, in real seconds (plan 12.1's order; proposals).
+WATCHDOG_STOP_S: Final = 5.0
+LOCK_CLOSE_S: Final = 5.0
 ADMISSION_STOP_S: Final = 5.0
 SWEEP_STOP_S: Final = 5.0
 RECOVERY_STOP_S: Final = 10.0
@@ -134,15 +148,17 @@ class _Seams:
 
 @dataclass
 class Running:
-    """What the startup built, on app.state.running while the server runs: for tests and C-1c's watchdog."""
+    """What the startup built, on app.state.running while the server runs: for the watchdog and for tests."""
     e1: E1Service
     e2: E2Service
     e4: E4Service
     hub: Hub
     liveness: Liveness
     recovery: Recovery
+    lock: InstanceLock
     admission: AdmissionLoop | None = None
     sweep: LivenessSweep | None = None
+    watchdog: Watchdog | None = None
 
 
 def create_app(config: Config | None = None, *, clock: Clock | None = None, runner: SandboxRunner | None = None,
@@ -276,6 +292,133 @@ def take_instance_lock(dsn: str) -> psycopg.Connection[TupleRow]:
     return conn
 
 
+class InstanceLock:
+    """The instance lock over the server's whole run (C-1c). The watchdog's probe asks on its connection every few seconds;
+    one that does not answer, because the database started again or the network went silent, is dropped, and the lock is
+    taken again on a new one. The database may still keep the old connection, and the lock with it, so that one is ended
+    first. It is known by its process number and its start together: a database that started again may have given the
+    number to somebody else (D-363). lost says that another server holds the lock; every check() tries for it again."""
+
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._using = threading.Lock()  # by one check(), or close()
+        self._closed = False
+        self._lost = False
+        self._conn: psycopg.Connection[TupleRow] | None = take_instance_lock(dsn)
+        self._holder: tuple[bytes, bytes] | None = None  # the last connection of ours that may hold the lock
+        try:
+            self._holder = self._itself(self._conn)
+        except BaseException:
+            self._drop()
+            raise
+
+    @property
+    def lost(self) -> bool:
+        return self._lost
+
+    def check(self) -> datetime:
+        """The database's clock, asked on the lock's connection, which holds the lock as long as it answers. psycopg.Error
+        when the database does not answer on a new connection either; the next check() tries that again."""
+        with self._using:
+            try:
+                return self._check()
+            except BaseException:  # whatever it was: a connection kept here would pass for one that holds the lock
+                self._drop()
+                raise
+            finally:
+                if self._closed:  # close() came meanwhile and did not wait any longer
+                    self._drop()
+
+    def close(self) -> bool:
+        """Lets the lock go. A check() under way ends within LOCK_LOOK_S, or with its new connection, and lets go what it
+        has by then, so nothing stays held even when this returns False: it did not end within LOCK_CLOSE_S."""
+        self._closed = True
+        if not self._using.acquire(timeout=LOCK_CLOSE_S):
+            log.warning("instance_lock_stop_late", timeout_s=LOCK_CLOSE_S)
+            return False
+        try:
+            self._drop()
+        finally:
+            self._using.release()
+        return True
+
+    def _check(self) -> datetime:
+        if self._closed:
+            raise RuntimeError("the instance lock is closed")
+        why = "the connection had ended"
+        if self._conn is not None:
+            try:
+                if self._lost:
+                    self._take(self._conn, "the other server let it go", False)
+                return self._time(self._conn)
+            except psycopg.Error as exc:
+                why = _first_line(exc)
+                self._drop()
+                if self._closed:
+                    raise
+        conn = self._conn = psycopg.connect(self._dsn, autocommit=True, connect_timeout=CONNECT_TIMEOUT_S)
+        me, ended = self._itself(conn), False
+        if self._holder is not None:
+            old = self._answer(conn, b"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity "
+                                     b"WHERE pid = $1::int AND backend_start = $2::timestamptz", *self._holder)
+            if old and old[0][0] != b"t":
+                raise psycopg.OperationalError("the old connection of the instance lock does not end")
+            ended = bool(old)
+        self._holder = me
+        self._take(conn, why, ended)
+        return self._time(conn)
+
+    def _take(self, conn: psycopg.Connection[TupleRow], why: str, ended: bool) -> None:
+        [[taken]] = self._answer(conn, b"SELECT pg_try_advisory_lock($1::bigint)", str(INSTANCE_LOCK_KEY).encode())
+        self._lost = taken != b"t"
+        if not self._lost:
+            log.warning("instance_lock_retaken", reason=why, ended_old=ended)
+
+    def _itself(self, conn: psycopg.Connection[TupleRow]) -> tuple[bytes, bytes]:
+        [[pid, began]] = self._answer(conn, b"SELECT pid, backend_start FROM pg_stat_activity "
+                                            b"WHERE pid = pg_backend_pid()")
+        return pid, began
+
+    def _time(self, conn: psycopg.Connection[TupleRow]) -> datetime:
+        [[now]] = self._answer(conn, b"SELECT extract(epoch FROM clock_timestamp())")
+        return datetime.fromtimestamp(float(now), UTC)
+
+    def _answer(self, conn: psycopg.Connection[TupleRow], query: bytes, *params: bytes) -> list[list[bytes]]:
+        """The rows of one statement, within LOCK_ANSWER_S. On libpq's own calls, since psycopg waits for an answer as
+        long as it takes and the time limits of a statement are the database's, which a silent network keeps to itself.
+        No column asked for here is ever null."""
+        pg, rows = conn.pgconn, list[list[bytes]]()
+        deadline = _REAL.monotonic() + LOCK_ANSWER_S
+        pg.send_query_params(query, params)
+        with selectors.DefaultSelector() as answer:
+            answer.register(pg.socket, selectors.EVENT_READ)
+            while True:
+                pg.flush()
+                pg.consume_input()
+                while not pg.is_busy():
+                    result = pg.get_result()
+                    if result is None:
+                        return rows
+                    if result.status != ExecStatus.TUPLES_OK:
+                        raise psycopg.OperationalError(result.get_error_message())
+                    rows += [[result.get_value(row, column) or b"" for column in range(result.nfields)]
+                             for row in range(result.ntuples)]
+                left = deadline - _REAL.monotonic()
+                if self._closed or left <= 0:
+                    raise psycopg.OperationalError("the server stops" if self._closed else
+                                                   f"no answer within {LOCK_ANSWER_S:.0f} s")
+                answer.select(min(left, LOCK_LOOK_S))
+
+    def _drop(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            conn.close()
+
+
+def _first_line(exc: Exception) -> str:
+    return (str(exc).strip().splitlines() or [type(exc).__qualname__])[0]
+
+
 class DataDirLock:
     """An OS lock on DATA_DIR/server.lock, held while the server runs (C-1b's security review, finding 6; the owner's
     answer of 2026-12-06): two servers on one DATA_DIR, even on two databases, would remove each other's payloads at
@@ -394,8 +537,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Steps) -> None:
     """Plan 12.1's startup. Each step that leaves something running pushes its stop onto stack, so a failing step
-    undoes the steps done, in reverse, and the server's stop runs them in plan 12.1's order: admission, the sweep,
-    recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
+    undoes the steps done, in reverse, and the server's stop runs them in plan 12.1's order: the watchdog, admission, the
+    sweep, recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
     cfg, clock = seams.config, seams.clock
     steps = _Steps()
     started = _REAL.monotonic()
@@ -434,7 +577,7 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
         with steps.step("schema"):
             check_schema()
         with steps.step("instance_lock"):
-            lock = take_instance_lock(cfg.database_url)
+            lock = InstanceLock(cfg.database_url)
             stack.push_async_callback(_stop, stops, "instance_lock", lock.close)
         with steps.step("runner"):
             sandbox = _sandbox(seams)
@@ -455,7 +598,7 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
         with steps.step("reconcile"):
             recovery = Recovery(clock=clock)
             stack.push_async_callback(_stop, stops, "recovery", lambda: recovery.shutdown(RECOVERY_STOP_S))
-            running = Running(e1, e2, e4, hub, liveness, recovery)
+            running = Running(e1, e2, e4, hub, liveness, recovery, lock)
             app.state.running = running
             await anyio.to_thread.run_sync(reconcile, recovery, cfg)
         with steps.step("sandboxes"):  # after the reconciliation's recoveries, which stop their own (invariant 4)
@@ -472,6 +615,11 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             running.sweep = LivenessSweep(liveness, clock, cfg, on_lost=recovery.on_lost,
                                           on_pass=RecoveryPass(recovery, liveness).start, grace_s=GRACE_S)
             running.sweep.start()
+        with steps.step("watchdog"):  # last: what it watches runs by now
+            watchdog = running.watchdog = _watchdog(app, running, running.admission, running.sweep, cfg, clock)
+            stack.push_async_callback(_stop_watchdog, stops, hub, watchdog)
+            watchdog.start()
+            hub.watch(watchdog.last_look)
     except StartRefused as refused:
         if configured:
             log.error(refused.event, step=steps.current, reason=refused.reason)
@@ -527,6 +675,46 @@ def _capacity(info: dict[str, Any], cfg: Config) -> None:
         load_docker(info, cfg)
     except CapacityError as exc:
         raise StartRefused("capacity_refused", str(exc)) from None
+
+
+def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: LivenessSweep, cfg: Config,
+              clock: Clock) -> Watchdog:
+    """The watchdog and its two probes, on what the start has built. Called on the event loop, whose own limiter of
+    request threads it needs."""
+    e1, hub, lock = running.e1, running.hub, running.lock
+    state, edge = cast(E4State, app.state.e4), cast("Edge | None", getattr(app.state, "edge", None))
+    threads = anyio.to_thread.current_default_thread_limiter()
+
+    def disk() -> Disk:
+        usage = shutil.disk_usage(cfg.data_dir)
+        wait_written()  # a write to server.log that hangs is a disk that does not answer
+        return Disk(usage.total, usage.free)
+
+    def ahead() -> float:
+        """How far the database's clock is ahead of this one, by less than which the question's own time cannot tell."""
+        asked = clock.time()
+        there = lock.check().timestamp()
+        answered = clock.time()
+        return max(there - answered, 0.0) or min(there - asked, 0.0)
+
+    def seen() -> Seen:
+        used, failed = threads.statistics(), state.failed_requests
+        refused = 0 if edge is None else edge.stats.taken + edge.stats.refused
+        return Seen(hub.last_tick(), used.borrowed_tokens, int(used.total_tokens), used.tasks_waiting, *failed, refused,
+                    None if edge is None else edge.places.busiest())
+
+    probes = (Probe("disk", disk, clock), Probe("database", ahead, clock))
+    parts = Parts(admission=admission, sweep=sweep, recovery=running.recovery, uploads=state.uploads,
+                  state=running.e2.admission_state, running=lambda: len(e1.supervised()), faults=e1.faults,
+                  disk=probes[0], database=probes[1], lock_lost=lambda: lock.lost,
+                  post=asyncio.get_running_loop().call_soon_threadsafe, seen=seen)
+    return Watchdog(checks_of(parts), clock, hub.publish, probes)
+
+
+async def _stop_watchdog(stops: _Steps, hub: Hub, watchdog: Watchdog) -> None:
+    """First of all, so that nothing the stop ends is an alert; the hub is told before, so its silence is none either."""
+    hub.watch(None)
+    await _stop(stops, "watchdog", lambda: watchdog.stop(WATCHDOG_STOP_S))
 
 
 async def _stop(stops: _Steps, name: str, stop: Callable[[], object]) -> None:

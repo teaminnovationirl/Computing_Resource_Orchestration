@@ -56,3 +56,20 @@ Rulings:
 - The kinds that happen once go the same way as the others, so one that comes back every second is one alert a minute. Their alert_over changes nothing on the board.
 - check_failing is one alert that names every broken check.
 - A probe that raises is a WARNING when its failure starts or changes; the alert is the check's to raise.
+
+## Step 4: the checks, wired in (2026-12-26)
+
+- app/watchdog.py: Parts, Seen, Disk and checks_of(), 30 checks. app/main.py: InstanceLock, the two probes, the step "watchdog" (last at the start, first at the stop), Running.lock and Running.watchdog.
+- New tests (31 to 35 of the plan): test_watchdog.py 42, so 63 in all; test_startup.py 11, so 27 in all. test_startup's two lists of steps and its order of calls gain "watchdog". Seen failing first because the names did not exist; one more, a retake that breaks halfway, failed on the finished code and led to a fix.
+- test_alerts.py's walk over the code now also demands that every kind in WORDS is raised somewhere; only requests_refused (C-1d) is not.
+- Runs: test_watchdog 63 and test_alerts 22 passed; test_startup 26 passed, 1 skipped (POSIX only); test_hub, test_startup_checks, test_restart, test_worker_lost_system, test_main_pool, test_server_options, test_smoke_script, test_lab_exam_fake, test_swaps passed. ruff 0, pyright 0.
+
+Rulings:
+- Step 3 was committed with that walk failing: it could not read the kind of the watchdog's own event, and step 3 did not run test_alerts.py. The event is now built in one place whose parameter is the kind, so the test did not have to change for it.
+- What E2's lock remembers of its last 10 s counts only from 12 s (waits) and 15 s (holds) after the start or a late look on. Before, a hold that spans the laptop's sleep would be hours long. A hold that goes on counts from the start on.
+- The hub's last good tick is one whose three parts all went well: a hub that ticks but no longer checks its pages is silent too. After a loop that was stuck the tick's age counts anew, since event_loop_stuck has said it.
+- While the event loop is stuck, the checks that read its copy say nothing, because the copy is old. One callback waits there at most.
+- connections_refused names the address that was busiest when a place was last taken or refused.
+- clocks_apart leaves out the time the question itself took, so a slow answer is no difference.
+- InstanceLock asks on libpq's own calls: psycopg waits for an answer without a limit, and statement_timeout is the database's, which a silent network keeps to itself. It ends its own old connection before it asks for the lock, so nobody has to look up who holds it.
+- LOCK_RECENT_S and the reason "sandbox failing" moved to app/common/types.py, since the watchdog imports no engine.

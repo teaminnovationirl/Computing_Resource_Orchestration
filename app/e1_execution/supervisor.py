@@ -38,7 +38,7 @@ from app.common.db import retrying, tx
 from app.common.errors import IllegalTransition, NotFound, StopNotConfirmed
 from app.common.logging import log
 from app.common.ports import engines
-from app.common.types import AlreadyReleased, Limits
+from app.common.types import SANDBOX_FAILING, AlreadyReleased, Limits
 from app.config import Config
 from app.e1_execution.files import CaseFiles, Files, InputFile, Payload, RunFolder, cut_to, prune, same_bytes
 from app.e1_execution.judge import (COMPILATION_ERROR, OUTPUT_KEPT_BYTES, CaseResult, Judged, SampleVerdict, Shown,
@@ -56,7 +56,6 @@ ARCHIVE: Final = "payload.zip"
 # Section 20's breaker (proposal): this many start failures within the window pause admission, once.
 BREAKER_FAILURES: Final = 3
 BREAKER_WINDOW_S: Final = 60.0
-SANDBOX_FAILING: Final = "sandbox failing"
 START_FAILED: Final = "sandbox failed to start"  # D-06
 PREPARE_FAILED: Final = "the job's files could not be prepared"
 ARCHIVE_LATER: Final = "python_ml archives run from E1-3b on"  # the owner's move of payload.zip to E1-3 (D-262)
