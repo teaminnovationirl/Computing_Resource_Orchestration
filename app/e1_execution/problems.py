@@ -46,6 +46,8 @@ _NUMBERED: Final = re.compile(r"[0-9]+\.(?:in|out)")
 _TAG: Final = re.compile(r"[a-z0-9-]{1,24}")
 _BYTE_ORDER_MARK: Final = b"\xef\xbb\xbf"
 _KEYS: Final = ("title", "time_limit_ms", "memory_limit_mib", "difficulty", "visibility", "tags")
+_JUNCTION: Final = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT, which the stat module names on Windows only
+_OPEN: Final = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 _LANGUAGE: Final = {"prog.c": "C", "prog.cpp": "C++", JAVA: "Java", "prog.py": "Python"}
 
 
@@ -175,7 +177,7 @@ def _names(folder: Path) -> tuple[int, int]:
 
 
 def _sample_count(folder: Path) -> int:
-    if not (folder / SAMPLES).exists():
+    if _found(folder, SAMPLES) is None:
         return 0
     names = _listed(folder, SAMPLES)
     for name in names:
@@ -224,15 +226,31 @@ def _pairs(names: Collection[str], prefix: str, digits: int) -> int:
     return last
 
 
-def _read(folder: Path, name: str, cap: int) -> bytes:
-    path = folder / name
+def _found(folder: Path, name: str) -> os.stat_result | None:
+    """What is at name, None when nothing is. A link is refused, so that a folder brings nothing but its own files; a
+    Windows junction is one, but not every file with a reparse tag: OneDrive's files have one too."""
     try:
-        if not stat.S_ISREG(path.stat().st_mode):  # a pipe would hold the read for ever
-            raise ProblemError(f"{name}: is not a file")
-        with open(path, "rb") as file:
+        found = os.lstat(folder / name)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ProblemError(f"{name}: cannot be read: {exc.strerror}") from None
+    if stat.S_ISLNK(found.st_mode) or getattr(found, "st_reparse_tag", 0) == _JUNCTION:
+        raise ProblemError(f"{name}: is a link: put the files themselves into the folder")
+    return found
+
+
+def _read(folder: Path, name: str, cap: int) -> bytes:
+    found = _found(folder, name)
+    if found is None:
+        raise ProblemError(f"{name}: is missing")
+    if not stat.S_ISREG(found.st_mode):
+        raise ProblemError(f"{name}: is not a file")
+    try:
+        with os.fdopen(os.open(folder / name, _OPEN), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):  # changed since; a pipe would hold the read for ever
+                raise ProblemError(f"{name}: is not a file")
             data = file.read(cap + 1)
-    except FileNotFoundError:
-        raise ProblemError(f"{name}: is missing") from None
     except OSError as exc:
         raise ProblemError(f"{name}: cannot be read: {exc.strerror}") from None
     if len(data) > cap:

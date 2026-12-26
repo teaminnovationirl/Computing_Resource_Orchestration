@@ -22,7 +22,7 @@ from app.e2_scheduling import validation
 from app.e3_allocation.capacity import apply, s0_rows
 from app.e4_monitoring import api
 from scripts import add_problem as script
-from tests.helpers import ROOT, TempDb, make_user, wait_until_waiting
+from tests.helpers import ROOT, TempDb, link_folder, make_user, wait_until_waiting
 
 TOML: Final = b'title = "Double it"\ntime_limit_ms = 1000\n'
 CONFIG: Final = Config()
@@ -131,6 +131,21 @@ def test_no_folder_and_a_folder_in_place_of_a_file(tmp_path: Path):
     folder = write(tmp_path / "p", **{"01.in": None})
     (folder / "01.in").mkdir()
     assert refusal(folder).startswith("01.in: ")
+
+
+def test_a_link_is_refused_and_never_followed(tmp_path: Path):
+    """Catches another file of the server stored as a case or a sample once X-3 reads uploaded folders this way (the
+    security review of 6344e67). The folder's junction needs no right on Windows; the file's link may be refused."""
+    outside = write(tmp_path / "outside")
+    folder = write(tmp_path / "p", **{"samples/1.in": None, "samples/1.out": None})
+    link_folder(folder / "samples", outside / "samples")
+    assert refusal(folder) == "samples: is a link: put the files themselves into the folder"
+    folder = write(tmp_path / "q", **{"01.in": None})
+    try:
+        (folder / "01.in").symlink_to(outside / "01.in")
+    except OSError as exc:
+        pytest.skip(f"this OS refuses a file symlink: {exc}")
+    assert refusal(folder) == "01.in: is a link: put the files themselves into the folder"
 
 
 def test_the_largest_answer_a_program_can_print_is_taken(tmp_path: Path):
