@@ -785,9 +785,13 @@ def test_a_request_behind_an_answer_nobody_reads_never_reaches_the_app():
 def test_a_client_that_holds_unread_answers_keeps_no_one_out():
     """9. Catches paused connections that are never taken (at a cap full of them everyone else got a 503), or taken only
     when nothing waits: the student's own connection was then the only one that waited, and 3 % of its requests were lost
-    (D-351)."""
-    with (serving(connections_an_address=40, connections_max=1000, paused_s=30) as edged,
-          churning(edged, ask(f"/size/{MIB}"), 60)):
+    (D-351).
+
+    The cap is what the attacker has to go through before the student's connection is the oldest. At 40 that took it as
+    little as 7 ms, and on a busy machine the student's thread, which shares this process with the server and the attacker,
+    is now and then that late between its connect and its request. At 300 it takes the attacker 0.4 s and more."""
+    with (serving(connections_an_address=300, connections_max=1000, paused_s=30) as edged,
+          churning(edged, ask(f"/size/{MIB // 2}"), 450)):
         wait_for(lambda: edged.stats.taken > 30, 20, "the attack to fill the cap")
         for _ in range(400):
             with Peer(edged) as student:

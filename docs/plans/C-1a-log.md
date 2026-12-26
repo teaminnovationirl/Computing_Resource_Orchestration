@@ -159,3 +159,17 @@ Run: test_edge, test_edge_storm, test_connections, test_log_routing, test_api_er
 Each fix of the five findings marked fixed (1, 3, 4, 5, 10) was taken out in turn, finding 1 in its four parts, and only its test run. Seven of eight were caught. The eighth was not: with int() back in read_upload(), whose 5,000 zeros are a 500, no test failed, because the storm test sent that request after 15 signed-in POSTs and the student's rate answered 429 before the body was read. The fix itself was right.
 - tests/e4/test_uploads.py: a valid upload whose Content-Length has 5,000 zeros before it is taken (201), 5,000 nines are a 413. tests/system/test_edge_storm.py sends that request first. Both seen failing with int() back, and passing with the fix.
 - The notes promised for the close: review 1's findings 8, 14 and 17 (C-4); review 2's 7, 8 and 9 (C-1c), 7 also told to the owner; the plan's for C-4 (the same tests on Linux) and C-2 (an upload whose rest takes longer than 10 s after a refusal); the owner's amendments 2 (X-5), 3 (C-1c) and 4 (I-1, N-1, N-2).
+
+## Step 10: the closing checks (2026-12-26)
+
+On 242dd60, app/ as it is to be merged:
+- The full suite: 1 failed, 2,608 passed, 14 skipped in 1,181 s. The Docker system tests: 7 passed in 105 s. ruff 0, pyright 0 (the hooks too), Node 207 of 207.
+- The browser check, both modes, every line ok: login, a Run, live updates, the export of 9,106 jobs, an empty console; at a full server of 8 the refusals' texts, and the Run that goes in 1.7 s after a place is free. db/invariants.sql on its database: 0 rows.
+- A clean checkout: reset_db.ps1 on a throwaway database, the server, smoke.py: every step ok, 0 rows.
+- 2,100 connections with one request each: 1.08 and 1.34 s with the edge, 0.99 and 1.11 s without it. Memory: 73 KiB a silent connection, 76 an idle one, 83 a live socket.
+
+The failure: test_a_client_that_holds_unread_answers_keeps_no_one_out, a student's connection ended before its answer.
+- Not a fault of the edge, but of the test's scale. A connection whose request has not arrived can be taken once everything older in the line has gone. At the test's cap of 40 the attacker got that far in 7 to 18 ms, 7 to 16 newcomers, since its own connections go to the back each time their answer moves on (6 of 6,705 requests beside 8 busy processes, each recorded on both sides; no request that the app had begun was among them). The student's thread shares its process with the server and the attacker, and on a busy machine its request then came 13 to 21 ms after the server had its connection.
+- The distance grows with the cap: a connection that stays silent is pushed out after 32 to 209 ms at 40, 176 to 434 ms at 150, 372 to 794 ms at 300, 1.0 to 1.4 s at 600. At the shipped 3,000 that makes seconds (not measured), where a request takes milliseconds.
+- The test's cap is now 300, with answers of 512 KiB so that the budget of unread answers is not reached; its assertions are the same three. With the student held up before each request the old scale fails 4 of 4 at 15 ms and 3 of 3 at 25 ms, with this very message, and the new one passes 2 of 2 at each. Planted again: the order before D-351, and paused connections never taken, each caught 3 of 3.
+- The other tests with an attacker at work: test 7's cap of 150 needs all 149 newcomers and 130 ms or more; the storm's caps are 600, or have no attacker beside the student.
