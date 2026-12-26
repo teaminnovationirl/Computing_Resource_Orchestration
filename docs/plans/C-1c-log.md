@@ -272,3 +272,14 @@ Fixed: 23 tests failed first, then the eight files of E1 and E4 passed (175 test
 16. [20] Minor. A status answer without alerts is dropped without a word (alerts.js:186). Status: rejected: the server always sends them, and its tests say so.
 
 Fixed: 16 Node tests failed first, then 267 (258 before) and 43 in tests/web passed. Planted page bugs: 12 of 12 caught; a thirteenth changed nothing that anyone sees, and the line it touched is gone. Two older tests got new requests, their assertions kept: the live line up where it was not, and its pings.
+
+## Step 10: the last checks (2026-12-26)
+
+- The first full run, on 22a0489: 2816 passed, 14 skipped, 1 failed: test_a_stop_while_the_lock_is_taken_again_leaves_nothing_held[taken]. Cause: PostgreSQL lets a closed connection's lock go a few ms after the close (still listed at the first look in 19 of 300 closes, 10.5 ms at the longest, always let go), and the test looked at once. The code leaves nothing held.
+- Fixed in tests/system/test_startup.py only (dc08ce4), without a sleep: lock_free() waits in the database for the lock itself, at most 5 s, and two more places that take the lock right after another connection's close ask it first. The assertion that failed: 13 of 300 before, 0 of 300 after.
+- Planted bugs in InstanceLock: 2 of 3 caught at first. The third, a check() that keeps its connection when close() comes after the last answer, passed the old test too; a third case of the same test, "answered", catches it now.
+- The full run again, on dc08ce4: 2818 passed, 14 skipped, 86 deselected in 1250 s. pytest -m docker tests/system: 7 passed (on 22a0489; only that one test file changed after it). Node 267 of 267. ruff 0, pyright 0 on the whole project and on .claude/hooks.
+- The browser check on the real server (FakeRunner, desktop and phone widths): 24 of 24, no script error.
+- A clean checkout of dc08ce4 with a database and a DATA_DIR of its own: reset_db.ps1, app.main on Docker, smoke.py's five steps, the status with the watchdog's age (0.8 s) and the two alerts that the seed's open lab sessions cause, the console's page and scripts. db/invariants.sql there: 0 rows.
+- The database restart of step 6 once more, since the reviews changed how alerts end (a throwaway container, fsync on, 40 jobs, 15 s without a database): e2_lock_held alone ("for 6 s"), over 26 s after the database was back; five pages loaded meanwhile got every answer within 20.3 s; nothing holds at the end, all 40 jobs released.
+- Not checked here: a real sleep of the PC; the owner's own check does that.
