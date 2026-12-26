@@ -1275,7 +1275,8 @@ failure.
 
 - Alerts (C-1c, D-359; docs/plans/C-1c.md has each kind's limit, its closest normal event and its words): one watchdog
   thread looks at the server once a second and reads only memory; the disk and the database are asked on threads of
-  their own. An alert is raised at once and again every 60 s while it holds, and is over after 10 s clear. Staff pages
+  their own. An alert is raised at once and again every 60 s while it holds, and is over after 10 s clear; after
+  a sleep of the PC only once its cause was seen to end, though every other age starts again. Staff pages
   get the whole list as one message, right after the hello and at most once a second: those that hold, and the last 32
   others of 24 hours, at most 8 of a kind. The hub raises watchdog_silent when no look came for 15 s. Each alert is a
   line in server.log too.
