@@ -27,6 +27,18 @@ contains engine logic, and client machines never execute jobs.
 - **Fallback** if the lab PC is not available: the team laptop runs the engine in WSL2 or a Linux VM,
   CPU only (D-101).
 
+**What ships to a college** (D-358; the rules are owner decisions)
+
+- The shipped server runs on Docker Engine, on Linux or inside WSL2, and never needs Docker Desktop, whose licence
+  makes larger organisations and government bodies pay (docs.docker.com/subscription/desktop-license, read
+  2026-12-26). Docker Desktop stays for development.
+- A shipped install holds no demo account and no default database password: its setup makes its own.
+- HTTPS (X-5) comes before the first college, since sign up and login send passwords. Until then a pilot uses
+  passwords made for the pilot.
+- Everything works without the Internet, and no student's data leaves the college's server unless staff export it.
+- Statements, test cases and pictures are our own work, never copied from another site.
+- Not planned: licence keys, payments, email, several servers for one college.
+
 ## 2. Code evaluation in four languages
 
 Built by: E2-7 (the job's vector), E1-2 (the runs), E1-3 (the stack ulimit).
@@ -213,7 +225,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | 5 | E4-5+6+7 | liveness and sweep, recover() and the startup reconciliation (plan 10.5 to 10.7); the stall grace, a pool of 2 connections of their own, reconcile_done and the lost-workers alert (section 20) | E1-2 | L | full | 20 |
 | 6 | C-1 | app/main.py, stub swaps 1 to 7 (plan 12.2), the system tests on FakeRunner; the advisory lock against a second instance, the watchdog (E2's lock and cycle ages, clock steps), log rotation and the staff alerts of section 20; uvicorn with --no-proxy-headers and --ws-max-size 8192 (section 19) | 1 to 5 | M | full | 7, 12, 15, 19, 20 |
 | | **Progress demo** (after C-1, 6 slices) | | | | | |
-| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
+| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1, E4-10 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | full | 15, 16, 17, 20 |
 | 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | light | 6, 7, 11, 13, 18, 19, 20 |
@@ -242,14 +254,26 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | X-2 | the health guard (plan 10.8), with a pause on low free disk (section 20) | C-1 | S | full | 15, 20 |
 | X-5 | TLS; log rotation moved to C-1 | C-4 | S | light | 1 |
 | W-1 | the Windows client program | C-2 | S | light | 1, 18 |
-| W-2 | the Windows server program | C-3 | M | light | 1, 18 |
+| W-2 | the Windows server program, with O-1's backup, restore and update as buttons and E4-10's setup code | C-3, O-1 | M | light | 1, 18 |
+
+**For the product** (D-356: the slices are owner decisions, every number and mechanism in them a proposal that the
+slice's own plan settles; docs/plans/product-slices.md says what was missing)
+
+| Slice | Builds | Needs | Size | Rigor | Reads |
+| --- | --- | --- | --- | --- | --- |
+| E4-10 | accounts, server side, by section 19's rules: names and classes; sign up, change of password, personal codes; the staff routes with the class list's import; the first administrator of a new install; db/seed.sql split into what every install needs and the demo data, which is loaded only when asked for | C-1c, C-1d | L | full | 16, 17, 19, 21, 23 |
+| C-6 | the pages for it: sign up, first setup, my account, people and classes; names beside the USN in the job log, the console and a job's page | E4-10 | M | full | 18, 19 |
+| K-1 | the starter problems: about 40 original ones over the usual topics, each with a statement, samples, hidden cases, limits, tags, a difficulty and a reference solution in every language, all of them run through the judge | X-3 | M | light | 6, 12 |
+| B-5 | the copy check after a lab evaluation, moved up from section 24: pairs of similar final submissions side by side for the evaluation's faculty to judge; it never marks anyone by itself | C-5b, X-3 | M | full | 13, 19, 21, 24 |
+| O-1 | backup, restore and updates: a backup every night and before each update, to a second disk or a USB drive; a restore that a test proves; numbered changes of the schema, applied at the start after a backup, so that a new version keeps the data; a server older than its database refuses to start | C-4 | L | full | 16, 20 |
+| R-1 | the release: the product's name and logo set in one place, and a version number on the pages and in the log; short guides for a student, a teacher and an administrator; our licence and the notices of the open source parts we ship; a support file with logs, version and settings and never a password, a token or a student's code; a demo mode with sample classes, problems and a finished evaluation, for a pitch | O-1, W-2 | M | light | 1, 18 |
 
 **After the demo**
 
 | Slice | Builds | Needs | Size | Rigor | Reads |
 | --- | --- | --- | --- | --- | --- |
 | L-1 to L-3 | LAN discovery and agent, per the LAN guide | W-1 | M each | light | 1 |
-| B-1 to B-6 | the bonus of section 24 | Q-3 | S or M | light | 24 |
+| B-1 to B-4, B-6 | the bonus of section 24 | Q-3 | S or M | light | 24 |
 | Q-2 | folded into each slice's reviews | | | | |
 
 ## 10. Build order and the lab PC checkpoint
@@ -269,10 +293,12 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
-- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-3b (since 2026-12-25, D-345),
-  E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2;
-  X-4+6 and Q-3 last. (owner decision)
-- I-1 comes after C-2 and before N-1 (D-336), and E2-8 also builds the playground memory of D-335. (proposal)
+- Order since 2026-12-26 (D-356, D-359), which replaces the ones above: C-1c, C-1d, E1-3b, E1-4, E4-10, C-6, E2-8,
+  E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2, I-1, X-3, K-1, B-5, N-1, N-2, X-7, X-2, X-5, O-1, W-1,
+  W-2, R-1, X-4+6, Q-3; then L-1 to L-3, B-1 to B-4 and B-6. (owner decision)
+- Accounts come before E2-8 because evaluations need classes and names: built after them, the exam pages, the monitor
+  and the export would all be opened again. X-4+6 and Q-3 stay last, so that they cover everything. (owner decision)
+- I-1 comes after C-2 and before X-3 (D-336, D-356), and E2-8 also builds the playground memory of D-335. (proposal)
 - The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
   colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
 
@@ -1071,8 +1097,8 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 Built by: E4-2+3 (the frame, login throttle, request limits, headers), E4-4 (the hub's checks), E4-8 (sittings,
 binding, drafts, cases), E4-9 (the bank's first failing case), E2-7 (the active-job check before the lock), E2-8
 (ownership of problems in evaluations, the Submit cap), E1-2 and E1-3 (case files never shown through a link), E1-4
-(the publication check), C-1 (uvicorn's options), X-1, X-3; pages hide what the API refuses and show text as text:
-C-5a, C-5b, C-2, C-3.
+(the publication check), C-1 (uvicorn's options), E4-10 (accounts), X-1, X-3; pages hide what the API refuses and show
+text as text: C-5a, C-5b, C-2, C-3, C-6.
 
 **Roles**
 
@@ -1088,6 +1114,28 @@ C-5a, C-5b, C-2, C-3.
   a practice evaluation also bank problems. Request models never carry faculty_id, status, cases_released_at or
   results_held, which change only through their controls (publish, release, hold). The owner of a problem may fix
   its cases during an evaluation and then rejudge it; nobody else may. (proposal)
+
+**Accounts** (D-357; the rules are owner decisions, their numbers and mechanisms proposals for E4-10's plan)
+
+- Sign in stays as it is built: a user ID, the USN for a student, and a password. There is no email, since a lab may
+  have no Internet.
+- Only students sign up. An administrator makes every teacher's and administrator's account.
+- A teacher makes a class, gives it the class list (a CSV file of USN and name) and opens its sign up, which shows a
+  class code for the projector. It ends after 2 hours, or when the teacher ends it.
+- To sign up, a student gives the USN, the class code and a password of their own, of 8 characters to 72 bytes. A USN
+  on the class list gets a working account at once, with the list's name. Any other waits until a teacher of the class
+  or an administrator accepts it, and can do nothing until then.
+- A sign up never takes over a USN that has an account. The teacher sees who signed up, when and from which address, so
+  a classmate who took someone's USN is found, and the account reset.
+- A personal code, for one student and one use, covers the rest: a forgotten password, a taken USN, and a class whose
+  teacher wants something stricter than one code for all. Staff never see or choose a student's password.
+- A change of password asks for the old one and ends the user's other login sessions. Blocking an account ends all of
+  them; its jobs and marks stay.
+- What staff do to an account is kept: who, what, to whom and when.
+- While no administrator exists, the server shows a one-time setup code in its own window only, and the setup page asks
+  for it. So nobody on the network can claim a new server first.
+- Sign up is public, so it gets its own rows in section 21 with E4-10: 300 students behind one address can sign up
+  within a few minutes; its password hashes share the login's 4 places; waiting accounts have a cap.
 
 **Login and request limits**
 
@@ -1253,9 +1301,9 @@ failure.
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
 | Run and Submit requests | 1 per 2 s a student (staff exempt), a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits and for students only (D-226); the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
-| Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351); proposal (D-353) |
+| Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351, D-353) |
 | A request's head and body | a head of 16 KiB in 10 s; a JSON body in 10 s, an upload's in 130 s; one request at a time, no trailers | one parse of 16 KiB | deadlines and caps before more is parsed | C-1a | owner decision (D-346) |
-| Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB and one answer | the longest paused is cut | C-1a | owner decision (D-346); proposal (what counts, D-352) |
+| Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB and one answer | the longest paused is cut | C-1a | owner decision (D-346; what counts, D-352) |
 | A live socket's frames | 100 a second, 16 messages waiting, 256 KiB unread | 128 KiB queued a socket | slices of 4 KiB; 1008 or a cut past a limit | C-1a | owner decision (D-346, D-350) |
 | Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
 | Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |
@@ -1327,5 +1375,6 @@ failure.
 - B-3: memory per case, if it can be measured per case; test_results would gain peak_ram_mib, a schema change.
   (owner decision; the column proposal)
 - B-4: a growth curve of time against an optional input size per case. (owner decision)
-- B-5: a similarity report of the final submissions after a lab evaluation. (owner decision)
+- B-5: moved up to section 9, For the product (D-356): the copy check of the final submissions after a lab evaluation.
+  (owner decision)
 - B-6: student-made mock tests from bank topics. (owner decision)

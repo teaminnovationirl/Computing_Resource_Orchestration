@@ -36,7 +36,7 @@ All on main, in merge order, each with its merge commit.
 - E1-3a (e7ee4be): DockerRunner and the judge image, real code in real containers.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
-- C-1a (built on slice/C-1a, waiting for the owner's merge): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
+- C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
 
 ## Code map
 
@@ -183,12 +183,10 @@ Last full results (2026-12-26, slice C-1a at its close, Python 3.13.5, PostgreSQ
 
 ## Build order
 
-D-316, the owner's order of 2026-12-11, with D-345. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
+D-356, the owner's order of 2026-12-26, with the split of D-359. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-1c (next), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
-2. E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
-3. X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2.
-4. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.
-
-- I-1, interactive Runs (proposal, D-336), after C-2 and before N-1.
-- After Q-3: the end-semester review, then L-1 to L-3 and B-1 to B-6.
+1. C-1c (now: the watchdog, the alerts, the console), C-1d (the limits on requests and log lines; the same plan), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
+2. E1-4, E4-10 (accounts), C-6 (their pages), E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
+3. I-1 (interactive Runs, a proposal, D-336), X-3, K-1 (the starter problems), B-5 (the copy check), N-1, N-2, X-7, X-2, X-5.
+4. O-1 (backup, restore, updates), W-1, W-2, R-1 (the release).
+5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything. Then L-1 to L-3, B-1 to B-4 and B-6.

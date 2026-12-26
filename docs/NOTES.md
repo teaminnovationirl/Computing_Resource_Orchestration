@@ -30,10 +30,7 @@ Moved from docs/SUMMARY.md on 2026-12-23 (D-318).
 ## C-1c
 
 - For C-1c, from C-1's split (D-253): until it is built there are no watchdog alerts and no alert backlog, so a staff page sees only the alerts raised while it is connected. The notes below that say For C-1 are C-1c's when they concern the watchdog or the backlog; the rest of them was built in C-1b.
-- For C-1c, from C-1a (D-349, the owner's amendment 3): a limit on how many requests one login may have in progress at once, sized so that a student with several pages open never meets it, beside the staff alert that names the address; the numbers are C-1c's to propose. The edge bounds connections and bytes, not valid requests: one PC that floods them still takes its share of the pool and the CPU, and can hold all 3,000 places of its address. The limit also counts requests without a valid token, by address: they hold places that cannot be taken while they wait for a thread (review 2, finding 8).
-- For C-1c, from C-1a's review 2, finding 7 (the owner's D-346 and D-351 stand): at a full cap or a full budget, who is cut goes by age, so a client that replaces its connections or its unread answers fast enough has honest slow readers cut. The limit by login narrows the first case.
 - For C-1c, from C-1a: the edge's counts are ready for the watchdog in `app.state.edge` (its stats, the open connections, the bytes held, the busiest address); today they only reach server.log as edge_summary, at most once a minute and only when something was cut or refused.
-- For C-1c, from C-1a's review 2, finding 9 (older than C-1a): a student with a login can write INFO lines to server.log without a limit, hub_socket_replaced above all: 200 bytes a line that name the user, hours to turn the log over.
 - For C-1c, from C-3 (D-333): the alerts and the event delays of PRODUCT_SPEC section 18 go on the console (web/js/board.js with console: true), which has neither yet.
 - For C-1, from E4-5+6+7 (D-242 to D-250), the wiring: open the liveness pool (open_liveness_pool with the app's DSN) and build one Liveness, which backs both E4Service and the sweep (two instances would hide Must 1's holds from the sweep); install E4Service(liveness, app.state.hub.publish) in Engines; start the hub and its alert backlog; build Recovery(); call reconcile(recovery, config) in the lifespan's startup, before E2's rebuild() and before uvicorn accepts a request; then start E2's loops and LivenessSweep(liveness, clock, config, on_lost=recovery.on_lost, on_pass=RecoveryPass(recovery, liveness).start, grace_s=GRACE_S). At shutdown: sweep.stop() (only once started: join() raises before start()), recovery.shutdown(), E1's supervisors stopped, then the liveness pool closed (close_worker() would meet PoolClosed). uvicorn's own loggers (uvicorn.error) go to server.log too, so a failed startup's traceback is kept there (E47-SF-1, D-136's precedent); reconcile() logs reconcile_failed before it raises. Its watchdog: the next note.
 - For C-1's watchdog, from the owner's answers of 2026-12-05 (D-251; E45-SF-1, E46-SF-2): one watchdog for every background loop at once: the admission loop, the sweep and the pass. It alerts when a loop's thread dies, when a loop has failed for 60 s and every 60 s while that lasts (section 20's rule), and when a loop has not ticked for longer than a limit (a proposal). Each loop gives the watchdog its last tick, its failing-since time and whether it is alive; today the sweep keeps its failing-since time to itself (LivenessSweep._failed_since with _tick_failure), the pass's failure is Recovery._pass_failure with no time, and each thread's is_alive() is public. Section 20's admission-loop alerts (admission_loop_died; admission_cycle_failed while it repeats, again every 60 s) are not built yet: loop.py only logs. The per-job alerts are E4-5+6+7's (stop_not_confirmed once a job, recover_failing after 60 s of raises); sweep_stalled with reason clock_jump is a WARNING line, not an alert.
@@ -41,13 +38,33 @@ Moved from docs/SUMMARY.md on 2026-12-23 (D-318).
 - For C-1c (C-1b's code review, finding 10): main.Running does not hold the instance lock's connection, which lives only in the lifespan's stop callback; the watchdog's instance_lock_lost check needs it there.
 - For C-1's watchdog and the admin status (built in E4-3): a failed start ends its job cancelled ("sandbox failed to start", D-06), never requeued; three within 60 s pause admission with the reason "sandbox failing" (D-216), which only an administrator resumes; a job's own broken files end it cancelled ("the job's files could not be prepared") with a job_files_refused alert and no pause (D-219), unless its errno says the disk fails every job (ENOSPC, EIO, EROFS, EDQUOT, EMFILE and ENFILE count toward the pause, D-221); a pause that could not be made is alerted as admission_pause_failed and tried again at the next failure. A slow dispatch shows as an admission_cycle line whose held_ms far exceeds the ms of that cycle's allocate lines (D-119).
 
+## C-1d
+
+The second slice of docs/plans/C-1c.md (D-359): its parts 4 and 5.
+
+- For C-1d, from C-1a (D-349, the owner's amendment 3): a limit on how many requests one login may have in progress at once, sized so that a student with several pages open never meets it, beside the staff alert that names the address; the numbers are C-1c's to propose. The edge bounds connections and bytes, not valid requests: one PC that floods them still takes its share of the pool and the CPU, and can hold all 3,000 places of its address. The limit also counts requests without a valid token, by address: they hold places that cannot be taken while they wait for a thread (review 2, finding 8).
+- For C-1d, from C-1a's review 2, finding 7 (the owner's D-346 and D-351 stand): at a full cap or a full budget, who is cut goes by age, so a client that replaces its connections or its unread answers fast enough has honest slow readers cut. The limit by login narrows the first case.
+- For C-1d, from C-1a's review 2, finding 9 (older than C-1a): a student with a login can write INFO lines to server.log without a limit, hub_socket_replaced above all: 200 bytes a line that name the user, hours to turn the log over.
+
 ## E1-4
 
 - For E1-4 (D-201): scripts/add_problem.py refuses a problem whose largest derived limit over the four languages, for a Submit of its cases or a Run of 5 inputs, exceeds code_eval's or code_run's maximum; E1 cannot import `derived_time_limit_s`, so keep a copy and a parity test, as test_profiles.py does for the factors. For X-7 (D-197): the import scan of section 12, with its measured budget.
 
+## E4-10
+
+- For E4-10 (D-356, D-357): users gains columns and there are new tables, a change to the baseline. Its plan shows the exact columns and tables to the owner before anything is built, with the row for PRODUCT_SPEC section 23; the ER diagram is the owner's. The plan also says what becomes of a student's data when they leave: block, export or erase.
+- For E4-10 and X-3, from C-1c's plan (D-359): a new route that takes an upload (a class list, a problem's cases) counts in C-1d's limit on requests like POST /api/jobs, from its head on, and a sign up tells the limit its login, as the login route does.
+
+## C-6
+
+No note of its own. Read: Every slice with a page; "For E4-8 and C-5b, from the product slices" under E4-8.
+
 ## E2-8
 
 Read also: "For X-1: cancel (FR-10)" under X-1, for the queued Runs of a sitting.
+
+- For E2-8, from the product slices (D-356): a class (E4-10) fills evaluation_roster.
+- For E2-8 and E4-8, from C-1c's plan (D-361; docs/plans/C-1.md section 5 moved them here): PRODUCT_SPEC section 20 asks for a staff alert at an end now and at an extension over 30 min. Each comes with its words in WORDS (app/e4_monitoring/alerts.py), or the test over the alerts that app/ raises fails.
 
 - E2-8 turns the remaining cases of `docs/drafts/p1_ddl_cases.sql` into tests as it folds its part of the DDL into db/schema.sql (D-191); E2-7 did cases 21, 22, 30 to 34 and 113 (D-202).
 - From E4-2+3, for later slices: POST /api/jobs builds SubmitRequest from the multipart body as D-231 records (every text field before the file parts; integers strict; sample_k beside input_k; no lab_session_id; sitting_id 404 until E4-8); uploads are spooled under server-made names, capped and removed whatever happens; python_ml validations at most 2 at once and one a user. E2's submit() refuses at once with 503 once SUBMIT_WAITERS_MAX (8) submits wait for its lock (D-206), and E4 adds UPLOADS_MAX 16 bodies read at once (D-232): E2-8's mechanism for D-209 must count both 503s of a sitting Submit.
@@ -59,8 +76,10 @@ Read also: "For X-1: cancel (FR-10)" under X-1, for the queued Runs of a sitting
 
 ## E4-8
 
-Read also: "From E4-2+3, for later slices" under E2-8.
+Read also: "From E4-2+3, for later slices" and "For E2-8 and E4-8, from C-1c's plan" under E2-8.
 
+- For E4-8 and C-5b, from the product slices (D-356): the name stands beside the USN in the live monitor and in results.csv, where a text cell never starts a formula (D-326). A reset or a block of an account during a lab sitting ends the login session the sitting is bound to, so it goes through the move of PRODUCT_SPEC section 13.
+- For E4-8, from C-1c's plan: a PC's clock that is wrong but steady raises no alert (the watchdog sees steps, and the database's clock against the server's). The preflight shows the clock and the time sync, and no deadline counts before it.
 - For E4-8, from E4-2+3: the access dependency (auth.Access) is the one place that loads the caller; add the open sitting to its one token query and fill Scope (sitting_id, lab_session_id, lab), which check_class() already reads (blocked routes 403 in a lab sitting); the table-driven test in section 19's five contexts is E4-8's (no sittings exist before E2-8). POST /api/jobs answers 404 for any sitting_id until then, and never takes lab_session_id (D-86's gap closed at the API); GET /api/problems/{id} serves a private problem to staff only until the sitting scope exists; logout's 409 while a lab sitting is open and GET /api/me's sitting are E4-8's. The session cap (SESSIONS_MAX 10, the earliest to expire dropped) must never drop a bound session: exempt it, or a student's logins on other devices would free the binding.
 - For E4-8 and C-5b (D-235, the owner's answer to E4-2's security review, finding 1): behind one gateway a classmate can start an account's login delay with 5 wrong guesses (at most 5 minutes each, WARNING login_delayed), and a sustained spray keeps every account that failed once waiting, so staff can lift an account's delay: E4-8 builds the route, for the staff of an evaluation the student is in and for administrators, and lists it in PRODUCT_SPEC section 17 with its plan; C-5b builds its button on the live monitor.
 - For E4-8, from E4-4 (D-237): Access.load() is also the hub's auth and its 60 s re-check, so once it fills Scope (sitting_id, lab_session_id, lab) and applies the binding and the IP range, the hub follows with no change (a scope that changed closes the socket 4401 at the re-check). Evaluation and monitor events pass `_EVALUATION` (type, lab_session_id, kind, at) until E4-8 gives each kind its allow-list; the monitor feed sends at most one event a tick a monitor topic (spec section 22 row 7: rows coalesced once a second); owns_evaluation() is the monitor route's ownership check too.
@@ -75,11 +94,14 @@ Read also: Every slice with a page; "For E2-8, C-5a and X-4+6" under E2-8.
 
 ## C-5b
 
-No note of its own. Read: Every slice with a page; "For E4-8 and C-5b" under E4-8.
+Read also: Every slice with a page; the two notes "For E4-8 and C-5b" under E4-8.
+
+- For C-5b, from C-1c's plan (D-362, the owner's amendment 3): the live exam monitor shows the alerts that hold, with "tell the administrator" in place of what to do. Alerts show on the administrators' console only, but in an exam the teacher is the one who is there.
 
 ## E2-9
 
 - From C-3: the console (web/js/board.js, admin.html) shows no exam mode yet; it is E2-9's to add (D-333).
+- For E2-9, from C-1c's plan (D-361): the alert for the oldest class-1 wait over 20 s (PRODUCT_SPEC section 20) is E2-9's, with its words in WORDS. The watchdog's queue_standing (for 60 s jobs are queued, none runs, nothing is paused) must then leave out jobs that wait because of the exam reserve.
 
 ## C-4
 
@@ -101,7 +123,12 @@ Read also: "The reset scripts rebuild DB_NAME" and "Hooks" under This machine an
 - For C-4, from C-1a's review 1, finding 8: after a plain close the bytes that the kernel has already taken are in no budget and hold no place: measure on Linux how much a client that never reads can leave there. Reading on after every answer would cut an honest slow reader's last bytes at BODY_S.
 - For C-4, from C-1a's review 1, finding 14: app/edge.py relies on internals of asyncio too, and test_the_versions_the_edge_was_checked_with holds Python's version on Windows only. The list is in docs/plans/C-1a.md, question 5, and docs/plans/C-1a-log.md, step 8: run the three files above on the lab PC's Python, and again whenever it changes.
 
+- For C-4, from the owner's runs on Linux of 2026-12-26 (a VM, Python 3.13.18): tests/system/test_edge.py, test_connections.py and test_log_routing.py ran on Linux for the first time: 126 passed, 3 skipped, 4 failed, all in test_edge.py. The three that use unread() fail because it stops at the first waiting byte: 12,367 bytes waited, under WRITE_HIGH, so the next request rightly starts; they pass when it waits for more than 16 KiB. test_a_client_that_holds_unread_answers_keeps_no_one_out lost 3 of 400 requests, because its attacker goes through 300 places in about 0.36 s there. With the shipped caps and two attackers in processes of their own (14,000 connects a second or more), 7 of 150 honest requests were reset by silent connections and 3 of 150 by unread answers; the median answer took 1 ms. C-4 measures this on the lab PC and decides.
+- For C-4, from the product slices (D-358): the pilot starts from an install without the demo data, on Docker Engine.
+
 ## X-1
+
+- For X-1, from C-1c's plan: a cancel's stop is no fault of the server, so it must not count in E1's ServerFaults (the alert jobs_failing).
 
 - For X-1 (D-122), from E4-3: POST /api/jobs/{id}/cancel is built: an ended job 409 at once, a queued or admitted one through e2.cancel_queued() (True: 202 cancelled; IllegalTransition: 409 'the job is being admitted: try again' with job_id; at most E2_CALLS_MAX 4 inside E2's lock, else 503), allocated, running and released through e1.cancel(), which answers 409 with job_id until X-1 replaces it (202 cancelling after); the owner or an administrator only, another student's job 404; a student's cancels at the rate of their POSTs. queue_view() gives QueueEntry only: position is the index + 1, the wait clock.time() - submitted_at (D-126), served from a view shared for 1 s. The admission state (paused, reason, policy, in_doubt) reaches pages through admission events (D-123); GET /api/admin/status adds E2Port.admission_state()'s lock and cycle ages and the counts of queued and running jobs.
 - For X-1: cancel (FR-10) replaces E1Service.cancel's 409 (D-212): the supervisor gets plan 9.5's cancel flag (step 1 and the finish table's cancel row) and plan 9.9's two cancel tests; a job cancelled while running loses its Run inputs or python_ml archive after the COMMIT that cancels it (D-199, Files.drop_ended_job_files) and its folder is cut down as an ended one's (prune, D-215); check that the caller owns the job, or is staff, before e1.cancel or e2.cancel_queued. For E2-8: a sitting's queued Runs cancelled at its end go through E2's `_cancel_in()`, which removes them the same way.
@@ -131,6 +158,14 @@ Read also: Every slice with a page; "For C-2 and C-5a, from E4-3" under C-5a.
 
 - For X-3: an expected output larger than OUTPUT_CAP_BYTES can never be AC (a cut output is WA). For E4-5+6+7 and X-5: `a<n>.stale-*` folders and the `job/` of ended attempts may be deleted. For C-1: DATA_DIR and its five folders must belong to the server and be writable by nobody else, or another local account can put a run folder of its own in place.
 
+## K-1
+
+- For K-1 (D-358): statements, test cases and pictures are our own work, never copied from another site; each problem's reference solutions run through the judge in every language.
+
+## B-5
+
+No note of its own. Read: PRODUCT_SPEC sections 9 (For the product) and 24.
+
 ## I-1 and N-1
 
 - For I-1, N-1 and N-2, from C-1a (D-350, the owner's amendment 4): a live socket is cut once 256 KiB wait unread (WS_BUFFER_MAX), and 100 frames a second or 16 waiting messages close it with 1008. A live terminal or a log stream therefore sends only as fast as the browser reads, and sends typed keys in groups.
@@ -143,6 +178,11 @@ Read also: "For I-1, N-1 and N-2" under I-1 and N-1. Read: "For E1-3b, python_ml
 
 No note of its own. Read: "For E1-4 (D-201)" under E1-4; "For E1-3b (D-262" under E1-3b, for GPU pinning.
 
+## X-2
+
+- For X-2, from C-1c's plan (D-360, the owner's amendment 1): its plan says which pauses its guard may end, since docs/IMPLEMENTATION_PLAN.md section 10.8 would end any, an administrator's own and "sandbox failing" included.
+- For X-2, from C-1c's plan (the incident-thinker): right programs get "time limit exceeded" because the PC is slow, and nobody notices. X-2 watches the PC's load; a check on verdicts alone would only guess, and 14 starts at once come close to it.
+
 ## X-5
 
 Read also: "For X-3" under X-3; "Open (A-4, E4-1 and E3-3 incident passes)" under X-4+6.
@@ -151,23 +191,36 @@ Read also: "For X-3" under X-3; "Open (A-4, E4-1 and E3-3 incident passes)" unde
 - For X-5, from C-1a (D-348, the owner's amendment 2): the edge's own accept loop speaks no TLS, so over HTTPS on Windows the server falls back to asyncio's, which one client that resets connections stops for good. X-5 is not done until tests 28 and 29 of tests/system/test_edge.py pass over HTTPS, whether the edge's loop learns TLS or a program in front ends it. With a program in front every connection comes from one address, so the edge's caps, the login throttle and the hub need the client's real address, the program must pass the Host header on (else the hub's Origin check refuses every page, D-240), and a test connects a live socket with a browser's Origin through it.
 - For X-5, from C-3's security pass (both older than C-3): every engine role can read users.password_hash and login_sessions; a grant of users (user_id, role) alone would do for E1 to E3 and the login role. A staff tab closed without Log out may be reopened with its login (sessionStorage, 8 h; not tried in Edge): a shorter login for staff is the owner's to decide.
 
+## O-1
+
+- For O-1 (D-356): it ends D-321's rule that a new version rebuilds the database. Its numbered changes of the schema run at the start, after a backup.
+
 ## W-1
 
 - For W-1 (D-241, the owner's answer of 2026-12-04): the Windows client is a WebView, so it sends an Origin like a browser, and D-240's "no Origin (the Windows client)" does not hold. W-1 loads its pages from the server's own address, or the hub refuses its socket; a test proves it.
 
 ## W-2
 
-No note of its own. Read: "For W-2 and C-4" under C-4.
+Read also: "For W-2 and C-4" under C-4.
+
+- For W-2, from the product slices (D-356): it shows E4-10's setup code, and has O-1's backup, restore and update as buttons, so it needs O-1 as well.
+- For W-2, from C-1c's plan (the incident-thinker): no alert says that no new connection gets in, or that the server's address on the LAN changed, since the watchdog looks from inside. The server's window can ask the server from outside, by its LAN address.
+
+## R-1
+
+No note of its own. Read: docs/plans/product-slices.md section 2.
 
 ## X-4+6
 
 Read also: "For E2-8, C-5a and X-4+6" under E2-8; "For C-2 and C-5a, from E4-3" under C-5a.
 
+- For X-4+6, from C-1c's plan (D-359): C-1d lets one login have 24 requests in progress, staff included, so a load that comes from few accounts sends at most 24 at once each.
+
 - For X-4 (D-254): V1, R1, T1, B1, B2 (FCFS and need), F1 and F2 are X-4's bench runs on the demo machine (plan 13.2); C-1b's system tests rehearse B1, B2's policy switch, F1 and F2 on FakeRunner.
 - For X-4+6, from E4-5+6+7 (passes 4 and 5, then the owner's answers of 2026-12-05, D-252): beats, the sweep and the pass measure on the database's clock (clock_timestamp()), so a jump of it (WSL2 or Docker Desktop after the host sleeps) would mark every live worker lost (over 4 s forward) or let the pass take jobs E1 still holds (over about 120 s). Built: each sweep compares the database clock's advance with the real monotonic clock's, and a gap over CLOCK_JUMP_S 2 s either way is a stall (no marks for lost_after_s, and the pass waits its 180 s of calm again). A jump under 2 s is not found; a live worker's 2 s beat period absorbs it. sweep_stalled with reason clock_jump is a WARNING line; section 20's clock-step alert (C-1's watchdog) watches the app host's clock, not the database host's.
 - Open (A-4, E4-1 and E3-3 incident passes): no lock_timeout, statement_timeout or idle_in_transaction_session_timeout is set, so a stuck lock holder keeps its pool connection, other callers wait up to 30 s for one, and transition() and release() wait behind it; a lock_timeout would raise 55P03, which retrying() does not retry. A proposal for the X slices. Find a holder with pg_stat_activity and pg_blocking_pids, end it with pg_terminate_backend. The leaks query of db/invariants.sql lists ended jobs still holding an allocation (capacity.py refuses while any is open); alerts on release ms over 2000 or on leaks are proposals for E4-5+6+7 and X-4+6. Committed but undispatched jobs after a crash are left to the startup reconciliation (E4-5+6+7). The E2-4 incident pass proposed a watchdog that warns when E2's lock is held over 10 s, lock_timeout 5 s and statement_timeout 10 s for E2's role, and a resync heartbeat (D-127); C-1's watchdog now covers the lock and cycle ages (PRODUCT_SPEC section 20, D-184), and lock_timeout and statement_timeout stay proposals for the X slices. C-1's log rotation (moved from X-5, D-184) must go through logging's own rotating handler, which reopens the file; a rename from outside leaves the FileHandler writing to the old file (Q1-05).
 
-## E1-3b (right after C-1c, with its own plan, D-345)
+## E1-3b (right after C-1d, with its own plan, D-345)
 
 Read also: "For any slice that changes the python_ml archive rules" under Every slice; "For C-4, or E1-3b if the lab PC comes first" under C-4.
 
