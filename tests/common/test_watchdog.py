@@ -623,6 +623,7 @@ class World:
                          refused=20, busiest=("10.0.0.5", 9))
         self.troubles = Troubles(4, "Hub.publish", 5, "53100")
         self.unwritten = (40, "No space left on device")
+        self.not_rotated = ""
 
     def turn(self) -> None:
         now = self.clock.monotonic()
@@ -649,7 +650,8 @@ class World:
         return Parts(admission=self.admission, sweep=self.sweep, recovery=self.recovery, uploads=self.uploads,
                      state=lambda: self.state, running=lambda: self.programs, faults=lambda: self.faults,
                      disk=self.disk, database=self.database, lock_lost=lambda: self.lock_lost, post=self.post,
-                     seen=lambda: self.seen, troubles=lambda: self.troubles, unwritten=lambda: self.unwritten)
+                     seen=lambda: self.seen, troubles=lambda: self.troubles, unwritten=lambda: self.unwritten,
+                     not_rotated=lambda: self.not_rotated)
 
 
 Scenario = Callable[[World, int], None]
@@ -984,7 +986,116 @@ def test_what_failed_during_the_start_is_an_alert(clock: Stepping):
     assert kinds == []
     checks = checks_of(replace(world.parts(), counted=Troubles(3, "", 4, "")))
     assert [one.kind for _, one in found_in(world, _nothing, 0, checks=checks)] == [
-        "database_refuses_writes", "after_commit_failed"]
+        "log_not_written", "database_refuses_writes", "after_commit_failed"]
+
+
+def test_a_server_log_that_cannot_be_rotated_is_said_until_it_can(clock: Stepping):
+    """The silent failure review's finding 1. Catches a log that grows past its bound for as long as somebody holds it open."""
+    def scenario(w: World, t: int) -> None:
+        w.not_rotated = "PermissionError: in use" if 3 <= t < 200 else ""
+    found = [(second, one) for second, one in found_in(World(clock), scenario, 210) if one.kind == "log_not_written"]
+    assert [second for second, _ in found] == list(range(3, 200))
+    assert found[0][1].detail == "it cannot be rotated and grows on: PermissionError: in use"
+
+
+def _loop_stops(w: World, _t: int) -> None:
+    w.stuck = True
+
+
+def _database_gone(w: World, _t: int) -> None:
+    w.database.error = psycopg.OperationalError("connection refused")
+
+
+def _sweep_fails(w: World, _t: int) -> None:
+    w.sweep.turn(w.clock.monotonic(), True)
+
+
+def _paused_now(w: World, _t: int) -> None:
+    w.e2(paused=True, reason="sandbox failing")
+
+
+BLIND: list[tuple[str, Scenario, Scenario]] = [  # the alert, its cause, and what then keeps its check from judging it
+    ("hub_ticker_silent", _old_tick, _loop_stops),
+    ("requests_waiting", ROWS["requests_waiting"].past, _loop_stops),
+    ("requests_failing", _failed_requests(1, 2, 3), _loop_stops),
+    ("connections_refused", ROWS["connections_refused"].past, _loop_stops),
+    ("clocks_apart", ROWS["clocks_apart"].past, _database_gone),
+    ("sweep_silent", ROWS["sweep_silent"].past, _sweep_fails),
+    ("admission_in_doubt", ROWS["admission_in_doubt"].past, _paused_now)]
+
+
+@pytest.mark.parametrize(("kind", "cause", "blind"), BLIND, ids=[row[0] for row in BLIND])
+def test_an_alert_is_not_over_while_its_check_cannot_tell(clock: Stepping, board: Board, kind: str, cause: Scenario,
+                                                          blind: Scenario):
+    """The silent failure review's finding 3. Catches "over" said because nobody could look for 20 s, and an alert that then
+    comes back with a new beginning; and one that outlives its cause."""
+    world = World(clock)
+    dog = Watchdog(checks_of(world.parts()), clock, board.publish)
+
+    def live(seconds: int, *scenarios: Scenario) -> None:
+        for _ in range(seconds):
+            world.turn()
+            for scenario in scenarios:
+                scenario(world, int(clock.monotonic() - world.began))
+            world.run_posted()
+            dog.look()
+            clock.advance(1.0)
+
+    def said() -> list[str]:
+        return [event["type"] for event in board.events if event["kind"] == kind and event["type"] == "alert_over"]
+
+    live(10 if kind == "requests_failing" else ROWS[kind].second + 2, cause)
+    assert ("alert", kind) in board.kinds()
+    live(20, cause, blind)
+    assert said() == []
+    world.stuck, world.database.error = False, None
+    world.sweep.turn(clock.monotonic(), False)
+    world.e2(paused=False, reason=None)
+    live(25, cause)
+    assert said() == []
+    if kind not in ("requests_failing", "connections_refused"):  # whose end is their own window's
+        live(40, _healed)
+        assert said() == ["alert_over"]
+
+
+def test_a_check_that_cannot_tell_raises_nothing(clock: Stepping):
+    """Catches the rule above taken for a finding: with no alert before, a loop that stands still says that alone."""
+    found = found_in(World(clock), _loop_stops, 100)
+    assert {one.kind for _, one in found} == {"event_loop_stuck"}
+
+
+def test_after_a_callback_that_failed_nothing_is_judged_by_the_old_copy(clock: Stepping, board: Board):
+    """The silent failure review's finding 4. Catches a hub called silent because its copied tick is old."""
+    world = World(clock)
+    broken = False
+
+    def seen() -> Seen:
+        if broken:
+            raise RuntimeError("test: no such count")
+        return world.seen
+
+    dog = Watchdog(checks_of(replace(world.parts(), seen=seen)), clock, board.publish)
+    for second in range(75):
+        broken = second >= 5
+        world.turn()
+        dog.look()
+        clock.advance(1.0)
+    assert board.kinds() == [("alert", "check_failing")]
+
+
+def test_a_check_that_fails_every_other_look_is_failing(clock: Stepping, board: Board, json_log: Path):
+    """The silent failure review's finding 11. Catches a check that is well after one good look: 60 s are never reached, and
+    each failure writes its traceback."""
+    flaky = Switch()
+    dog = dog_of(clock, board, flaky)
+    for second in range(int(CHECK_FAILING_S) + 2):
+        flaky.broken = RuntimeError("test: now and then") if second % 2 == 0 else None
+        look(dog, clock, 1)
+    assert board.kinds() == [("alert", "check_failing")]
+    assert len(logged(json_log, "watchdog_check_failed")) == 1
+    flaky.broken = None
+    look(dog, clock, 30)
+    assert board.kinds() == [("alert", "check_failing"), ("alert_over", "check_failing")]
 
 
 def _wired(clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **given: Any) -> Parts:

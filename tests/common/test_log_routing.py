@@ -17,7 +17,7 @@ import pytest
 
 import app.common.logging as logging_module
 from app.common.clock import FakeClock
-from app.common.logging import PEER_WARNING_S, WINDOW_LINES, configure, log, unwritten, wait_written
+from app.common.logging import PEER_WARNING_S, WINDOW_LINES, configure, log, not_rotated, unwritten, wait_written
 from tests.helpers import logged, reset_logging
 
 
@@ -371,11 +371,13 @@ def test_a_server_log_that_somebody_holds_open_loses_no_line(tmp_path: Path, mon
         assert {name: _numbers(folder / name) for name in old} == old
         assert _numbers(folder / "server.log")[-100:] == list(range(1000, 1100))
         assert (unwritten(), tries) == ((0, ""), 1)
+        assert not_rotated().startswith("PermissionError: [Errno 13] The process cannot access")
         held = False
         log.info("filler", n=1100)
         assert _numbers(folder / "server.log.1") == old["server.log.1"]
         clock.advance(60.0)
         log.info("filler", n=1101)
+        assert not_rotated() == ""
     finally:
         reset_logging()
     assert _numbers(folder / "server.log") == [1101]

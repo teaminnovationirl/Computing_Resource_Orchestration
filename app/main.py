@@ -680,8 +680,8 @@ def _capacity(info: dict[str, Any], cfg: Config) -> None:
 
 def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: LivenessSweep, cfg: Config,
               clock: Clock, counted: Troubles) -> Watchdog:
-    """The watchdog and its two probes, on what the start has built; counted is what db.py had counted before it. Called on the event loop, whose own limiter of
-    request threads it needs."""
+    """The watchdog and its two probes, on what the start has built; counted is what db.py had counted before it. Called on
+    the event loop, whose own limiter of request threads it needs."""
     e1, hub, lock = running.e1, running.hub, running.lock
     state, edge = cast(E4State, app.state.e4), cast("Edge | None", getattr(app.state, "edge", None))
     threads = anyio.to_thread.current_default_thread_limiter()

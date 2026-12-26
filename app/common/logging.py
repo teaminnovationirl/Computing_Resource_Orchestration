@@ -105,11 +105,12 @@ class _PrivateLog(RotatingFileHandler):
     watchdog's log_not_written (C-1c); logging's own answer, a traceback on stderr, would wait for a paused window with this
     handler's lock held. A file that somebody holds open, which Windows then does not rename, stops only the rotation: the
     lines go on into server.log, and after ROTATE_AGAIN_S it is tried again. logging's own shifts the old files first, so
-    each line cost one of them (C-1c's code review, finding 9)."""
+    each line cost one of them (C-1c's code review, finding 9). not_rotated says why it cannot, "" once it could."""
 
     def __init__(self, path: Path, clock: Clock) -> None:
         super().__init__(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
         self.unwritten: tuple[int, str] = (0, "")
+        self.not_rotated = ""
         self._clock = clock
         self._not_before = float("-inf")  # no rotation until then
 
@@ -127,7 +128,9 @@ class _PrivateLog(RotatingFileHandler):
             self._move_up()
             os.replace(self.baseFilename, f"{self.baseFilename}.next")
             self._move_up()
-        except OSError:
+            self.not_rotated = ""
+        except OSError as exc:  # said by the watchdog: a line from here would come back into this handler
+            self.not_rotated = f"{type(exc).__name__}: {exc}"
             self._not_before = self._clock.monotonic() + ROTATE_AGAIN_S
         self.stream = self._open()
 
@@ -399,6 +402,11 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
 def unwritten() -> tuple[int, str]:
     """How many lines server.log could not take since configure(), and the last reason (C-1c)."""
     return (0, "") if _file is None else _file.unwritten
+
+
+def not_rotated() -> str:
+    """Why server.log could not be rotated at the last try, "" when it could: it grows past its bound meanwhile (C-1c)."""
+    return "" if _file is None else _file.not_rotated
 
 
 def wait_written() -> None:
