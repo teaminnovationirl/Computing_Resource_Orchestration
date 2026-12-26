@@ -47,6 +47,8 @@ from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
+from app.e4_monitoring.setup import Setup
+from app.e4_monitoring.setup import router as setup_router
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, Places, RateLimit,
                                        Spool, disk_error, is_upload, length_of, read_upload)
 
@@ -233,6 +235,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.state.e4 = state
     app.state.auth = state.auth
     app.state.hub = state.hub
+    app.state.setup = Setup(None)  # app/main.py's start gives one with a code while there is no administrator
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _invalid)
     app.add_exception_handler(StarletteHTTPException, _refused)
@@ -243,6 +246,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.include_router(auth_router, prefix="/api")
     app.include_router(accounts_router, prefix="/api")
     app.include_router(classes_router, prefix="/api")
+    app.include_router(setup_router, prefix="/api")
     app.include_router(router, prefix="/api")
     app.include_router(hub_router)
 

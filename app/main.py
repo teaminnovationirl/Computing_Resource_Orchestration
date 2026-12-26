@@ -45,7 +45,7 @@ from starlette.types import Scope
 import app.e3_allocation as e3
 from app.common.clock import Clock, RealClock
 from app.common.db import CONNECT_TIMEOUT_S, Troubles, close_pool, init_pool, troubles, tx
-from app.common.logging import configure, dead_threads_logged, log, wait_written
+from app.common.logging import configure, dead_threads_logged, log, to_window, wait_written
 from app.common.ports import Engines, install
 from app.config import Config
 from app.e1_execution.docker_runner import DockerRunner, worker_env
@@ -61,6 +61,7 @@ from app.e4_monitoring.api import install as install_api
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import E4Service, Liveness, LivenessSweep, Pool, open_liveness_pool
 from app.e4_monitoring.recovery import GRACE_S, Recovery, RecoveryPass, reconcile
+from app.e4_monitoring.setup import new_setup
 from app.edge import LIMITS, PYTHON_ON_WINDOWS, Edge, uvicorn_config
 from app.watchdog import Disk, Parts, Probe, Seen, Watchdog, checks_of
 
@@ -581,6 +582,8 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
         with steps.step("instance_lock"):
             lock = InstanceLock(cfg.database_url)
             stack.push_async_callback(_stop, stops, "instance_lock", lock.close)
+        with steps.step("setup"):
+            app.state.setup, setup_line = new_setup()
         with steps.step("runner"):
             sandbox = _sandbox(seams)
         with steps.step("liveness"):
@@ -633,6 +636,9 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
         raise
     log.info("server_started", ms=_ms_since(started), steps=steps.ms, sandbox=cfg.sandbox_backend,
              policy=cfg.default_policy, pid=os.getpid())
+    if setup_line is not None and not to_window(setup_line):  # never through log: server.log would keep the code
+        log.warning("setup_code_not_shown", reason="this server has no administrator and no window to show the setup code in: "
+                                                   "make one with scripts.add_users")
 
 
 @dataclass(frozen=True)

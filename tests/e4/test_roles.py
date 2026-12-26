@@ -28,6 +28,8 @@ ALWAYS, EVALUATION, BLOCKED = RouteClass.ALWAYS, RouteClass.EVALUATION, RouteCla
 ADDRESS = "10.0.0.1"  # the client address of conftest's client
 DECLARED = {
     ("POST", "/api/auth/login"): (ALWAYS, PUBLIC),
+    ("GET", "/api/setup"): (ALWAYS, PUBLIC),
+    ("POST", "/api/setup"): (ALWAYS, PUBLIC),
     ("POST", "/api/auth/logout"): (ALWAYS, ANYONE),
     ("GET", "/api/me"): (ALWAYS, ANYONE),
     ("POST", "/api/auth/signup"): (ALWAYS, PUBLIC),
@@ -139,7 +141,8 @@ def test_create_apps_app_serves_the_declared_routes_with_one_static_mount_last(d
         if method != "WS":
             reply = client.request(method, re.sub(r"\{[a-z_]+\}", "1", path))
             assert reply.headers["content-type"] == "application/json", (method, path, reply.status_code)
-            assert reply.status_code in (400, 401), (method, path, reply.status_code)  # login's empty body: 400
+            open_to_all = (method, path) == ("GET", "/api/setup")  # the login page asks it before anybody has a token
+            assert reply.status_code in ((200,) if open_to_all else (400, 401)), (method, path, reply.status_code)  # no body: 400
 
 
 def test_the_walk_fails_on_a_route_without_access(app):

@@ -250,6 +250,27 @@ def test_a_window_that_takes_no_output_stops_no_thread(tmp_path: Path, monkeypat
     assert missed == 5000 - len(numbers) > 0
 
 
+def test_a_line_for_the_window_alone_is_in_no_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """Catches the setup code in server.log (E4-10): it is shown between the log's lines, as it is."""
+    configure(tmp_path)
+    log.info("before")
+    assert logging_module.to_window("type this code: ABCD-2345")
+    log.info("after")
+    reset_logging()
+    shown = capsys.readouterr().out.splitlines()
+    assert [json.loads(shown[0])["event"], shown[1], json.loads(shown[2])["event"]] == ["before", "type this code: ABCD-2345", "after"]
+    assert "ABCD-2345" not in (tmp_path / "logs" / "server.log").read_text(encoding="utf-8")
+
+
+def test_without_a_window_nothing_is_shown_and_the_caller_knows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A server without a console (pythonw), and one that has not configured its log or has undone it."""
+    monkeypatch.setattr(sys, "stdout", None)
+    configure(tmp_path)
+    assert not logging_module.to_window("type this code: ABCD-2345")
+    reset_logging()
+    assert not logging_module.to_window("type this code: ABCD-2345")
+
+
 def test_a_window_that_never_takes_output_again_costs_a_stop_one_second(tmp_path: Path,
                                                                        monkeypatch: pytest.MonkeyPatch):
     """Catches a stop that waits for a paused window for ever: the writer gets WINDOW_STOP_S, once, although its handler

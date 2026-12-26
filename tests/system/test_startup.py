@@ -40,8 +40,8 @@ from tests.system.support import (ADMIN, ADMIN_PASSWORD, SLEEP_C, STUDENT, STUDE
 
 pytestmark = pytest.mark.system
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
-STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool", "schema", "instance_lock", "runner", "liveness",
-           "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops", "watchdog"]
+STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool", "schema", "instance_lock", "setup", "runner",
+           "liveness", "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops", "watchdog"]
 # On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
 STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
 STOPPED = ["watchdog", "admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",

@@ -361,11 +361,16 @@ def _locked(t: Tx, account: Account) -> Account:
     raise NotFound("no such account")  # no users row is ever deleted
 
 
+def hold_administrators(t: Tx) -> None:
+    """Until t ends, nobody else makes the first administrator or ends an administrator's access. Before any row's lock."""
+    t.execute(_HOLD_ADMINISTRATORS, (ADMINISTRATORS_KEY,))
+
+
 def _locked_to_end(t: Tx, account: Account) -> Account:
     """account, locked, whose logins are about to end. An administrator's is held with every other administrator's, and
     ApiError 409 when no other one could log in: two who end each other's access at once would else both succeed."""
     if account.role == "administrator":
-        t.execute(_HOLD_ADMINISTRATORS, (ADMINISTRATORS_KEY,))
+        hold_administrators(t)
     found = _locked(t, account)
     if (found.role == "administrator" and found.status == ACTIVE
             and t.execute(_ANOTHER_ADMINISTRATOR, (found.user_id,)).fetchone() is None):

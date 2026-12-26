@@ -21,6 +21,7 @@ from app.e4_monitoring.accounts import (CODE_OPEN, LAST_ADMINISTRATOR, NO_CODE, 
 from app.e4_monitoring.auth import LOGIN_FAILED, Auth, Login
 from app.e4_monitoring.classes import add_members
 from app.e4_monitoring.classlist import Listed
+from app.e4_monitoring.setup import DONE, Setup
 from tests.e4.support import CHEAP_DUMMY, Checks, Hashes, make_person, open_code, open_signup
 from tests.helpers import TempDb, assert_invariants
 
@@ -354,4 +355,21 @@ def test_two_administrators_who_end_each_others_access(db, pool, act):
                                 for who, whom in (names, names[::-1])))
         won = one_of(done, Account if act is block else Given, (409, LAST_ADMINISTRATOR))
         assert account_of(names[won])[0] == "active", turn
+    assert_invariants()
+
+
+def test_two_people_with_the_setup_code(db, auth: Auth, pool):
+    """Race 3: catches two administrators from one code, of whom the second is whoever read the window too."""
+    for turn in range(TIMES):
+        setup = Setup("ABCDEFGH2345")
+        with tx("E4") as t:
+            t.execute("UPDATE users SET status = 'new', password_hash = NULL")
+        users = [f"ADM{turn:03d}{letter}" for letter in "AB"]
+        done = together(pool, *(partial(setup.set_up, auth, "ABCDEFGH2345", user_id, "Asha Rao", PASSWORD, "10.0.0.1")
+                                for user_id in users))
+        won = one_of(done, Login, (409, DONE))
+        with tx("E4") as t:
+            rows = t.execute("SELECT user_id FROM users WHERE role = 'administrator' AND status = 'active'").fetchall()
+            t.execute("DELETE FROM login_sessions")
+        assert rows == [(users[won],)] and not setup.needed, turn
     assert_invariants()
