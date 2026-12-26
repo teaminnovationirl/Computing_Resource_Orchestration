@@ -104,10 +104,10 @@ class JobPage(JobFilter):
 # a lost worker shows neither the lost attempt nor its failure, and one cancelled while it waited (from queued) no
 # attempt. The columns are schemas.job_summary()'s.
 _JOBS: Final = sql.SQL(
-    "SELECT j.job_id, j.user_id, j.type_code, j.language, j.problem_id, p.title, j.state, e.to_state, j.need_class, "
+    "SELECT j.job_id, j.user_id, u.name, j.type_code, j.language, j.problem_id, p.title, j.state, e.to_state, j.need_class, "
     "j.submitted_at, a.started_at, e.at, j.cpu_millicores, j.ram_mib, j.vram_mib, a.peak_ram_mib, "
     "a.end_reason, a.verdict "
-    "FROM jobs j LEFT JOIN problems p ON p.problem_id = j.problem_id "
+    "FROM jobs j LEFT JOIN users u ON u.user_id = j.user_id LEFT JOIN problems p ON p.problem_id = j.problem_id "
     "LEFT JOIN LATERAL (SELECT h.from_state, h.to_state, h.at FROM job_state_history h WHERE h.job_id = j.job_id "
     "AND h.to_state IN ('completed', 'failed', 'cancelled') ORDER BY h.event_id DESC LIMIT 1) e "
     "ON j.state IN ('completed', 'failed', 'cancelled', 'released') "
@@ -195,14 +195,14 @@ def export(user: User, want: JobFilter, zone: timezone) -> Exported:
 
     file = io.StringIO(newline="")
     writer = csv.writer(file, lineterminator="\r\n")
-    writer.writerow(["job", "student", "kind", "language", "problem", "problem_title", "state", "verdict",
+    writer.writerow(["job", "student", "name", "kind", "language", "problem", "problem_title", "state", "verdict",
                      f"submitted ({named})", f"started ({named})", f"ended ({named})", "cpu_millicores", "ram_mib",
                      "vram_mib", "peak_ram_mib"])
-    for (job_id, user_id, type_code, language, problem_id, title, state, outcome, _, submitted_at, started_at, ended_at,
-         cpu, ram, vram, peak, _, verdict) in rows:
-        writer.writerow([job_id, text(user_id), text(KINDS.get(type_code, type_code)), text(LANGUAGES[language]),
-                         problem_id, text(title), text(_shown(state, outcome)), text(verdict), when(submitted_at),
-                         when(started_at), when(ended_at), cpu, ram, vram, peak])
+    for (job_id, user_id, name, type_code, language, problem_id, title, state, outcome, _, submitted_at, started_at,
+         ended_at, cpu, ram, vram, peak, _, verdict) in rows:
+        writer.writerow([job_id, text(user_id), text(name), text(KINDS.get(type_code, type_code)),
+                         text(LANGUAGES[language]), problem_id, text(title), text(_shown(state, outcome)), text(verdict),
+                         when(submitted_at), when(started_at), when(ended_at), cpu, ram, vram, peak])
     return Exported(file.getvalue().encode("utf-8-sig"), len(rows))
 
 

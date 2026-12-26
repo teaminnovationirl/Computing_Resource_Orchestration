@@ -16,7 +16,7 @@ from app.common.db import tx
 from app.common.errors import ApiError
 from app.common.types import AdmissionState, QueueEntry, Vector
 from app.e4_monitoring import api
-from tests.e4.support import (STORED_VECTOR, bearer, make_account, make_bank, session_for, store_attempt, store_job, until,
+from tests.e4.support import (STORED_VECTOR, bearer, give_name, make_account, make_bank, session_for, store_attempt, store_job, until,
                               write_tree)
 from tests.helpers import advance, link_folder, logged, make_job, make_problem
 
@@ -100,7 +100,7 @@ def test_one_caller_refreshes_the_queue_while_the_others_get_the_last_view(db):
             clock.advance(api.QUEUE_EVERY_S)
             barrier = threading.Barrier(10)
 
-            def get(view: api.QueueView = view, barrier: threading.Barrier = barrier) -> list[QueueEntry]:
+            def get(view: api.QueueView = view, barrier: threading.Barrier = barrier) -> list[api.Waiting]:
                 barrier.wait(10)
                 return view.get()
 
@@ -219,6 +219,27 @@ def test_the_queue_hides_other_users_from_a_student_and_is_read_once_a_second(cl
     every = client.get("/api/queue", headers=bearer(staff[1])).json()
     assert [e["user_id"] for e in every] == ["stu_other", me[0]]
     assert [c[0] for c in db.stubs.e2.calls].count("queue_view") == 2
+
+
+def test_the_queue_has_names_for_whoever_sees_the_user_id(client, db, clock):
+    """Catches another student's name shown to a student, and a read of the names for every caller: a name that changes
+    shows once the shared view is a second old."""
+    me, other, staff = _user(), _user(), _user("faculty")
+    give_name(me[0], "Asha K. Rao")
+    give_name(other[0], "Ravi Patil")
+    at = datetime.fromtimestamp(clock.time() - 10, UTC)
+    db.stubs.e2.queue = [QueueEntry(n, user, 3, at, Vector(100, 64))
+                         for n, user in enumerate((other[0], me[0], "stu_gone", other[0]), 7)]
+
+    def names(token: str) -> list[tuple[int, str | None]]:
+        return [(entry["job_id"], entry["name"]) for entry in client.get("/api/queue", headers=bearer(token)).json()]
+
+    assert names(me[1]) == [(7, None), (8, "Asha K. Rao"), (9, None), (10, None)]
+    assert names(staff[1]) == [(7, "Ravi Patil"), (8, "Asha K. Rao"), (9, None), (10, "Ravi Patil")]
+    give_name(other[0], "Ravi S. Patil")
+    assert names(staff[1])[0] == (7, "Ravi Patil")
+    clock.advance(api.QUEUE_EVERY_S)
+    assert names(staff[1])[0] == (7, "Ravi S. Patil")
 
 
 def test_the_admin_routes(client, db):

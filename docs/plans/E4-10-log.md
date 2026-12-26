@@ -56,3 +56,9 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 - tests/system/test_setup_code.py, tests/common/test_log_routing.py, test_logging.py, tests/e4/test_roles.py and race 3: 36 passed. tests/system/test_startup.py, test_server_options.py, test_restart.py and tests/common/test_startup_checks.py: 76 passed, 1 skipped. ruff 0, pyright 0.
 - The start has one step more, `setup`, after `instance_lock`: tests/system/test_startup.py's list of steps names it. When the window cannot take the line, a warning says so (`setup_code_not_shown`), without the code.
 - The automatic security review of 56df5d2, one finding (high): a teacher can put any student on a class list of their own and then make a personal code for them, which logs in as that student; a rename and the history come with it. **Pending, for the owner:** it follows from choice C as approved, so nothing was changed. Each step leaves an event that names the teacher. Ways to close it: for a student who is also in another teacher's class, or whom this teacher neither created nor accepted, only an administrator makes the code.
+
+## Step 8, names in the job answers
+
+- Tests first: 10 failed for the missing name, 117 passed; then tests/e4/test_job_log.py and test_api_reads.py: 127 passed. test_roles.py, test_spelling.py, test_api_errors.py and tests/system/test_lab_exam_fake.py passed with them. ruff 0, pyright 0.
+- A page of the job log looks a name up at most once a job (counted in the plan's nodes). The queue's names are one statement for each refresh of the shared view, after E2's lock is let go.
+- Adapted: a job of the list has 19 fields, the export a column `name` after `student`, so three tests count one column further. No assertion weakened.

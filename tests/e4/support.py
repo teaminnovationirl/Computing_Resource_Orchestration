@@ -60,6 +60,11 @@ def make_person(user_id: str, role: str = "student", status: str = "active", nam
     return user_id
 
 
+def give_name(user_id: str, name: str | None) -> None:
+    with tx("E4") as t:
+        t.execute("UPDATE users SET name = %s WHERE user_id = %s", (name, user_id))
+
+
 def open_signup(faculty_id: str, code: str, name: str = "5A", seconds: float = 7200.0) -> int:
     """A class of faculty_id whose sign up is open with code; returns its id."""
     with tx("E4") as t:

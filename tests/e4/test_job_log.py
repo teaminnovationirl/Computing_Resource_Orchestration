@@ -26,11 +26,11 @@ from app.e2_scheduling.service import insert_job
 from app.e4_monitoring import api, joblog
 from app.e4_monitoring.joblog import JobFilter, read_jobs
 from app.e4_monitoring.state import JobState, transition
-from tests.e4.support import STORED_VECTOR, bearer, make_account, session_for
+from tests.e4.support import STORED_VECTOR, bearer, give_name, make_account, session_for
 from tests.helpers import advance, logged, make_problem
 
 DAY = datetime(2026, 12, 11, tzinfo=UTC)
-FIELDS = ["job_id", "user_id", "type_code", "language", "problem_id", "problem_title", "state", "outcome", "need_class",
+FIELDS = ["job_id", "user_id", "name", "type_code", "language", "problem_id", "problem_title", "state", "outcome", "need_class",
           "submitted_at", "started_at", "ended_at", "cpu_millicores", "ram_mib", "vram_mib", "peak_ram_mib", "end_reason", "verdict"]
 STATES = ["queued", "running", "completed", "failed", "cancelled"]
 # What a filter on the state must find, by the job's stored state and how it last ended (D-320)
@@ -256,8 +256,9 @@ def last_ending(job_id: int) -> str:
     return [at.isoformat() for to_state, at in rows if to_state in ("completed", "failed", "cancelled")][-1]
 
 
-def test_a_job_has_its_18_fields(client, people):
+def test_a_job_has_its_19_fields(client, people):
     problem = make_problem()
+    give_name(people[0], "Asha K. Rao")
     job = store(people[0], "released", language="cpp", problem_id=problem, ending="completed").job_id
     attempt(job, 1, DAY + timedelta(seconds=9), "completed", "Accepted 10/10", 38)
     [found] = client.get("/api/jobs", headers=bearer(session_for(people[0]))).json()
@@ -267,7 +268,7 @@ def test_a_job_has_its_18_fields(client, people):
     assert row is not None
     assert datetime.fromisoformat(found.pop("submitted_at")) == DAY
     assert datetime.fromisoformat(found.pop("started_at")) == DAY + timedelta(seconds=9)
-    assert found == {"job_id": job, "user_id": people[0], "type_code": "code_eval", "language": "cpp",
+    assert found == {"job_id": job, "user_id": people[0], "name": "Asha K. Rao", "type_code": "code_eval", "language": "cpp",
                      "problem_id": problem, "problem_title": row[0], "state": "released", "outcome": "completed",
                      "need_class": 3, "ended_at": last_ending(job), "cpu_millicores": 100, "ram_mib": 64, "vram_mib": 0,
                      "peak_ram_mib": 38, "end_reason": "completed", "verdict": "Accepted 10/10"}
@@ -276,11 +277,22 @@ def test_a_job_has_its_18_fields(client, people):
 def test_a_job_without_a_problem_a_start_or_an_end_has_nulls(client, people):
     waiting, running = store(people[0]).job_id, store(people[0], "running").job_id
     token = session_for(people[0])
-    empty = {"problem_id", "problem_title", "outcome", "started_at", "ended_at", "peak_ram_mib", "end_reason", "verdict"}
+    empty = {"name", "problem_id", "problem_title", "outcome", "started_at", "ended_at", "peak_ram_mib", "end_reason",
+             "verdict"}
     assert {name for name, value in the_job(client, token, waiting).items() if value is None} == empty
     with tx("E1") as t:
         t.execute("INSERT INTO attempts (job_id, attempt_no, started_at) VALUES (%s, 1, %s)", (running, DAY))
     assert {name for name, value in the_job(client, token, running).items() if value is None} == empty - {"started_at"}
+
+
+def test_staff_read_whose_job_it_is_by_name(client, people):
+    """Each row has its own student's name, not the caller's, and an account without one has none."""
+    give_name(people[0], "Asha K. Rao")
+    give_name(people[2], "Prof. Iyer")
+    for student in people[:2]:
+        store(student)
+    found = client.get("/api/jobs?owner=all", headers=bearer(session_for(people[2]))).json()
+    assert [(job["user_id"], job["name"]) for job in found] == [(people[1], None), (people[0], "Asha K. Rao")]
 
 
 def test_a_job_that_hit_its_memory_limit_says_so(client, people):
@@ -339,6 +351,7 @@ def test_a_jobs_detail_says_what_its_row_in_the_list_says(client, people):
     """Every state and ending: the two reads agree. Catches an outcome of the detail read from the first ending, or shown
     for a job that waits again after a lost worker."""
     made, _ = world(people)
+    give_name(people[0], "Asha K. Rao")
     for n, job in enumerate(made):
         if job.outcome in ("completed", "failed"):  # the cancelled ones here never left the queue
             attempt(job.job_id, 1, DAY + timedelta(minutes=n), "completed" if job.outcome == "completed" else "crash", None, n)
@@ -357,7 +370,8 @@ def test_a_jobs_detail_says_what_its_row_in_the_list_says(client, people):
     token = session_for(people[2])
     listed = {job["job_id"]: job for job in client.get("/api/jobs?owner=all", headers=bearer(token)).json()}
     assert len(listed) == len(made) + 2
-    shared = ("language", "problem_id", "problem_title", "state", "outcome", "submitted_at", "verdict")
+    assert {job["name"] for job in listed.values()} == {"Asha K. Rao", None}
+    shared = ("user_id", "name", "language", "problem_id", "problem_title", "state", "outcome", "submitted_at", "verdict")
     for job_id, job in listed.items():
         detail = client.get(f"/api/jobs/{job_id}", headers=bearer(token)).json()
         assert {name: detail[name] for name in shared} == {name: job[name] for name in shared}
@@ -452,10 +466,10 @@ def explained(conn: psycopg.Connection[Any], want: JobFilter, limit: int, option
     return nodes(row[0][0]["Plan"])
 
 
-def ending_probes(conn: psycopg.Connection[Any], want: JobFilter, limit: int = api.JOBS_PAGE) -> int:
-    """How many times the statement looked for a job's last ending."""
+def probes(conn: psycopg.Connection[Any], want: JobFilter, alias: str, limit: int = api.JOBS_PAGE) -> int:
+    """How many times the statement looked for a job's last ending (h) or its student's name (u)."""
     return sum(node["Actual Loops"] for node in explained(conn, want, limit, "ANALYZE")
-               if node.get("Alias") == "h")
+               if node.get("Alias") == alias)
 
 
 @pytest.mark.parametrize(("want", "endings", "least", "most"), [
@@ -467,7 +481,8 @@ def test_a_page_looks_for_at_most_one_ending_a_job(db, want: dict[str, str], end
     """The hostile input budget: a page of 50 looks up 50 endings, and no filter ever more than one a job."""
     many(db, endings)
     with psycopg.connect(db.owner_url) as conn:
-        assert least <= ending_probes(conn, JobFilter.model_validate(want)) <= most
+        assert least <= probes(conn, JobFilter.model_validate(want), "h") <= most
+        assert probes(conn, JobFilter.model_validate(want), "u") <= max(most, 1)
 
 
 @pytest.mark.parametrize("state", ["failed", "cancelled"])
@@ -545,6 +560,7 @@ def test_the_file_is_exactly_this(people):
     """The bytes: a byte order mark, the headers with the zone, CRLF, quotes where RFC 4180 asks for them, the words of
     the pages, and an empty cell for what a job does not have (review focus 5: never "null" or "None")."""
     first = store(people[0], submitted_at=DAY + timedelta(microseconds=999_999))  # no problem, start, end or peak
+    give_name(people[1], "=1+1")
     problem = titled('=1+1, "the sum"')
     second = store(people[1], "released", language="cpp", problem_id=problem, ending="completed",
                    submitted_at=DAY + timedelta(hours=5))
@@ -552,11 +568,11 @@ def test_the_file_is_exactly_this(people):
     ended = datetime.fromisoformat(last_ending(second.job_id)).astimezone(INDIA).strftime("%Y-%m-%d %H:%M:%S")
     data = joblog.export(User(people[2], "faculty"), JobFilter(), INDIA).data
     assert data == ("\ufeff"
-                    "job,student,kind,language,problem,problem_title,state,verdict,submitted (UTC+05:30),"
+                    "job,student,name,kind,language,problem,problem_title,state,verdict,submitted (UTC+05:30),"
                     "started (UTC+05:30),ended (UTC+05:30),cpu_millicores,ram_mib,vram_mib,peak_ram_mib\r\n"
-                    f"{second.job_id},{people[1]},Submit,C++,{problem},\"'=1+1, \"\"the sum\"\"\",completed,Accepted 10/10,"
+                    f"{second.job_id},{people[1]},'=1+1,Submit,C++,{problem},\"'=1+1, \"\"the sum\"\"\",completed,Accepted 10/10,"
                     f"2026-12-11 10:30:00,2026-12-11 10:30:02,{ended},100,64,0,38\r\n"
-                    f"{first.job_id},{people[0]},Run,C,,,queued,,2026-12-11 05:30:00,,,100,64,0,\r\n").encode()
+                    f"{first.job_id},{people[0]},,Run,C,,,queued,,2026-12-11 05:30:00,,,100,64,0,\r\n").encode()
 
 
 @pytest.mark.parametrize(("offset", "name"), [(0, "UTC+00:00"), (-210, "UTC-03:30"), (345, "UTC+05:45")])
@@ -564,18 +580,19 @@ def test_the_headers_name_the_servers_zone(people, offset: int, name: str):
     store(people[0])
     data = joblog.export(User(people[2], "faculty"), JobFilter(), timezone(timedelta(minutes=offset))).data
     [head, row] = rows_of(data)
-    assert head[8:11] == [f"submitted ({name})", f"started ({name})", f"ended ({name})"]
-    assert row[8] == (DAY + timedelta(minutes=offset)).strftime("%Y-%m-%d %H:%M:%S")
+    assert head[9:12] == [f"submitted ({name})", f"started ({name})", f"ended ({name})"]
+    assert row[9] == (DAY + timedelta(minutes=offset)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def test_every_text_cell_goes_through_the_guard(people, monkeypatch):
     """Catches a column added past cell(), which a hostile title alone would not show."""
+    give_name(people[0], "Asha K. Rao")
     job = store(people[0], "completed", problem_id=titled("Sum"))
     attempt(job.job_id, 1, DAY, "completed", "Accepted 1/1", 5)
     monkeypatch.setattr(joblog, "cell", lambda text: f"<{text}>")
     [_, row] = rows_of(joblog.export(User(people[2], "faculty"), JobFilter(), INDIA).data)
-    assert [row[n] for n in (1, 2, 3, 5, 6, 7)] == [f"<{people[0]}>", "<Submit>", "<C>", "<Sum>", "<completed>",
-                                                   "<Accepted 1/1>"]
+    assert [row[n] for n in (1, 2, 3, 4, 6, 7, 8)] == [f"<{people[0]}>", "<Asha K. Rao>", "<Submit>", "<C>", "<Sum>",
+                                                      "<completed>", "<Accepted 1/1>"]
 
 
 def test_the_export_holds_the_jobs_of_the_lists_pages(client, people):
