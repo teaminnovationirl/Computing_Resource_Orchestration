@@ -254,13 +254,13 @@ def test_nothing_that_a_client_sends_is_a_fault_of_the_server(serve: Serve, sysd
                b"Expect: 100-continue", b"Host: " + b"\xff" * 50, b"Cookie: " + b"a=b;" * 1000,
                b"Content-Type: multipart/form-data; boundary=" + b"b" * 300]
     signed_in = b"Authorization: Bearer " + token.encode()
-    requests = [(b"GET", target, b"", login) for target in targets for login in (b"", signed_in)]
+    requests = [(b"POST", b"/api/jobs", b"Content-Type: multipart/form-data; boundary=b\r\nContent-Length: " + zeros + b"9",
+                 signed_in)]  # the first: past a burst of 3 the student's rate answers 429 before the body is read
+    requests += [(b"GET", target, b"", login) for target in targets for login in (b"", signed_in)]
     requests += [(method, b"/api/jobs", header, login) for method in (b"GET", b"POST", b"OPTIONS") for header in headers
                  for login in (b"", signed_in)]
     requests += [(b"POST", b"/api/auth/login", header, b"") for header in headers]
     requests += [(b"GET", b"/js/api.js", header, b"") for header in headers]
-    requests += [(b"POST", b"/api/jobs", b"Content-Type: multipart/form-data; boundary=b\r\nContent-Length: " + zeros + b"9",
-                  signed_in)]
     faults, answered = [], 0
     for method, target, header, login in requests:
         last = b"" if b"Upgrade" in header else b"Connection: close"

@@ -153,3 +153,9 @@ The fixes, each with its test seen failing first (6 new tests, and one of review
 - Two mistakes in my tests: a client that ends its side at once gets no answer (uvicorn's rule, and the edge's), and on Windows the body behind an unread answer is two reads, not one, both counted.
 
 Run: test_edge, test_edge_storm, test_connections, test_log_routing, test_api_errors, test_uploads and test_hub_uvicorn: 214 passed and 2 failed for those two mistakes, which then passed. ruff 0, pyright 0.
+
+### Checked again at the start of step 10 (2026-12-26)
+
+Each fix of the five findings marked fixed (1, 3, 4, 5, 10) was taken out in turn, finding 1 in its four parts, and only its test run. Seven of eight were caught. The eighth was not: with int() back in read_upload(), whose 5,000 zeros are a 500, no test failed, because the storm test sent that request after 15 signed-in POSTs and the student's rate answered 429 before the body was read. The fix itself was right.
+- tests/e4/test_uploads.py: a valid upload whose Content-Length has 5,000 zeros before it is taken (201), 5,000 nines are a 413. tests/system/test_edge_storm.py sends that request first. Both seen failing with int() back, and passing with the fix.
+- The notes promised for the close: review 1's findings 8, 14 and 17 (C-4); review 2's 7, 8 and 9 (C-1c), 7 also told to the owner; the plan's for C-4 (the same tests on Linux) and C-2 (an upload whose rest takes longer than 10 s after a refusal); the owner's amendments 2 (X-5), 3 (C-1c) and 4 (I-1, N-1, N-2).

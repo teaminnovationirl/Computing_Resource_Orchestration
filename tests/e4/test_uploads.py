@@ -406,6 +406,20 @@ def test_content_length_over_the_types_body_is_413_before_any_file_byte(app, stu
         assert (reply.status, reply.pulled) == (413, pulled)
 
 
+@pytest.mark.parametrize(("digits", "status"), [("0" * 5000 + "{}", 201), ("9" * 5000, 413)],
+                         ids=["5,000 zeros before it", "5,000 nines"])
+def test_a_content_length_of_any_number_of_digits_is_read(app, data_dir, student, db, digits, status):
+    """Catches int() on a client's digits, which raises past 4,300 of them: a 500 for a valid upload (C-1a's review 2,
+    finding 1)."""
+    db.stubs.e2.submit_results = [SubmitResult(1042, "queued", 3)]
+    content_type, body = multipart([("workload_type", "code_run")], [("source", "a.py", SOURCE)])
+    reply = drive(app, "POST", "/api/jobs", headers=[("content-type", content_type),
+                                                     ("content-length", digits.format(len(body))),
+                                                     ("authorization", f"Bearer {student[1]}")], chunks=[body])
+    assert reply.status == status, reply.body
+    assert _spool_files(data_dir) == []
+
+
 @pytest.mark.parametrize(("fields", "files", "field", "error"), [
     ([("workload_type", "code_run")], [("source", "a.py", SOURCE), ("input_2", "2.in", b"1")], "input_2",
      "must follow input_1"),
