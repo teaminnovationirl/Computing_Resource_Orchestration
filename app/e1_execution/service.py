@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Sequence
 from functools import partial
 from typing import Final
 
@@ -18,6 +19,7 @@ from app.common.types import Limits
 from app.config import Config
 from app.e1_execution.files import Files
 from app.e1_execution.launcher import Launcher
+from app.e1_execution.problems import publish_problems
 from app.e1_execution.sandbox import SandboxError, SandboxRunner
 from app.e1_execution.supervisor import (WORKER_JOIN_S, Context, ServerFaults, StartBreaker, Supervisor,
                                          stop_and_confirm)
@@ -154,6 +156,9 @@ class E1Service:
         cancelled: ApiError 409 {error, job_id}, which E4-2+3 maps as it maps E2's 409; E2's cancel_queued()
         cancels a queued job."""
         raise ApiError(409, "a job that has left the queue cannot be cancelled yet", job_id=job_id)
+
+    def publish_problems(self, problem_ids: Sequence[int], by: str) -> None:
+        publish_problems(problem_ids, by)
 
     def supervised(self) -> list[int]:
         """The jobs whose supervisor still runs: each attempt's entry goes when its supervisor ends (D-157)."""

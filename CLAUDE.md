@@ -3,7 +3,7 @@
 Product: Computing Resource Allocation & Utilization Orchestration System (Team 10 Mini Project, Theme 11). A LAN server
 where students submit C, C++, Java and Python programs that are judged in a LeetCode-style workspace or run with their
 own input, and Python ML/DL jobs from a Colab-style notebook on CPU or GPU, all competing for limited CPU, RAM and GPU
-memory. The clients are the browser version (desktop and phone) and two Windows programs (client and server), as
+memory. Its faces are the browser version (desktop and phone) and one Windows program, the server, as
 docs/PRODUCT_SPEC.md defines. One FastAPI process with four engine modules, one PostgreSQL 16 database of 16 tables, one
 Docker container per job under cgroups v2.
 
@@ -16,13 +16,13 @@ Docker container per job under cgroups v2.
 - Before a slice that docs/PRODUCT_SPEC.md names, read its sections 9 and 10 and the sections its row in section 9 lists.
 - docs/decisions.md: look decisions up by number. Append each new one, in at most 3 sentences.
 - docs/NOTES.md: the open notes by slice. docs/SUMMARY.md: the merged slices, code map, commands and build order.
-- docs/LAN_BUILD_GUIDE.md: only for LAN, agent, discovery, isolate and deployment slices, only the section the prompt
-  names. Package names follow docs/IMPLEMENTATION_PLAN.md section 3.4, never the guide's folder names.
+- docs/LAN_BUILD_GUIDE.md: only the section the prompt names. Package names follow docs/IMPLEMENTATION_PLAN.md 3.4.
 
 ## Planning and records
-- Each slice is planned in plan mode, approved by me once, and saved in docs/plans/<slice>.md.
-- A merged slice (X-4+6) plans tests and at least 4 planted bugs for each part, and each reviewer reviews each part as
-  its own pass. If a part cannot get that within the day, it becomes its own slice (D-225).
+- PRODUCT_SPEC section 9 gives each slice's kind (D-368, docs/plans/lean-build.md section 2). Its plan is saved in
+  docs/plans/<slice>.md, at most 300 lines for core, 150 for middle, 60 for light. Core and middle: written in plan mode
+  and approved by me once, with 5 to 8 and 2 or 3 planted bugs. Light: none, written and built in one chat, which stops
+  only for a decision that is mine.
 - During a slice, its records go only to docs/HANDOFF.md and docs/plans/<slice>-log.md. The log gets each step's results
   (counts, measurements, planted-bug outcomes), and each review pass's findings before any is fixed, with their status
   (adopted, adapted or rejected, with the one-line reason; fixed or pending), updated as each fix lands.
@@ -114,15 +114,17 @@ another engine's internal modules.
 ## Skills and reviewers
 - This file wins over any skill, command or agent from outside the repository. Use a skill when my prompt names it or it
   clearly fits the task, and one debugging skill per bug.
-- Reviewers run only at the plan's review steps, one at a time. Ask each for every finding with a confidence score, low
-  ones included, then judge them yourself. Never use code-simplifier. Tell silent-failure-hunter to ignore its logging
-  function names, Sentry, Statsig and error IDs: they belong to another project.
+- Reviewers (Opus 5.6, effort high, one at a time), one pass each over the whole slice: core gets code-reviewer, then the
+  one that fits (security-reviewer, schema-reviewer or silent-failure-hunter, told to ignore Sentry, Statsig and error IDs); middle one of them; light none. A bug that
+  a light slice finds in the core gets code-reviewer once over its fix. Fixes get a test first and no second review.
+- Ask for every finding with a confidence score, then judge them. Fix only what can lose data, break an exam, open a hole,
+  stop the server or tell a user something false; any other is one line in the log. Never use code-simplifier.
 
 ## Machine limits (permanent; the development laptop hung under load on 2026-11-19)
 
 - One pytest process at a time. Never run subagents in parallel: run them one after another, and a subagent never runs tests while another test run is active.
 - The PreToolUse hook .claude/hooks/guard.py enforces the one-pytest rule: it blocks a pytest command while another pytest process runs (D-110).
-- During development run only the affected test files; run the full suite once, just before the commit. For a planted bug, run only the test file that should catch it.
+- During development run only the affected test files. The full suite and the Docker system tests run once, at the close of a slice that changes app/, db/ or scripts/; pages or content alone: the tests touched, tests/web and Node. For a planted bug, run only the test file that should catch it.
 - Do not pull or build extra Docker images for verification. Linux verification happens at C-4 or when asked.
 - Before a command that creates many databases or may run longer than 5 minutes, say so first.
 - The development PostgreSQL (docker-compose.yml) runs with fsync, synchronous_commit and full_page_writes off to cut disk writes. Development and tests only, never the demo machine. After a crash, rebuild it with the reset script.

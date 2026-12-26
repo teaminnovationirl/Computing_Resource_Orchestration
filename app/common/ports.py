@@ -6,6 +6,7 @@ transaction, so engines import it from app.e4_monitoring.state.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path  # at run time: typing.get_type_hints() resolves the port's annotations (test_ports)
 from typing import Any, Literal, Protocol
@@ -48,6 +49,10 @@ class E1Port(Protocol):
     def stop(self, job_id: int) -> None: ...      # message 9: stop and confirm; raises StopNotConfirmed
     def cancel(self, job_id: int, by: str) -> None: ...                    # message 9; proposal name
     def check_sandboxes(self) -> None: ...        # D-360: ApiError 409 in the runner's words while none can start
+    def publish_problems(self, problem_ids: Sequence[int], by: str) -> None:
+        """The problems become bank problems (PRODUCT_SPEC section 17), all of them or, with NotFound for an unknown id,
+        none; a repeat changes nothing. by is the user_id who asked, for the log."""
+        ...
 
 
 class E4Port(Protocol):

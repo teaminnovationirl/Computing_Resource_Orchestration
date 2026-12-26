@@ -37,7 +37,8 @@ All on main, in merge order, each with its merge commit.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 - C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
-- C-1c (ready to merge, not yet on main): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
+- C-1c (174200a): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
+- E1-4 (ready to merge, not yet on main): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
 
 ## Code map
 
@@ -68,6 +69,7 @@ app/e1_execution/
 - `fake_runner.py`: FakeRunner, scripted by marker comments, runs no code.
 - `judge.py`: compile and run, verdicts, result.json and cases.json.
 - `files.py`: payloads, cases and run folders under DATA_DIR, safe paths, zip extraction.
+- `problems.py`: a new problem from a folder, checked and stored all of it or nothing; publication to the bank.
 
 app/e2_scheduling/
 - `service.py`: E2Service, the E2Port: submit, requeue, cancel_queued, pause, policy, rebuild, the queue view; TimedLock, E2's lock, which remembers long holds and waits.
@@ -115,13 +117,15 @@ db/, seed_data/ and sandbox/
 - `db/schema.sql`: the 16 tables, checks, triggers and grants. A database older than C-3 is refused at the start: rebuild it.
 - `db/seed.sql`: workload types, demo users, lab sessions 7 and 8, problem 12, the S0 capacity.
 - `db/invariants.sql`: the invariants and leaks queries; each row is a violation.
-- `seed_data/problems/12/`: 10 cases of "Sum of N integers".
+- `seed_data/problems/12/`: "Sum of N integers": the statement, 2 samples, 10 cases. `13/`: "Maximum of N integers": the statement and samples; E2-8 adds the rest.
+- `bench/r1/`: the 20 reference programs for problem 12 and `expected.json`, what each case of each must get.
 - `sandbox/Dockerfile`: the judge image, judge-c:1.
 
 scripts/
 - `reset_db.ps1`, `reset_db.sh`: rebuild the database, the data folders and the capacity (Windows, Linux).
 - `capacity.py`: writes a capacity profile.
 - `add_users.py`: accounts from a CSV file, --reset for new passwords.
+- `add_problem.py`: a problem from a folder; its head describes the folder.
 - `smoke.py`: one Run through a running server.
 - `demo_burst.py`: the demo students and a burst of Runs.
 - `measure_exec.py`: EXEC_ALLOWANCE_S on this machine.
@@ -168,6 +172,7 @@ docker build -t judge-c:1 sandbox/                                 # the judge i
 .venv\Scripts\python -m app.main --host 127.0.0.1 --port 8000      # the server on Docker
 $env:SANDBOX_BACKEND = "fake"                                      # set first: FakeRunner instead, loopback only
 $env:SMOKE_PASSWORD = "..."; .venv\Scripts\python -m scripts.smoke --url http://127.0.0.1:8000 --user USER
+.venv\Scripts\python -m scripts.add_problem FOLDER --owner FAC001  # a problem from a folder, beside a running server too
 .venv\Scripts\pytest -q tests\e4                                   # one engine
 .venv\Scripts\pytest -q                                            # all but Docker's, needs the db service, about 19 min
 .venv\Scripts\pytest -q -m docker                                  # real containers, about 5 min
@@ -179,18 +184,18 @@ Get-Content -Raw db\invariants.sql | docker compose exec -T db psql -U postgres 
 
 The demo students, the burst and the review's walk: docs/DEMO.md. Linux: `. .venv/bin/activate` and `./scripts/reset_db.sh`; the suite has not run there yet (C-4).
 
-Last full results (2026-12-26, slice C-1c at its close, Python 3.13.5, PostgreSQL 16.16):
-- `pytest -q`: 2818 passed, 14 skipped, 86 deselected in 1250 s.
-- `pytest -q -m docker tests/system`: 7 passed in 104 s; all 86 Docker tests last ran at C-3's close. Node: 267 of 267.
+Last full results (2026-12-26, slice E1-4 at its close, ac2f69b, Python 3.13.5, PostgreSQL 16.16):
+- `pytest -q`: 2900 passed, 15 skipped, 88 deselected in 1321 s.
+- `pytest -q -m docker tests/system`: 8 passed in 116 s; R1: 20 of 20 in each of four runs, 44 s the last. All of E1's other Docker tests last ran at C-3's close. Node: 267 of 267.
 - pyright and ruff: 0. db/invariants.sql on the clean checkout's database after the smoke: 0 rows.
-- A clean checkout: reset_db.ps1, the server and smoke.py, every step passed.
+- A clean checkout: reset_db.ps1, the server on Docker, smoke.py, and add_problem.py taking a folder and refusing one with a misspelt name.
 
 ## Build order
 
-D-356, the owner's order of 2026-12-26, with the split of D-359. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
+D-369, the owner's order of 2026-12-26; docs/plans/lean-build.md has the kind of each slice (D-368) and what is dropped. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-1d (next: the limits on requests and log lines; docs/plans/C-1c.md, parts 4 and 5), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
-2. E1-4, E4-10 (accounts), C-6 (their pages), E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
-3. I-1 (interactive Runs, a proposal, D-336), X-3, K-1 (the starter problems), B-5 (the copy check), N-1, N-2, X-7, X-2, X-5.
-4. O-1 (backup, restore, updates), W-1, W-2, R-1 (the release).
-5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything. Then L-1 to L-3, B-1 to B-4 and B-6.
+1. E4-10 with C-6 (accounts and their pages), E2-8, E4-8, C-5a, C-5b, E2-9: a whole evaluation.
+2. C-4 (the lab PC), X-3 (teachers make problems), X-1 with X-2, E4-9 with C-2, K-1 (the starter problems), B-5 (the copy check).
+3. I-1 (the live terminal), E1-3b with X-7 (the ML image, zips, the GPU), N-1 with N-2 (the notebook).
+4. X-5 with C-1d (HTTPS, the limits on requests and log lines), O-1 (backup, restore, updates), W-2, R-1 (the release).
+5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.

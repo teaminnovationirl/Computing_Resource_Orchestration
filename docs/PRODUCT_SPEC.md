@@ -9,14 +9,11 @@ section 9 lists, not the whole file (D-160).
 
 ## 1. Clients and deployment
 
-One backend (the FastAPI server with the four engines) and one API serve three clients. No client
-contains engine logic, and client machines never execute jobs.
+One backend (the FastAPI server with the four engines) and one API serve the browser version and the server program.
+Neither contains engine logic, and client machines never execute jobs.
 
 - **Browser version** (used for the demo): works on desktop and on phones with no app to install.
   Every page is responsive and usable at 360 px width.
-- **Windows client program** (.exe, slice W-1): the same pages in a native window (pywebview, packaged
-  with PyInstaller). It finds the server on the LAN by itself (LAN guide D-21, accepted by D-83) and
-  takes a server address typed by hand as the fallback.
 - **Windows server program** (.exe, slice W-2): starts, stops and monitors the server engine and shows
   the admin console (capacity, queue, workers, running jobs, policy, cancel). The engine needs Linux
   with cgroups v2: on a Windows lab PC it runs in WSL2 with Docker, on a Linux PC natively. Which of
@@ -206,9 +203,8 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 
 - A slice reads sections 9 and 10, the rows of sections 21 and 22 that name it, every other section that names it,
   and section 19 if it builds an API or a page (D-160); Reads lists the sections beyond 9 and 10. (owner decision)
-- Rigor: full is 5 to 8 planted bugs and two reviewers (code review and the one that fits: security, silent
-  failures or incidents); light is 2 or 3 planted bugs and one reviewer (code review). (owner decision for the two
-  levels; the counts proposal)
+- Kind says how a slice is reviewed (D-368; docs/plans/lean-build.md section 2 has the whole rule). Core: two reviewers,
+  one pass each, and 5 to 8 planted bugs. Middle: one reviewer, one pass, and 2 or 3. Light: neither. (owner decision)
 - Sizes S, M and L and the merges E4-2 with E4-3, E4-5 with E4-6 and E4-7, and X-4 with X-6 are proposals; C-5 was
   split into C-5a and C-5b at the P-1 plan review. (proposal)
 - A slice starts only when everything in its Needs column is merged (D-84); built slices are in SUMMARY's status
@@ -216,65 +212,60 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 
 **Must, for the final demo**
 
-| # | Slice | Builds | Needs | Size | Rigor | Reads |
+| # | Slice | Builds | Needs | Size | Kind | Reads |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | E2-7 | section 12's profiles and derived limits; optional vectors; Run's request side (inputs, samples, the payload of section 7); code_run with a problem; the per-student limits of section 15; E2Port.admission_state() with the ages of E2's lock and of the last cycle; a submit's 3 s wait for E2's lock and its active-job check before it; the header-offset check (owner OK of 2026-11-27: for a file, refuse an offset below 0 or above the archive size minus 30, with E1's text, right after the one-member-twice check; "an offset past the end" leaves ONLY_E1 in test_zip_parity); problems' columns, problem_tags and the active-jobs index of section 16, with CLAUDE.md's table count and ownership table; the seed maxima | P-1 | L | full | 2, 3, 7, 12, 15, 16, 17, 19 |
-| 2 | E1-2 | supervisor, worker, launcher, dispatch and stop (plan 9.4 to 9.7); judged runs with the problem's memory; Run's input list and result.json runs[] (section 7); the python_ml run path for prog.py, without figures and log streaming (N-2; payload.zip moved to E1-3, D-212); the start-failure breaker of section 20, D-06 kept (D-216); the linked-output regression test of section 19; the bound on results kept on disk (D-215) and the worker's stderr logged before its removal (D-217) | E2-7 | L | full | 2, 3, 7, 12, 19, 20 |
-| 3 | E4-2+3 | login, sessions and scripts/add_users.py (plan 10.1); the REST core (plan 10.2): errors, upload spooling of the source and the inputs, the route classes of section 19, jobs, the Run result, problem statement and samples, resources, queue, admin policy and status; the role matrix; the login throttle, the per-user request limits and the security headers of section 19 | E2-7 | L | full | 4, 6, 7, 12, 17, 19 |
-| 4 | E4-4 | the hub (plan 10.4) with the topics of section 15, auth, subscriptions with ownership checks, bounded queues and coalescing; sitting_id in job_state; a sequence number per topic and socket pings; the hub's access query, socket caps and checks, allow-listed events (section 19) | E4-2+3 | M | full | 13, 15, 17, 19, 20 |
-| 5 | E4-5+6+7 | liveness and sweep, recover() and the startup reconciliation (plan 10.5 to 10.7); the stall grace, a pool of 2 connections of their own, reconcile_done and the lost-workers alert (section 20) | E1-2 | L | full | 20 |
-| 6 | C-1 | app/main.py, stub swaps 1 to 7 (plan 12.2), the system tests on FakeRunner; the advisory lock against a second instance, the watchdog (E2's lock and cycle ages, clock steps), log rotation and the staff alerts of section 20; uvicorn with --no-proxy-headers and --ws-max-size 8192 (section 19) | 1 to 5 | M | full | 7, 12, 15, 19, 20 |
+| 1 | E2-7 | section 12's profiles and derived limits; optional vectors; Run's request side (inputs, samples, the payload of section 7); code_run with a problem; the per-student limits of section 15; E2Port.admission_state() with the ages of E2's lock and of the last cycle; a submit's 3 s wait for E2's lock and its active-job check before it; the header-offset check (owner OK of 2026-11-27: for a file, refuse an offset below 0 or above the archive size minus 30, with E1's text, right after the one-member-twice check; "an offset past the end" leaves ONLY_E1 in test_zip_parity); problems' columns, problem_tags and the active-jobs index of section 16, with CLAUDE.md's table count and ownership table; the seed maxima | P-1 | L | core | 2, 3, 7, 12, 15, 16, 17, 19 |
+| 2 | E1-2 | supervisor, worker, launcher, dispatch and stop (plan 9.4 to 9.7); judged runs with the problem's memory; Run's input list and result.json runs[] (section 7); the python_ml run path for prog.py, without figures and log streaming (N-2; payload.zip moved to E1-3, D-212); the start-failure breaker of section 20, D-06 kept (D-216); the linked-output regression test of section 19; the bound on results kept on disk (D-215) and the worker's stderr logged before its removal (D-217) | E2-7 | L | core | 2, 3, 7, 12, 19, 20 |
+| 3 | E4-2+3 | login, sessions and scripts/add_users.py (plan 10.1); the REST core (plan 10.2): errors, upload spooling of the source and the inputs, the route classes of section 19, jobs, the Run result, problem statement and samples, resources, queue, admin policy and status; the role matrix; the login throttle, the per-user request limits and the security headers of section 19 | E2-7 | L | core | 4, 6, 7, 12, 17, 19 |
+| 4 | E4-4 | the hub (plan 10.4) with the topics of section 15, auth, subscriptions with ownership checks, bounded queues and coalescing; sitting_id in job_state; a sequence number per topic and socket pings; the hub's access query, socket caps and checks, allow-listed events (section 19) | E4-2+3 | M | core | 13, 15, 17, 19, 20 |
+| 5 | E4-5+6+7 | liveness and sweep, recover() and the startup reconciliation (plan 10.5 to 10.7); the stall grace, a pool of 2 connections of their own, reconcile_done and the lost-workers alert (section 20) | E1-2 | L | core | 20 |
+| 6 | C-1 | app/main.py, stub swaps 1 to 7 (plan 12.2), the system tests on FakeRunner; the advisory lock against a second instance, the watchdog (E2's lock and cycle ages, clock steps), log rotation and the staff alerts of section 20; uvicorn with --no-proxy-headers and --ws-max-size 8192 (section 19) | 1 to 5 | M | core | 7, 12, 15, 19, 20 |
 | | **Progress demo** (after C-1, 6 slices) | | | | | |
-| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1, E4-10 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
-| 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | full | 15, 16, 17, 20 |
-| 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
-| 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | light | 6, 7, 11, 13, 18, 19, 20 |
-| 11 | C-5b | the faculty live monitor with extend, end, lock and every other control; confirmations, the board's age and active job ages | C-5a | M | light | 13, 18, 19, 20 |
+| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1, E4-10 | L | core | 11, 13, 14, 15, 16, 17, 19, 20 |
+| 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | core | 15, 16, 17, 20 |
+| 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | core | 11, 13, 14, 15, 16, 17, 19, 20 |
+| 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | middle | 6, 7, 11, 13, 18, 19, 20 |
+| 11 | C-5b | the faculty live monitor with extend, end, lock and every other control; confirmations, the board's age and active job ages | C-5a | M | middle | 13, 18, 19, 20 |
 | | **Checkpoint: ready for the lab PC** (11 slices) | | | | | |
-| 12 | E1-3 | DockerRunner, both images, the stack ulimit, peak memory per exec, EXEC_ALLOWANCE_S measured; /out capped; the linked-output regression test; GPU parts if the PC is ready (plan 9.3); the python_ml payload.zip path moved from E1-2 (D-212: the unpack in a child process with OS limits and section 21's archive row, BadArchive's ending, main.py's run, the archive's removal), the first item deferred past the demo if this slice runs long | E1-2 | L | full | 1, 2, 3, 5, 12, 19, 20 |
+| 12 | E1-3 | DockerRunner, both images, the stack ulimit, peak memory per exec, EXEC_ALLOWANCE_S measured; /out capped; the linked-output regression test; GPU parts if the PC is ready (plan 9.3); the python_ml payload.zip path moved from E1-2 (D-212: the unpack in a child process with OS limits and section 21's archive row, BadArchive's ending, main.py's run, the archive's removal), the first item deferred past the demo if this slice runs long | E1-2 | L | core | 1, 2, 3, 5, 12, 19, 20 |
 | 13 | E1-4 | R1 reference programs (plan 9.9), the statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems() | E1-3 | S | light | 6, 7, 12, 13, 17, 19 |
-| 14 | C-4 | the lab evaluation and the baseline's lab-exam scenario (plan 16.2) on Docker, the README with section 20's runbooks and deployment notes, scripts/backup.sh; a browser demo with real code | C-1, C-5b, E1-4 | M | full | 1, 13, 20 |
-| 15 | X-1 | cancel (FR-10, plan 9.7) | C-4 | S | full | 17, 19, 20 |
-| 16 | E4-9 | the bank API (filters, status, submissions, GET /api/jobs/{id}/first_failing) and the practice sittings view | E4-8 | M | full | 6, 7, 14, 16, 17, 19 |
-| 17 | C-2 | bank list, problem page, playground, practice pages, my jobs and job detail, on C-5a's workspace; split like C-5 if it cannot hold to about a day | E4-9 | L | light | 6, 7, 11, 14, 18, 19 |
-| 18 | C-3 | the admin console; the job log for faculty and administrators with its filters and its CSV export, and a job's page; each role on its own page after login; jobs.language and attempts.peak_ram_mib (D-316, D-317; the system monitor came with the review pages) | E4-2+3, E4-4 | L | full | 15, 16, 17, 18, 19 |
+| 14 | C-4 | the lab evaluation and the baseline's lab-exam scenario (plan 16.2) on Docker, the README with section 20's runbooks and deployment notes, scripts/backup.sh; a browser demo with real code | C-1, C-5b, E1-4 | M | middle; core for what it changes in app/ | 1, 13, 20 |
+| 15 | X-1 | cancel (FR-10, plan 9.7) | C-4 | S | core | 17, 19, 20 |
+| 16 | E4-9 | the bank API (filters, status, submissions, GET /api/jobs/{id}/first_failing) and the practice sittings view | E4-8 | M | middle | 6, 7, 14, 16, 17, 19 |
+| 17 | C-2 | bank list, problem page, playground, practice pages, my jobs and job detail, on C-5a's workspace; split like C-5 if it cannot hold to about a day | E4-9 | L | middle | 6, 7, 11, 14, 18, 19 |
+| 18 | C-3 | the admin console; the job log for faculty and administrators with its filters and its CSV export, and a job's page; each role on its own page after login; jobs.language and attempts.peak_ram_mib (D-316, D-317; the system monitor came with the review pages) | E4-2+3, E4-4 | L | middle | 15, 16, 17, 18, 19 |
 | 19 | X-4+6 | one KPI run per NFR (plan 13, trimmed), the simulated lab evaluation of section 15 (300 students, a last-minute burst, a reconnect storm), the report | C-4 | M | light | 15, 20 |
-| 20 | Q-3 | the final audit, mainly security | 1 to 19 | M | full | all |
+| 20 | Q-3 | the final audit, mainly security | 1 to 19 | M | the audit | all |
 | | **Final demo** (20 slices) | | | | | |
 
-**Should, if time remains, in this order**
+**Should** (section 10 has the order)
 
-| Slice | Builds | Needs | Size | Rigor | Reads |
+| Slice | Builds | Needs | Size | Kind | Reads |
 | --- | --- | --- | --- | --- | --- |
-| X-3 | faculty authoring: problems (statement, samples, cases, limits, tags, difficulty, a reference solution with suggested limits) and evaluation setup (problems with points and order, window, languages, roster, IP range, preview as a student, publish); until then scripts/add_problem.py and scripts/add_evaluation.py | C-4 | L | full | 6, 12, 13, 14, 16, 17, 18, 19 |
-| I-1 | interactive Runs: a live terminal in the playground over a WebSocket of its own, the program under a pseudo-terminal in the same sandbox; one session a student, an idle timeout, a session cap, CPU time limited apart from waiting time, a small CPU booking that may use idle cores and never more than one; own work only, never in evaluations (D-336, proposal) | C-2 | L | full | 7, 12, 17, 18, 19 |
-| N-1 | the notebook, simplest version (section 8) | C-4 | L | light | 3, 8, 12, 17, 18, 19 |
-| N-2 | figures, log streaming, .ipynb, dataset upload and output download | N-1 | M | light | 3, 8, 12, 17, 18, 19 |
-| X-7 | GPU jobs on the lab PC: the GPU profile and pinning; the python_ml import scan of section 12, moved from E2-7 (D-197) | E1-3 | M | full | 3, 12, 21 |
-| X-2 | the health guard (plan 10.8), with a pause on low free disk (section 20) | C-1 | S | full | 15, 20 |
-| X-5 | TLS; log rotation moved to C-1 | C-4 | S | light | 1 |
-| W-1 | the Windows client program | C-2 | S | light | 1, 18 |
-| W-2 | the Windows server program, with O-1's backup, restore and update as buttons and E4-10's setup code | C-3, O-1 | M | light | 1, 18 |
+| X-3 | faculty authoring: problems (statement, samples, cases, limits, tags, difficulty, a reference solution with suggested limits) and evaluation setup (problems with points and order, window, languages, roster, IP range, preview as a student, publish); until then scripts/add_problem.py and scripts/add_evaluation.py | C-4 | L | middle | 6, 12, 13, 14, 16, 17, 18, 19 |
+| I-1 | interactive Runs: a live terminal in the playground over a WebSocket of its own, the program under a pseudo-terminal in the same sandbox; one session a student, an idle timeout, a session cap, CPU time limited apart from waiting time, a small CPU booking that may use idle cores and never more than one; own work only, never in evaluations (D-336, proposal) | C-2 | L | core | 7, 12, 17, 18, 19 |
+| N-1 | the notebook, simplest version (section 8) | C-4 | L | middle | 3, 8, 12, 17, 18, 19 |
+| N-2 | figures, log streaming, .ipynb, dataset upload and output download | N-1 | M | middle | 3, 8, 12, 17, 18, 19 |
+| X-7 | GPU jobs on the lab PC: the GPU profile and pinning; the python_ml import scan of section 12, moved from E2-7 (D-197) | E1-3 | M | core | 3, 12, 21 |
+| X-2 | the health guard (plan 10.8), with a pause on low free disk (section 20) | C-1 | S | core | 15, 20 |
+| X-5 | TLS; log rotation moved to C-1 | C-4 | S | core | 1 |
+| W-2 | the Windows server program, with O-1's backup, restore and update as buttons and E4-10's setup code | C-3, O-1 | M | middle | 1, 18 |
 
 **For the product** (D-356: the slices are owner decisions, every number and mechanism in them a proposal that the
 slice's own plan settles; docs/plans/product-slices.md says what was missing)
 
-| Slice | Builds | Needs | Size | Rigor | Reads |
+| Slice | Builds | Needs | Size | Kind | Reads |
 | --- | --- | --- | --- | --- | --- |
-| E4-10 | accounts, server side, by section 19's rules: names and classes; sign up, change of password, personal codes; the staff routes with the class list's import; the first administrator of a new install; db/seed.sql split into what every install needs and the demo data, which is loaded only when asked for | C-1c, C-1d | L | full | 16, 17, 19, 21, 23 |
-| C-6 | the pages for it: sign up, first setup, my account, people and classes; names beside the USN in the job log, the console and a job's page | E4-10 | M | full | 18, 19 |
+| E4-10 | accounts, server side, by section 19's rules: names and classes; sign up, change of password, personal codes; the staff routes with the class list's import; the first administrator of a new install; db/seed.sql split into what every install needs and the demo data, which is loaded only when asked for | C-1c | L | core | 16, 17, 19, 21, 23 |
+| C-6 | the pages for it: sign up, first setup, my account, people and classes; names beside the USN in the job log, the console and a job's page | E4-10 | M | middle | 18, 19 |
 | K-1 | the starter problems: about 40 original ones over the usual topics, each with a statement, samples, hidden cases, limits, tags, a difficulty and a reference solution in every language, all of them run through the judge | X-3 | M | light | 6, 12 |
-| B-5 | the copy check after a lab evaluation, moved up from section 24: pairs of similar final submissions side by side for the evaluation's faculty to judge; it never marks anyone by itself | C-5b, X-3 | M | full | 13, 19, 21, 24 |
-| O-1 | backup, restore and updates: a backup every night and before each update, to a second disk or a USB drive; a restore that a test proves; numbered changes of the schema, applied at the start after a backup, so that a new version keeps the data; a server older than its database refuses to start | C-4 | L | full | 16, 20 |
+| B-5 | the copy check after a lab evaluation, moved up from section 24: pairs of similar final submissions side by side for the evaluation's faculty to judge; it never marks anyone by itself | C-5b, X-3 | M | middle | 13, 19, 21, 24 |
+| O-1 | backup, restore and updates: a backup every night and before each update, to a second disk or a USB drive; a restore that a test proves; numbered changes of the schema, applied at the start after a backup, so that a new version keeps the data; a server older than its database refuses to start | C-4 | L | core | 16, 20 |
 | R-1 | the release: the product's name and logo set in one place, and a version number on the pages and in the log; short guides for a student, a teacher and an administrator; our licence and the notices of the open source parts we ship; a support file with logs, version and settings and never a password, a token or a student's code; a demo mode with sample classes, problems and a finished evaluation, for a pitch | O-1, W-2 | M | light | 1, 18 |
 
-**After the demo**
-
-| Slice | Builds | Needs | Size | Rigor | Reads |
-| --- | --- | --- | --- | --- | --- |
-| L-1 to L-3 | LAN discovery and agent, per the LAN guide | W-1 | M each | light | 1 |
-| B-1 to B-4, B-6 | the bonus of section 24 | Q-3 | S or M | light | 24 |
-| Q-2 | folded into each slice's reviews | | | | |
+**Dropped** (D-369), each until a college asks for it: L-1 to L-3 (the agent on each lab PC and its discovery of the
+server), W-1 (the Windows client), B-1 to B-4 and B-6 (charts of time and memory, a runtime percentile, mock tests made by
+students). Q-2 was folded into each slice's reviews.
 
 ## 10. Build order and the lab PC checkpoint
 
@@ -293,12 +284,16 @@ slice's own plan settles; docs/plans/product-slices.md says what was missing)
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
-- Order since 2026-12-26 (D-356, D-359), which replaces the ones above: C-1c, C-1d, E1-3b, E1-4, E4-10, C-6, E2-8,
-  E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2, I-1, X-3, K-1, B-5, N-1, N-2, X-7, X-2, X-5, O-1, W-1,
-  W-2, R-1, X-4+6, Q-3; then L-1 to L-3, B-1 to B-4 and B-6. (owner decision)
+- Order since 2026-12-26 (D-369, docs/plans/lean-build.md section 3), which replaces the ones above; slices joined by
+  "with" share one plan, one branch and one close: 1 E1-4; 2 E4-10 with C-6; 3 E2-8; 4 E4-8; 5 C-5a; 6 C-5b; 7 E2-9;
+  8 C-4; 9 X-3; 10 X-1 with X-2; 11 E4-9 with C-2; 12 K-1; 13 B-5; 14 I-1; 15 E1-3b with X-7; 16 N-1 with N-2; 17 X-5
+  with C-1d; 18 O-1; 19 W-2; 20 R-1; 21 X-4+6; 22 Q-3. (owner decision)
+- C-1d waits for X-5 and then covers every route that exists, sign up included: it has to be there before the first
+  college, not before the exam pages. E1-3b comes just before the notebook, the first slice that needs it.
+  (owner decision)
 - Accounts come before E2-8 because evaluations need classes and names: built after them, the exam pages, the monitor
   and the export would all be opened again. X-4+6 and Q-3 stay last, so that they cover everything. (owner decision)
-- I-1 comes after C-2 and before X-3 (D-336, D-356), and E2-8 also builds the playground memory of D-335. (proposal)
+- I-1 comes after C-2 (D-336, D-369), and E2-8 also builds the playground memory of D-335. (proposal)
 - The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
   colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
 
@@ -1063,11 +1058,11 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | E2Port.set_reserve(lab_session_id, on, by) | the reserve switch, in memory (section 15) | E2-9 | proposal |
 | E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases are hidden | E2-8 | proposal |
 | E1Port.check_sandboxes() | read-only: asks the runner what the server's start asks (Docker answers, on cgroup version 2, the image is there); ApiError 409 in its words while no program can start; up to 20 s, so never under a lock | C-1c | owner decision (D-360) |
-| E1Port.publish_problems(problem_ids, by) | visibility bank, idempotent; EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
+| E1Port.publish_problems(problem_ids, by) | visibility bank for all of them, or NotFound for an unknown id and none; idempotent; from E2-8 EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
 
 ## 18. Pages
 
-Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native window.
+Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-2 shows the administrators' in a native window.
 
 | Page | Users | What | Slice | Tag |
 | --- | --- | --- | --- | --- |
@@ -1380,11 +1375,6 @@ failure.
 
 ## 24. Bonus, after the demo
 
-- B-1: a per-case time chart on the job page. (owner decision)
-- B-2: the runtime percentile among the accepted submissions of the problem. (owner decision)
-- B-3: memory per case, if it can be measured per case; test_results would gain peak_ram_mib, a schema change.
-  (owner decision; the column proposal)
-- B-4: a growth curve of time against an optional input size per case. (owner decision)
+- B-1 to B-4 and B-6 are dropped until a college asks for one of them (D-369). (owner decision)
 - B-5: moved up to section 9, For the product (D-356): the copy check of the final submissions after a lab evaluation.
   (owner decision)
-- B-6: student-made mock tests from bank topics. (owner decision)
