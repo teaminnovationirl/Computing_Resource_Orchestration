@@ -43,3 +43,16 @@ Rulings:
 - queue_resync names its jobs in the text and has no job_id, since it may be about several.
 - server_restarted counts every row of plan 10.7's table, an admitted job too; its text gives each row's number and the names of the broken rules.
 - hub_tick_failed names the part that failed (watchdog, alerts or timers), and the parts no longer stop each other.
+
+## Step 3: how the watchdog works (2026-12-26)
+
+- app/watchdog.py: Found, Look, Held, Rise, Probe, Watchdog. New tests: test_watchdog.py 21 (23 to 30 of the plan, and one each for the tools of the checks and the stop). Seen failing first because the module did not exist.
+- Runs: tests/common/test_watchdog.py 21 passed in 6 s, the wake-up's race 100 times among them. ruff 0, pyright 0.
+
+Rulings:
+- Lateness is measured from the beginning of the look before. A look that was itself held up for over 5 s, by a log on a disk that hangs for example, therefore counts as a stall too: what the checks measured over it cannot be trusted either.
+- After a late look the two clocks are compared anew, without an alert: over a sleep they may part by more than 2 s, and a wake-up is one alert.
+- A check that raises keeps the alerts it had raised: nobody looked, so nothing is over.
+- The kinds that happen once go the same way as the others, so one that comes back every second is one alert a minute. Their alert_over changes nothing on the board.
+- check_failing is one alert that names every broken check.
+- A probe that raises is a WARNING when its failure starts or changes; the alert is the check's to raise.
