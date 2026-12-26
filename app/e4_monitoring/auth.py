@@ -442,12 +442,13 @@ class Auth:
     @staticmethod
     def report(seen: Trial, stored_id: str | None, address: str, event: str = "login_failed") -> None:
         """A failed attempt's log lines and its alert. stored_id names a known account only: a password typed into the
-        user_id box must not reach the log. A wrong code for nobody's ID is DEBUG: it costs neither a login nor a hash, and
-        a new ID each time would turn server.log over."""
+        user_id box must not reach the log. A wrong personal code for nobody's ID is DEBUG: it costs neither a login nor a
+        hash, and a new ID each time would turn server.log over. A wrong setup code stays a line: somebody tried to claim
+        the server."""
         if seen.finished.alert is not None:
             _alert_failures(address_key(address), seen.finished.alert)
         if stored_id is None:
-            (log.info if event == "login_failed" else log.debug)(event, engine="E4", known=False, address=address)
+            (log.debug if event == "code_failed" else log.info)(event, engine="E4", known=False, address=address)
             return
         log.info(event, engine="E4", known=True, user_id=stored_id, address=address)
         if seen.finished.delay_s is not None:
