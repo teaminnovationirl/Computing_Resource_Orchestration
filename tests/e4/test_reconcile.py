@@ -471,6 +471,26 @@ def test_a_start_that_finds_cut_off_jobs_says_so_and_one_that_finds_none_says_no
     assert_invariants(settled=True)
 
 
+def test_a_start_that_cannot_settle_every_job_says_how_many(db: TempDb, data: Path, restart: Callable[[], Restarted],
+                                                             monkeypatch: pytest.MonkeyPatch):
+    """The silent failure review, pass 2, finding 11. Catches "they start again by themselves" said alone while jobs are
+    left over, which get an alert of their own only minutes later."""
+    stuck, _ = make_job("running"), make_job("running")
+    stop = E1Service.stop
+
+    def stop_all_but_one(self: E1Service, job_id: int) -> None:
+        if job_id == stuck:
+            raise StopNotConfirmed("test: a sandbox is left")
+        stop(self, job_id)
+
+    monkeypatch.setattr(E1Service, "stop", stop_all_but_one)
+    counts = reconcile(restart().recovery, Config(data_dir=data))
+    assert (counts["running"], counts["kept"], counts["unfinished"]) == (2, 1, 0)
+    assert [alert["detail"] for alert in alerts(db, "server_restarted")] == [
+        "jobs cut off: 2 running, of which 1 is not settled yet"]
+    assert_invariants()
+
+
 def test_a_start_that_finds_a_broken_rule_names_it(db: TempDb, data: Path, restart: Callable[[], Restarted]):
     """Catches a broken invariant found at a start that only server.log knows."""
     with tx("E3") as t:

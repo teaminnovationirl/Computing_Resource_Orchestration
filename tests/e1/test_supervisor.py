@@ -236,8 +236,10 @@ def test_a_stop_that_cannot_be_confirmed_releases_nothing(rig: Rig, clock: FakeC
     clock.advance(rig.config.stop_confirm_timeout_s)
     rig.settle(job)
     assert rig.state(job) == "running" and rig.holds(job) and rig.calls("e3.release") == []
-    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id} in rig.db.stubs.hub.events
-    assert logged(json_log, "stop_not_confirmed")[0]["level"] == "ERROR"
+    [line] = logged(json_log, "stop_not_confirmed")
+    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id,
+            "detail": f"StopNotConfirmed: {line['error']}"} in rig.db.stubs.hub.events
+    assert line["level"] == "ERROR"
 
 
 # ---- before the sandbox runs ----------------------------------------------------------------------------
@@ -268,7 +270,8 @@ def test_a_bug_before_running_ends_the_job_as_the_servers_failure(rig: Rig, monk
     assert rig.reasons(job)[-2:] == [("cancelled", "E1", "the server failed to run the job"),
                                      ("released", "E3", "release committed")]
     assert rig.attempts(job)[0][3] == "crash" and sandboxes(rig, job) == []
-    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id} in rig.db.stubs.hub.events
+    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id,
+            "detail": "RuntimeError: a bug in the running transaction"} in rig.db.stubs.hub.events
     assert logged(json_log, "supervisor_failed")[0]["level"] == "ERROR"
     assert_invariants(settled=True)
 
@@ -342,7 +345,8 @@ def test_a_dropped_connection_in_a_registered_job_ends_in_a_requeue(db: TempDb, 
     rig.settle(job)
     assert rig.state(job) == "running" and rig.holds(job) and sandboxes(rig, job)  # left to E4 as it was
     assert rig.reasons(job)[-1] == ("running", "E1", "sandbox started") and rig.calls("e4.close_worker") == []
-    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id} in db.stubs.hub.events
+    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id,
+            "detail": "OperationalError: server closed the connection unexpectedly"} in db.stubs.hub.events
     assert [line["job_id"] for line in logged(json_log, "attempt_left_to_e4")] == [job.job_id]
     assert rig.recover(job)  # E4's sweep: no beat came, so the worker is lost
     assert rig.one("SELECT state::text, retry_count FROM jobs WHERE job_id = %s", (job.job_id,)) == ("queued", 1)
@@ -581,6 +585,26 @@ def test_a_supervisor_that_cannot_start_ends_its_attempt_at_dispatch(rig: Rig, m
     assert_invariants(settled=True)
 
 
+@pytest.mark.parametrize(("how", "kind"), [("the database is down", "attempt_left_for_recovery"),
+                                           ("the job was moved", "attempt_end_refused")])
+def test_a_job_whose_supervisor_and_whose_cancel_fail_is_not_called_cancelled(rig: Rig, monkeypatch: pytest.MonkeyPatch,
+                                                                             how: str, kind: str):
+    """The silent failure review, pass 2, finding 6. Catches staff told that a job has to be sent again before it is
+    cancelled: when it cannot be, Recovery runs it again by itself."""
+    def start(self: Supervisor) -> None:
+        raise RuntimeError("can't start new thread")
+
+    def cancel(self: Supervisor, _reason: str, _end_reason: str) -> None:
+        if kind == "attempt_left_for_recovery":
+            raise psycopg.OperationalError(how)
+
+    monkeypatch.setattr(Supervisor, "start", start)
+    monkeypatch.setattr(Supervisor, "_cancel", cancel)
+    job = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    rig.start(job)
+    assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [kind]
+
+
 def test_a_runner_that_cannot_tell_never_confirms_a_stop(rig: Rig, json_log: Path):
     """Whatever a runner raises while listing its sandboxes is no confirmation (invariant 4): stop_not_confirmed,
     alerted, nothing released."""
@@ -588,8 +612,10 @@ def test_a_runner_that_cannot_tell_never_confirms_a_stop(rig: Rig, json_log: Pat
     rig.runner.list_error = OSError("docker did not answer")
     rig.run(job)
     assert rig.state(job) == "running" and rig.holds(job)
-    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id} in rig.db.stubs.hub.events
-    assert "OSError" in logged(json_log, "stop_not_confirmed")[0]["error"]
+    [line] = logged(json_log, "stop_not_confirmed")
+    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id,
+            "detail": f"StopNotConfirmed: {line['error']}"} in rig.db.stubs.hub.events
+    assert "OSError" in line["error"]
 
 
 DYING_CHILD = "import sys\nprint('{\"t\": \"beat\"}', flush=True)\nsys.exit(3)\n"

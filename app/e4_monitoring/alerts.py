@@ -75,7 +75,8 @@ WORDS: Final[dict[str, Words]] = {
         "Jobs wait, none runs, and nothing is paused.", "Wait 4 minutes, then restart the server program.", True),
     "jobs_failing": Words(
         "Programs end by a fault of the server, not of the students.",
-        "Check that Docker runs, then run a small program yourself. If it fails too, restart the server program.",
+        "Check that Docker runs and that the disk is not full, then run a small program yourself. If it fails too, "
+        "restart the server program.",
         True),
     "uploads_full": Words(
         "All places for sending programs are taken, so others cannot send theirs.",
@@ -99,7 +100,7 @@ WORDS: Final[dict[str, Words]] = {
         "On a laptop restart Docker Desktop. Otherwise set the time sync.", True),
     "server_stalled": Words(
         "The server stood still: the PC slept or was overloaded.",
-        "Keep the PC from sleeping. Running jobs start again by themselves."),
+        "Keep the PC from sleeping. A program that ran may have ended with its time limit: then it has to be sent again."),
     "disk_low": Words("The disk with the server's files is almost full.", "Free some space.", True),
     "disk_silent": Words(
         "The disk with the server's files does not answer.", "Check the disk, then restart the PC.", True),
@@ -107,7 +108,7 @@ WORDS: Final[dict[str, Words]] = {
         "The server cannot write its log.",
         "Free some space, and close programs that have server.log open.", True),
     "database_unreachable": Words(
-        "The database does not answer.", "Start it. Jobs wait, and nothing is lost.", True),
+        "The database does not answer.", "Start it. Waiting jobs are kept. Programs that ran may run again.", True),
     "database_refuses_writes": Words(
         "The database cannot save anything: its disk is full, it only reads, or its files are damaged.",
         "Free space on its disk (on a laptop Docker Desktop's) and restart it. If the files are damaged, stop the "
@@ -130,10 +131,12 @@ WORDS: Final[dict[str, Words]] = {
     "check_failing": Words(
         "One of the server's own checks does not work.", "Keep server.log and restart the server program.", True),
     "after_commit_failed": Words(
-        "A step after a saved change failed. A page may show old data.", "Load the page again."),
+        "A step after a saved change failed. A job may start late, or a page may show old data.",
+        "Load the page again. A job that did not start is put right within about 4 minutes."),
     # the hub's
     "watchdog_silent": Words(
-        "The server's own checks have stopped. New problems may not show here.", "Restart the server program.", True),
+        "The server's own checks have stopped. New problems may not show here, and those shown may be over.",
+        "Restart the server program.", True),
     # E2's
     "submit_commit_unknown": Words(
         "A Run or a Submit may or may not have been accepted.", "Look at the job list before it is sent again."),
@@ -150,7 +153,8 @@ WORDS: Final[dict[str, Words]] = {
         "3 programs in a row could not start, so starting jobs is paused.",
         "The line below says why: start Docker, build the missing image or free the disk. Then press Resume."),
     "admission_pause_failed": Words(
-        "Programs cannot start, and the pause failed too.", "Start Docker, then check the database."),
+        "Programs cannot start, and the pause failed too.",
+        "The line below says why. Put that right, then restart the server program."),
     "dispatch_failed": Words("A job could not start and was cancelled.", "It has to be sent again."),
     "supervisor_failed": Words(
         "The server lost hold of a running job.",

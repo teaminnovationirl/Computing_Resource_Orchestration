@@ -337,16 +337,20 @@ class Supervisor:
         staff are alerted and the attempt ends as the server's failure, cancelled and released, so the job does not
         hold its allocation with nothing to end it; no sandbox was started and no file made (the silent-failure review
         of E1-2). Never raises: what cannot be done is logged and left to the reconciliation at startup."""
-        self._alert("dispatch_failed")
+        cancelled = False
         try:
             job = self._cancel(SERVER_FAILED, "crash")
+            cancelled = True
+            self._alert("dispatch_failed" if job is not None else "attempt_end_refused")
             if job is not None:
                 type_code, user_id = job
                 self._ctx.faults.ended(user_id, by_server=True)
                 self._release()
                 self._ctx.files.drop_ended_job_files(self.job_id, type_code, self.file_ref)
-        except Exception:  # noqa: BLE001 (the database is down too: alerted above, left to the reconciliation)
+        except Exception:  # noqa: BLE001 (the database is down too: alerted, left to E4's pass, which runs the job again)
             log.exception("dispatch_cleanup_failed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id)
+            if not cancelled:
+                self._alert("attempt_left_for_recovery")
 
     def abandon(self, timeout_s: float | None = None) -> bool:
         """stop() takes the attempt over (message 9): no sandbox is started and no worker launched from now on, the
@@ -385,7 +389,7 @@ class Supervisor:
             self._attempt()
         except Exception as fault:  # noqa: BLE001 (a fault: logged with its traceback, alerted, and handed on by _abort)
             log.exception("supervisor_failed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id)
-            self._alert("supervisor_failed")
+            self._alert("supervisor_failed", fault)
             self._end_worker()
             self._abort(fault)
         finally:
@@ -1017,7 +1021,7 @@ class Supervisor:
         elif error is not None:
             log.error("job_files_refused", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id,
                       reason=reason, error=repr(error), traceback=stack)
-            self._alert("job_files_refused")
+            self._alert("job_files_refused", error)
         else:
             log.warning("attempt_not_run", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id, reason=reason)
         try:
@@ -1067,25 +1071,27 @@ class Supervisor:
 
     def _pause_admission(self, error: BaseException | None) -> None:
         """The breaker tripped (section 20): admission is paused, unless it is paused already, and staff alerted, with the
-        last failure's words: Docker and a full disk both pause as SANDBOX_FAILING (C-1c's code review); then the breaker reads admission's state at each failure. A pause that cannot be made is alerted as such
-        (admission_pause_failed, not sandbox_failing), and the next failure tries it again (the silent-failure review
-        of E1-2)."""
+        last failure's words: Docker and a full disk both pause as SANDBOX_FAILING (C-1c's code review); then the breaker
+        reads admission's state at each failure. A pause that cannot be made is alerted as such (admission_pause_failed, not
+        sandbox_failing) with its own failure too, and the next failure tries it again (the silent-failure review of
+        E1-2)."""
         log.error("sandbox_failing", engine="E1", job_id=self.job_id, failures=BREAKER_FAILURES,
                   window_s=BREAKER_WINDOW_S)
-        paused = False
+        paused, refused = False, None
         try:
             e2 = engines().e2
             if not e2.admission_state().paused:
                 e2.pause_admission(SANDBOX_FAILING)
             paused = True
-        except Exception:  # noqa: BLE001 (logged and alerted below; the next failure tries again)
+        except Exception as exc:  # noqa: BLE001 (logged and alerted below; the next failure tries again)
+            refused = exc
             log.exception("admission_pause_failed", engine="E1", job_id=self.job_id)
         finally:
             if paused:
                 self._ctx.breaker.paused()
             else:
                 self._ctx.breaker.pause_failed()
-        self._alert("sandbox_failing" if paused else "admission_pause_failed", error)
+        self._alert("sandbox_failing" if paused else "admission_pause_failed", error, refused)
 
     # ---- shared ----------------------------------------------------------------------------------------------
 
@@ -1097,15 +1103,18 @@ class Supervisor:
         except StopNotConfirmed as exc:
             log.error("stop_not_confirmed", engine="E1", job_id=self.job_id, attempt_id=self.attempt_id,
                       error=str(exc))
-            self._alert("stop_not_confirmed")
+            self._alert("stop_not_confirmed", exc)
             return False
         return True
 
-    def _alert(self, kind: str, error: BaseException | None = None) -> None:
-        """An alert event for staff (section 20), shaped as plan 10.6's; outside every transaction. Never raises."""
+    def _alert(self, kind: str, *errors: BaseException | None) -> None:
+        """An alert event for staff (section 20), shaped as plan 10.6's, with the first line of each error as its detail;
+        outside every transaction. Never raises."""
         event: dict[str, object] = {"type": "alert", "kind": kind, "job_id": self.job_id}
-        if error is not None:
-            event["detail"] = f"{type(error).__name__}: {(str(error).strip().splitlines() or [''])[0]}"
+        why = [f"{type(error).__name__}: {(str(error).strip().splitlines() or [''])[0]}" for error in errors
+               if error is not None]
+        if why:
+            event["detail"] = "; ".join(why)
         try:
             engines().e4.publish(event)
         except Exception:  # noqa: BLE001 (a hub that is down must not stop the attempt's end)

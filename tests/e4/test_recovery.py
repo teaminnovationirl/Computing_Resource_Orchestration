@@ -25,7 +25,7 @@ import app.e4_monitoring.recovery as recovery_module
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
 from app.common.errors import StopNotConfirmed
-from app.common.ports import Engines, install
+from app.common.ports import Engines, engines, install
 from app.config import Config
 from app.e2_scheduling import E2Service
 from app.e4_monitoring.liveness import PASS_S, Liveness, open_liveness_pool
@@ -173,7 +173,8 @@ def test_a_stop_not_confirmed_releases_nothing_requeues_nothing_and_alerts(db: T
     assert recovery.kept() == {job: (REASON_LOST, 0)}
     assert ports.ordered() == [("e1.stop", "running")]
     assert job_state(job) == "running" and retries_of(job) == 0
-    assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job}]
+    assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job,
+                                                 "detail": f"StopNotConfirmed: job {job}: a sandbox is left"}]
     assert [r["job_id"] for r in logged(json_log, "stop_not_confirmed")] == [job]
     assert logged(json_log, "recovered") == []
     assert_invariants()
@@ -800,7 +801,8 @@ def test_a_sandbox_that_never_stops_is_alerted_and_logged_once_over_several_pass
         assert recovery.wait_idle(10)
     assert ports.ordered() == [("e1.stop", "running")] * 4
     assert job_state(job) == "running" and recovery.kept() == {job: (REASON_LOST, 0)}
-    assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job}]
+    assert alerts(db, "stop_not_confirmed") == [{"type": "alert", "kind": "stop_not_confirmed", "job_id": job,
+                                                 "detail": f"StopNotConfirmed: test: job {job}: a sandbox is left"}]
     assert [r["job_id"] for r in logged(json_log, "stop_not_confirmed")] == [job]
     assert_invariants()
 
@@ -856,7 +858,8 @@ def test_a_recover_that_keeps_raising_is_alerted_once_after_60_s(db: TempDb, por
             assert recovery.wait_idle(10)
             seen.append(len(alerts(db, "recover_failing")))
         assert seen == [0, 0, 1, 1, 1]
-        assert alerts(db, "recover_failing") == [{"type": "alert", "kind": "recover_failing", "job_id": job}]
+        assert alerts(db, "recover_failing") == [{"type": "alert", "kind": "recover_failing", "job_id": job,
+                                                  "detail": f"OperationalError: {dropped}"}]
         assert [(r["job_id"], r["failing_s"]) for r in logged(json_log, "recover_failing")] == [(job, 60.0)]
         failed = logged(json_log, "recover_failed")
         assert [r["job_id"] for r in failed] == [job] and "e2.requeue(job_id)" in failed[0]["traceback"]
@@ -1003,6 +1006,46 @@ def test_a_recover_that_does_nothing_ends_only_recoverys_own_alert(db: TempDb, p
     assert ports.ordered() == []
     assert alerts_and_ends(db, "stop_not_confirmed") == []
     assert_invariants()
+
+
+def test_a_stop_that_was_confirmed_ends_the_alert_although_the_requeues_answer_was_lost(
+        db: TempDb, ports: Ports, recovery: Recovery, monkeypatch: pytest.MonkeyPatch):
+    """The silent failure review, pass 2, finding 3. Catches E1's alert that holds until a restart: the recover stopped the
+    program and requeued the job, but the COMMIT's answer was lost, so its next try finds the job requeued since."""
+    job = make_job("running")
+    requeue = engines().e2.requeue
+
+    def lost(job_id: int) -> bool:
+        requeue(job_id)
+        raise psycopg.OperationalError("test: the answer was lost")
+
+    monkeypatch.setattr(engines().e2, "requeue", lost)
+    assert recovery.submit(job, REASON_LOST, 0) and recovery.wait_idle(10)
+    assert (job_state(job), retries_of(job)) == ("queued", 1)
+    assert alerts_and_ends(db, "stop_not_confirmed") == []
+    assert recovery.retry_kept() == 1 and recovery.wait_idle(10)
+    assert recovery.kept() == {}
+    assert alerts_and_ends(db, "stop_not_confirmed") == [("alert_over", "stop_not_confirmed", job)]
+    assert_invariants(settled=True)
+
+
+def test_a_job_whose_recover_is_kept_is_still_stuck(db: TempDb, ports: Ports, recovery: Recovery, liveness: Liveness):
+    """The silent failure review, pass 2, finding 4. Catches "over" said of a job that still holds its CPU and memory: the
+    recover ended it, so the pass finds it no more, but its release fails."""
+    job, _ = running_attempt()
+    age_job(db, job, PAST)
+    ports.failures["e3.release"] = [psycopg.OperationalError("test: the connection dropped")] * 2
+    run = RecoveryPass(recovery, liveness)
+    for _ in range(2):
+        run.run()
+        assert recovery.wait_idle(10)
+    assert job_state(job) == "failed" and job in recovery.kept()
+    assert alerts_and_ends(db, "job_stuck") == [("alert", "job_stuck", job)]
+    for _ in range(2):  # the first settles it, the second finds nothing left
+        run.run()
+        assert recovery.wait_idle(10)
+    assert alerts_and_ends(db, "job_stuck") == [("alert", "job_stuck", job), ("alert_over", "job_stuck", job)]
+    assert_invariants(settled=True)
 
 
 def test_a_pass_that_no_longer_finds_a_job_ends_its_alert(db: TempDb, ports: Ports, recovery: Recovery,

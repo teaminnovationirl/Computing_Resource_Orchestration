@@ -140,7 +140,9 @@ def test_a_stop_that_cannot_be_confirmed_alerts_outside_any_lock(rig: Rig, probe
 
     run_under(probe, job, go)
     assert probe.found == [] and "e3.release" not in probe.seen
-    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id} in rig.db.stubs.hub.events
+    assert [event["detail"].split(":")[0] for event in rig.db.stubs.hub.events
+            if (event.get("type"), event.get("kind"), event.get("job_id")) == ("alert", "stop_not_confirmed", job.job_id)] == [
+                "StopNotConfirmed"]
 
 
 def test_a_probe_finds_a_call_made_under_a_lock(rig: Rig, probe: Probe, db: TempDb):

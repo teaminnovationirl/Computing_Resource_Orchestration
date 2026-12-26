@@ -224,6 +224,8 @@ def test_a_broken_problem_does_not_pause_admission(rig: Rig, json_log: Path):
     assert "FileNotFoundError" in refused[0]["traceback"]  # the stack reaches staff, not only the error's text
     assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
         "job_files_refused"] * 3
+    assert all(event["detail"].startswith("FileNotFoundError: ") and "02.out" in event["detail"]
+               for event in rig.db.stubs.hub.events if event.get("type") == "alert")
 
 
 def test_a_disk_that_fails_every_job_counts(rig: Rig, monkeypatch: pytest.MonkeyPatch):
@@ -294,6 +296,8 @@ def test_a_pause_that_cannot_be_made_is_alerted_as_such_and_tried_again(rig: Rig
     assert tried == ["sandbox failing", "sandbox failing"]
     assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
         "admission_pause_failed", "sandbox_failing"]
+    assert [event["detail"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
+        "SandboxError: Docker does not answer; RuntimeError: E2 does not answer", "SandboxError: Docker does not answer"]
     assert logged(json_log, "admission_pause_failed")[0]["level"] == "ERROR"
 
 

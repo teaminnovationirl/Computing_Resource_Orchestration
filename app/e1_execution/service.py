@@ -135,7 +135,8 @@ class E1Service:
         if failed:
             log.error("sandbox_not_removed", engine="E1", names=list(failed), errors=list(failed.values()))
             for job_id in sorted({owners[name] for name in failed}):
-                _alert("sandbox_not_removed", job_id)
+                _alert("sandbox_not_removed", job_id,
+                       "; ".join(error for name, error in failed.items() if owners[name] == job_id))
         return removed
 
     def check_sandboxes(self) -> None:
@@ -242,10 +243,10 @@ class _Kill:
                     self._removed.append(name)
 
 
-def _alert(kind: str, job_id: int) -> None:
+def _alert(kind: str, job_id: int, detail: str) -> None:
     """An alert event for staff (section 20), shaped as plan 10.6's; outside every transaction. Never raises."""
     try:
-        engines().e4.publish({"type": "alert", "kind": kind, "job_id": job_id})
+        engines().e4.publish({"type": "alert", "kind": kind, "job_id": job_id, "detail": detail})
     except Exception:  # noqa: BLE001 (a hub that is down must not refuse the start)
         log.exception("alert_failed", engine="E1", job_id=job_id, kind=kind)
 

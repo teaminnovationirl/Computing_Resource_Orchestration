@@ -293,6 +293,17 @@ def test_a_pause_is_ended_with_resume_not_with_a_restart(kind: str):
 
 # --- the hub: who gets the list, and when ----------------------------------------------------------------------------
 
+@pytest.mark.parametrize(("kind", "said", "never"), [
+    ("after_commit_failed", "A job may start late", "zzz"), ("server_stalled", "has to be sent again", "start again by themselves"),
+    ("database_unreachable", "may run again", "nothing is lost"), ("watchdog_silent", "may be over", "zzz"),
+    ("jobs_failing", "disk", "zzz"), ("admission_pause_failed", "says why", "Start Docker")])
+def test_the_words_claim_no_more_than_is_known(kind: str, said: str, never: str):
+    """The silent failure review, pass 2, findings 1, 2, 7, 8 and 9. Catches words that send staff the wrong way: that jobs run
+    again which ended at their time limit, that only a page is old while a job does not start."""
+    words = f"{WORDS[kind].what} {WORDS[kind].do}"
+    assert said in words and never not in words
+
+
 def test_a_staff_page_that_connects_later_gets_the_alerts_raised_before(clock: FakeClock, tokens: Tokens):
     """Catches alerts lost while the hub had not started (the reconciliation runs before it, D-242), ones that only the
     pages open at that moment get, and a list sent before the hello."""
