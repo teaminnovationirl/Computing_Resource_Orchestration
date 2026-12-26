@@ -2,7 +2,7 @@
 -- PostgreSQL 16. Single source for tables, constraints, indexes, triggers and grants.
 -- Run on an empty database, as its owner, after db/roles.sql:
 --   psql -v ON_ERROR_STOP=1 -d orch -f db/schema.sql
--- 16 tables, 18 foreign keys. Integer units: millicores and MiB.
+-- 20 tables, 25 foreign keys. Integer units: millicores and MiB.
 
 BEGIN;
 
@@ -11,14 +11,23 @@ CREATE DOMAIN job_state_t AS TEXT
                      'completed','failed','cancelled','released'));
 
 -- ======================================================================
--- E4 Job Monitoring & Recovery: users, login_sessions (worker_liveness and
--- job_state_history follow their parent tables below)
+-- E4 Job Monitoring & Recovery: users, login_sessions, classes, class_members, personal_codes,
+-- account_events (worker_liveness and job_state_history follow their parent tables below)
 -- ======================================================================
 CREATE TABLE users (
     user_id       TEXT PRIMARY KEY CHECK (user_id ~ '^[A-Za-z0-9._-]{3,32}$'),
     role          TEXT NOT NULL CHECK (role IN ('student','faculty','administrator')),
-    password_hash TEXT NOT NULL CHECK (password_hash LIKE '$2%')
+    password_hash TEXT CHECK (password_hash LIKE '$2%'),  -- empty until the person sets one (E4-10, D-374)
+    name          TEXT CONSTRAINT users_name_ck           -- empty: nobody has given one
+                  CHECK (length(name) BETWEEN 1 AND 100 AND name !~ '[[:cntrl:]]' AND name = btrim(name)),
+    -- new: a class list or an administrator made it and nobody has set its password; waiting: signed up without being
+    -- on the list, can do nothing until a teacher accepts; active works; blocked does not
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('new','waiting','active','blocked')),
+    CONSTRAINT users_password_ck CHECK (status = 'blocked' OR (status = 'new') = (password_hash IS NULL))
 );
+-- One account however its ID is typed (D-376): new IDs are written in capitals, and a second spelling is refused here
+CREATE UNIQUE INDEX users_one_spelling_uk ON users (upper(user_id COLLATE "C"));
+CREATE INDEX users_waiting_idx ON users (user_id) WHERE status = 'waiting';
 
 CREATE TABLE login_sessions (
     token_hash TEXT PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
@@ -26,6 +35,47 @@ CREATE TABLE login_sessions (
     expires_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX login_sessions_user_idx ON login_sessions (user_id);
+
+-- A teacher's class (E4-10). signup_code opens sign up until signup_ends_at; nobody misreads its 31 characters
+CREATE TABLE classes (
+    class_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    faculty_id     TEXT NOT NULL REFERENCES users (user_id) ON DELETE RESTRICT,
+    name           TEXT NOT NULL
+                   CHECK (length(name) BETWEEN 1 AND 100 AND name !~ '[[:cntrl:]]' AND name = btrim(name)),
+    signup_code    TEXT UNIQUE CHECK (signup_code ~ '^[A-HJKMNP-Z2-9]{8}$'),
+    signup_ends_at TIMESTAMPTZ,
+    CONSTRAINT classes_signup_ck CHECK ((signup_code IS NULL) = (signup_ends_at IS NULL)),
+    CONSTRAINT classes_name_uk UNIQUE (faculty_id, name)  -- its index also serves faculty_id
+);
+
+CREATE TABLE class_members (
+    class_id BIGINT NOT NULL REFERENCES classes (class_id) ON DELETE CASCADE,
+    user_id  TEXT   NOT NULL REFERENCES users (user_id) ON DELETE RESTRICT,
+    PRIMARY KEY (class_id, user_id)
+);
+CREATE INDEX class_members_user_idx ON class_members (user_id);
+
+-- At most one open personal code a person; a used or replaced one's row goes. The code itself is stored nowhere
+CREATE TABLE personal_codes (
+    user_id    TEXT PRIMARY KEY REFERENCES users (user_id) ON DELETE CASCADE,
+    code_hash  TEXT NOT NULL CHECK (code_hash ~ '^[0-9a-f]{64}$'),
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- Who did what to whose account, when and from which address (append-only)
+CREATE TABLE account_events (
+    event_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id  TEXT NOT NULL REFERENCES users (user_id) ON DELETE RESTRICT,       -- to whom
+    actor_id TEXT REFERENCES users (user_id) ON DELETE RESTRICT,                -- who; empty: a script on the server
+    kind     TEXT NOT NULL CHECK (kind IN ('created','signed_up','accepted','refused','named','blocked','unblocked',
+                                           'code_made','code_used','password_reset')),
+    class_id BIGINT REFERENCES classes (class_id) ON DELETE RESTRICT,           -- the class whose code was used
+    -- 'server' for a script; not INET, which refuses the zone of a Windows IPv6 address (fe80::1%12)
+    address  TEXT NOT NULL CHECK (length(address) BETWEEN 1 AND 64),
+    at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT account_events_class_ck CHECK ((kind = 'signed_up') = (class_id IS NOT NULL))
+);
+CREATE INDEX account_events_user_idx ON account_events (user_id, event_id DESC);
 
 -- ======================================================================
 -- E2 Workload Scheduling: workload_types, lab_sessions (jobs below)
@@ -233,8 +283,10 @@ CREATE TRIGGER job_state_history_append_only BEFORE UPDATE OR DELETE ON job_stat
     FOR EACH ROW EXECUTE FUNCTION forbid_change();
 CREATE TRIGGER allocation_audit_append_only BEFORE UPDATE OR DELETE ON allocation_audit
     FOR EACH ROW EXECUTE FUNCTION forbid_change();
+CREATE TRIGGER account_events_append_only BEFORE UPDATE OR DELETE ON account_events
+    FOR EACH ROW EXECUTE FUNCTION forbid_change();
 
--- 2. CONDUCTS and AUTHORS link only users whose role is faculty
+-- 2. CONDUCTS, AUTHORS and TEACHES link only users whose role is faculty
 CREATE FUNCTION require_faculty() RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 DECLARE
     uid TEXT := to_jsonb(NEW) ->> TG_ARGV[0];
@@ -249,14 +301,17 @@ CREATE TRIGGER lab_sessions_faculty BEFORE INSERT OR UPDATE OF faculty_id ON lab
     FOR EACH ROW EXECUTE FUNCTION require_faculty('faculty_id');
 CREATE TRIGGER problems_faculty BEFORE INSERT OR UPDATE OF created_by ON problems
     FOR EACH ROW EXECUTE FUNCTION require_faculty('created_by');
+CREATE TRIGGER classes_faculty BEFORE INSERT OR UPDATE OF faculty_id ON classes
+    FOR EACH ROW EXECUTE FUNCTION require_faculty('faculty_id');
 
--- 3. A faculty member's role stays fixed while they own sessions or problems
+-- 3. A faculty member's role stays fixed while they own sessions, problems or classes
 CREATE FUNCTION keep_faculty_role() RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 BEGIN
     IF OLD.role = 'faculty' AND NEW.role <> 'faculty' AND (
            EXISTS (SELECT 1 FROM lab_sessions WHERE faculty_id = OLD.user_id)
-        OR EXISTS (SELECT 1 FROM problems     WHERE created_by = OLD.user_id)) THEN
-        RAISE EXCEPTION 'user % owns sessions or problems and must stay faculty', OLD.user_id
+        OR EXISTS (SELECT 1 FROM problems     WHERE created_by = OLD.user_id)
+        OR EXISTS (SELECT 1 FROM classes      WHERE faculty_id = OLD.user_id)) THEN
+        RAISE EXCEPTION 'user % owns sessions, problems or classes and must stay faculty', OLD.user_id
             USING ERRCODE = 'FA002';
     END IF;
     RETURN NEW;
@@ -323,6 +378,28 @@ END $$;
 CREATE TRIGGER test_results_case BEFORE INSERT OR UPDATE ON test_results
     FOR EACH ROW EXECUTE FUNCTION test_result_case_check();
 
+-- 6. EV002: a class member is a student and stays one (as FA001 and FA002). E2-8 extends both to rosters and sittings
+CREATE FUNCTION require_student() RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM users WHERE user_id = NEW.user_id AND role = 'student') THEN
+        RAISE EXCEPTION '%.user_id must be a student, got %', TG_TABLE_NAME, NEW.user_id USING ERRCODE = 'EV002';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER class_members_student BEFORE INSERT OR UPDATE OF user_id ON class_members
+    FOR EACH ROW EXECUTE FUNCTION require_student();
+
+CREATE FUNCTION keep_student_role() RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+    IF OLD.role = 'student' AND NEW.role <> 'student'
+       AND EXISTS (SELECT 1 FROM class_members WHERE user_id = OLD.user_id) THEN
+        RAISE EXCEPTION 'user % is in a class and must stay a student', OLD.user_id USING ERRCODE = 'EV002';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER users_keep_student BEFORE UPDATE OF role ON users
+    FOR EACH ROW EXECUTE FUNCTION keep_student_role();
+
 -- ======================================================================
 -- Grants: reads are open to every engine; writes only to the owner (section 7)
 -- ======================================================================
@@ -339,7 +416,10 @@ GRANT INSERT, UPDATE         ON attempts                                        
 GRANT INSERT, UPDATE, DELETE ON jobs, workload_types, lab_sessions                  TO e2_role;
 GRANT INSERT, UPDATE, DELETE ON resources, allocations, allocation_items           TO e3_role;
 GRANT INSERT                 ON allocation_audit                                    TO e3_role;
-GRANT INSERT, UPDATE, DELETE ON users, login_sessions, worker_liveness             TO e4_role;
+GRANT INSERT, UPDATE, DELETE ON users, login_sessions, worker_liveness, personal_codes TO e4_role;
+GRANT INSERT, UPDATE         ON classes                                             TO e4_role;
+GRANT INSERT, DELETE         ON class_members                                       TO e4_role;
+GRANT INSERT                 ON account_events                                      TO e4_role;
 -- transition(): the one cross-table write. Column-level, so nothing else on jobs.
 GRANT UPDATE (state) ON jobs TO e1_role, e3_role, e4_role;
 -- job_state_history: no grant at all. Only the SECURITY DEFINER trigger writes it.

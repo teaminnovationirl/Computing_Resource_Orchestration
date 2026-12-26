@@ -74,13 +74,14 @@ DEFAULT_HOST: Final = "127.0.0.1"  # loopback unless asked: the lab PC passes --
 DEFAULT_PORT: Final = 8000
 BAD_SETTING: Final = 2  # exit code of a setting Config refuses; uvicorn's own STARTUP_FAILURE is 3
 FOLDERS: Final = ("problems", "payloads", "runs", "logs", "spool")  # DATA_DIR's five (PRODUCT_SPEC section 19)
-# db/schema.sql's 16 tables; a test reads them from the file, so the two cannot drift apart.
+# db/schema.sql's tables; a test reads them from the file, so the two cannot drift apart.
 TABLES: Final = frozenset({
     "users", "login_sessions", "workload_types", "lab_sessions", "problems", "problem_tags", "test_cases", "jobs",
     "job_state_history", "attempts", "worker_liveness", "test_results", "resources", "allocations",
-    "allocation_items", "allocation_audit"})
-# The columns that a database made by an older db/schema.sql lacks (C-3, D-317): it is rebuilt, never upgraded (D-321).
-COLUMNS: Final = frozenset({"jobs.language", "attempts.peak_ram_mib"})
+    "allocation_items", "allocation_audit", "classes", "class_members", "personal_codes", "account_events"})
+# The columns that a database made by an older db/schema.sql lacks (C-3, D-317; E4-10, D-374): it is rebuilt, never
+# upgraded (D-321).
+COLUMNS: Final = frozenset({"jobs.language", "attempts.peak_ram_mib", "users.name", "users.status"})
 _TABLES_SQL: Final = ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                       "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')")
 _COLUMNS_SQL: Final = ("SELECT c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
@@ -264,17 +265,18 @@ def check_dsn(url: str) -> None:
 
 
 def check_schema() -> None:
-    """Exactly db/schema.sql's 16 tables (plan 12.1) with C-3's columns (D-321), or the server does not start."""
+    """Exactly db/schema.sql's tables (plan 12.1) with the columns of COLUMNS (D-321), or the server does not start."""
     with tx("E4") as t:
         found = {name for (name,) in t.execute(_TABLES_SQL).fetchall()}
         columns = {name for (name,) in t.execute(_COLUMNS_SQL, (sorted(COLUMNS),)).fetchall()}
-    missing, extra = sorted(TABLES - found), sorted(found - TABLES)
-    if missing or extra:
-        raise StartRefused("schema_mismatch", f"the database does not hold db/schema.sql's 16 tables: missing "
-                                              f"{', '.join(missing) or 'none'}; extra {', '.join(extra) or 'none'}")
-    if older := sorted(COLUMNS - columns):
+    # first, since an older database lacks newer tables too, and this answer has the fix
+    if older := sorted(name for name in COLUMNS - columns if name.partition(".")[0] in found):
         raise StartRefused("schema_mismatch", f"the database is older than this server: missing column "
                                               f"{', '.join(older)}; rebuild it with scripts/reset_db")
+    missing, extra = sorted(TABLES - found), sorted(found - TABLES)
+    if missing or extra:
+        raise StartRefused("schema_mismatch", f"the database does not hold db/schema.sql's {len(TABLES)} tables: "
+                                              f"missing {', '.join(missing) or 'none'}; extra {', '.join(extra) or 'none'}")
 
 
 def take_instance_lock(dsn: str) -> psycopg.Connection[TupleRow]:

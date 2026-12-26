@@ -34,7 +34,7 @@ def _one(rows: list[Row], kind: Kind) -> Row:
     for r in rows:
         if r.kind == kind:
             return r
-    raise ValueError(f"resources has no {kind} row: load the capacity with db/seed.sql or scripts/capacity.py")
+    raise ValueError(f"resources has no {kind} row: load the capacity with scripts/capacity.py")
 
 
 def fit(rows: list[Row], need: Vector) -> tuple[list[tuple[int, int]], int | None] | None:

@@ -2,7 +2,7 @@
 
 Each session runs db/roles.sql once on the server of ADMIN_DATABASE_URL (the docker compose
 service db by default), drops the t_* databases a crashed session left, and builds:
-- orch_test: schema and seed. owner_tx and app_tx give a schema test one transaction that is
+- orch_test: schema, seed and demo. owner_tx and app_tx give a schema test one transaction that is
   rolled back afterwards; the race tests commit on connections of their own and clean up.
 - orch_template: schema only. The db fixture copies it into a fresh t_<random> database for each
   test, opens the pool of app.common.db on it as orch_app and installs the stubs.
@@ -29,7 +29,7 @@ from app.common.logging import configure
 from app.config import Config
 from app.e1_execution.docker_runner import DockerRunner
 from app.e1_execution.sandbox import SandboxError
-from tests.helpers import TempDb, reset_logging
+from tests.helpers import TempDb, load_seed, reset_logging
 from tests.stubs import install_stubs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,13 +134,13 @@ def admin_url(cfg: Config) -> str:
 
 @pytest.fixture(scope="session")
 def urls(admin_url: str, cfg: Config) -> Urls:
-    """orch_test from db/schema.sql and db/seed.sql, rebuilt once per session."""
+    """orch_test from db/schema.sql, db/seed.sql and db/demo.sql, rebuilt once per session."""
     _admin_execute(admin_url, sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(TEST_DB)))
     _admin_execute(admin_url, sql.SQL("CREATE DATABASE {}").format(sql.Identifier(TEST_DB)))
     owner = make_conninfo(admin_url, dbname=TEST_DB)
     with psycopg.connect(owner, autocommit=True) as conn:
         _run_file(conn, "schema.sql")
-        _run_file(conn, "seed.sql")
+        load_seed(conn)
     return Urls(owner=owner, app=make_conninfo(cfg.database_url, dbname=TEST_DB))
 
 

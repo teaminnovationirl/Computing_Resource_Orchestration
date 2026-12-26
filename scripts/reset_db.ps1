@@ -1,10 +1,14 @@
 # scripts/reset_db.ps1
 # Windows twin of scripts/reset_db.sh (decision D-38): drop and rebuild the development database
 # inside the docker compose service db, so no psql is needed on the host. Never run it during a
-# measured run. Then it creates the DATA_DIR folders, copies seed_data\problems into them and writes
-# the capacity profile with scripts\capacity.py, which connects with DATABASE_URL. Before anything
-# else it stops unless DATABASE_URL names the database DB_NAME (default orch), decision D-46.
-# Usage, from any folder: powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1
+# measured run. Then it creates the DATA_DIR folders and writes the capacity profile with
+# scripts\capacity.py, which connects with DATABASE_URL. Before anything else it stops unless
+# DATABASE_URL names the database DB_NAME (default orch), decision D-46.
+# Usage, from any folder: powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1 [-Demo]
+# Without -Demo the database holds no account: the server shows a setup code at its start and its first
+# administrator claims it. -Demo adds db\demo.sql (four accounts whose passwords are in the repository,
+# two lab sessions, problem 12) and copies seed_data\problems; never use it on a server for students.
+param([switch]$Demo)
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = New-Object System.Text.UTF8Encoding $false  # pipe the SQL to psql as UTF-8
 $db = if ($env:DB_NAME) { $env:DB_NAME } else { 'orch' }
@@ -56,14 +60,19 @@ try {
     Invoke-Psql -Database postgres -Commands "DROP DATABASE IF EXISTS $db WITH (FORCE)", "CREATE DATABASE $db"
     Invoke-Psql -Database $db -File db\schema.sql
     Invoke-Psql -Database $db -File db\seed.sql
-    Write-Output "Database $db rebuilt from db\roles.sql, db\schema.sql and db\seed.sql."
+    if ($Demo) { Invoke-Psql -Database $db -File db\demo.sql }
+    $files = if ($Demo) { 'db\schema.sql, db\seed.sql and db\demo.sql' } else { 'db\schema.sql and db\seed.sql' }
+    Write-Output "Database $db rebuilt from db\roles.sql, $files."
     # spool: uploads waiting for submit(), on the same drive as payloads so the move is a rename (D-90);
     # it keeps the NTFS permissions of DATA_DIR (reset_db.sh makes it 700 on Linux)
     foreach ($folder in 'problems', 'payloads', 'runs', 'logs', 'spool') {
         New-Item -ItemType Directory -Force -Path (Join-Path $data $folder) | Out-Null
     }
-    Copy-Item -Path seed_data\problems\* -Destination (Join-Path $data 'problems') -Recurse -Force
-    Write-Output "Data folders ready under $data, with the problems of seed_data\problems."
+    if ($Demo) {
+        Copy-Item -Path seed_data\problems\* -Destination (Join-Path $data 'problems') -Recurse -Force
+        Write-Output "Data folders ready under $data, with the problems of seed_data\problems."
+    }
+    else { Write-Output "Data folders ready under $data." }
     Invoke-Capacity '--profile', $capacityProfile
 }
 finally {

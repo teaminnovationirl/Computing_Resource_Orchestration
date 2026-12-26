@@ -8,13 +8,17 @@ OWNED = {
     "e1_role": {"attempts", "problems", "problem_tags", "test_cases", "test_results"},
     "e2_role": {"jobs", "workload_types", "lab_sessions"},
     "e3_role": {"resources", "allocations", "allocation_items"},
-    "e4_role": {"users", "login_sessions", "worker_liveness"},
+    "e4_role": {"users", "login_sessions", "worker_liveness", "personal_codes"},
 }
 GRANTED_WRITES = {(role, table, priv) for role, tables in OWNED.items()
                   for table in tables for priv in ("INSERT", "UPDATE", "DELETE")}
 GRANTED_WRITES.add(("e3_role", "allocation_audit", "INSERT"))
 # worker_liveness (E4) follows an attempt ON DELETE CASCADE, so E1 may not delete attempts (D-138).
 GRANTED_WRITES.discard(("e1_role", "attempts", "DELETE"))
+# E4-10: no route deletes a class, a membership is made and ended, and account_events is append-only (D-374).
+GRANTED_WRITES |= {("e4_role", "classes", "INSERT"), ("e4_role", "classes", "UPDATE"),
+                   ("e4_role", "class_members", "INSERT"), ("e4_role", "class_members", "DELETE"),
+                   ("e4_role", "account_events", "INSERT")}
 GRANTED_WRITES |= {(role, "jobs", "UPDATE") for role in ("e1_role", "e3_role", "e4_role")}  # column state only
 
 NEW_TYPE = "INSERT INTO workload_types VALUES ('extra_type', 3, 60)"

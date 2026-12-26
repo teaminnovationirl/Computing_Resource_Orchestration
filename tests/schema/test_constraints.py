@@ -8,6 +8,7 @@ TABLES = {
     "users", "login_sessions", "lab_sessions", "problems", "problem_tags", "test_cases", "workload_types",
     "jobs", "job_state_history", "attempts", "worker_liveness", "test_results",
     "resources", "allocations", "allocation_items", "allocation_audit",
+    "classes", "class_members", "personal_codes", "account_events",  # E4-10 (D-374)
 }
 
 # (child, columns, parent, delete rule) with c = CASCADE, n = SET NULL, r = RESTRICT (baseline section 11)
@@ -30,6 +31,13 @@ FOREIGN_KEYS = {
     ("allocation_items", ("resource_id",), "resources", "r"),
     ("allocation_audit", ("job_id",), "jobs", "r"),
     ("allocation_audit", ("allocation_id", "job_id"), "allocations", "r"),  # M2
+    ("classes", ("faculty_id",), "users", "r"),  # E4-10 (D-374): E4 writes all four
+    ("class_members", ("class_id",), "classes", "c"),
+    ("class_members", ("user_id",), "users", "r"),
+    ("personal_codes", ("user_id",), "users", "c"),
+    ("account_events", ("user_id",), "users", "r"),
+    ("account_events", ("actor_id",), "users", "r"),
+    ("account_events", ("class_id",), "classes", "r"),
 }
 
 AMOUNTS = ["jobs.cpu_millicores", "jobs.ram_mib", "jobs.vram_mib", "resources.total",
@@ -41,13 +49,13 @@ NEW_ALLOCATION = "INSERT INTO allocations (job_id) VALUES (%s) RETURNING allocat
 RACES = 100
 
 
-def test_sixteen_tables(owner_tx):
+def test_twenty_tables(owner_tx):
     rows = owner_tx.all("SELECT table_name FROM information_schema.tables "
                         "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
     assert {name for (name,) in rows} == TABLES
 
 
-def test_eighteen_foreign_keys_with_baseline_delete_rules(owner_tx):
+def test_twenty_five_foreign_keys_and_their_delete_rules(owner_tx):
     rows = owner_tx.all("""
         SELECT c.conrelid::regclass::text, array_agg(a.attname::text ORDER BY k.ord),
                c.confrelid::regclass::text, c.confdeltype::text
@@ -57,7 +65,7 @@ def test_eighteen_foreign_keys_with_baseline_delete_rules(owner_tx):
         WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace
         GROUP BY c.oid, c.conrelid, c.confrelid, c.confdeltype""")
     keys = [(child, tuple(cols), parent, rule) for child, cols, parent, rule in rows]
-    assert len(keys) == 18
+    assert len(keys) == 25
     assert set(keys) == FOREIGN_KEYS
 
 

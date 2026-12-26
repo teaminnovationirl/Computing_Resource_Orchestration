@@ -23,7 +23,7 @@ from tests.helpers import ROOT, assert_invariants, make_user
 R1: Final = ROOT / "bench" / "r1"
 CASES: Final = 10
 AT_ONCE: Final = 4
-TIME_LIMIT_MS, MEMORY_LIMIT_MIB = 1000, 256  # problem 12's, db/seed.sql
+TIME_LIMIT_MS, MEMORY_LIMIT_MIB = 1000, 256  # problem 12's, db/demo.sql
 STORED: Final = {".c": "prog.c", ".cpp": "prog.cpp", ".java": "Main.java", ".py": "prog.py"}  # by E2's names (D-76)
 NAMES: Final = {"WA": "Wrong Answer", "TLE": "Time Limit Exceeded", "RE": "Runtime Error"}
 EXPECTED: Final[dict[str, Any]] = json.loads((R1 / "expected.json").read_bytes())
@@ -47,7 +47,7 @@ def test_r1_is_the_20_programs_of_the_plan():
 
 
 def _problem_12(rig: Rig) -> None:
-    """db/seed.sql's problem 12 with its limits and the case files of seed_data."""
+    """db/demo.sql's problem 12 with its limits and the case files of seed_data."""
     owner = make_user("faculty")
     folder = rig.data / "problems" / "12"
     folder.mkdir()

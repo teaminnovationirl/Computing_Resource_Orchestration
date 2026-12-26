@@ -51,7 +51,7 @@ from scripts.add_users import CHECK_S_AT_COST_12, Account, UsersError, hash_acco
 from scripts.smoke import OPENER, multipart
 
 PREFIX: Final = "01FE24BCS"
-FIRST: Final = 903  # 01FE24BCS903 onward: db/seed.sql has 901 and 902
+FIRST: Final = 903  # 01FE24BCS903 onward: db/demo.sql has 901 and 902
 COUNT_MAX: Final = 60
 COUNT_DEFAULT: Final = 40
 RUNS_MAX: Final = 60

@@ -5,7 +5,7 @@ statement of allocate(), gives the capacity back, closes the allocation, writes 
 and moves the job to released, its row locked last. The log line and the notices to E2 and the pages
 leave only after COMMIT. Races run real threads on separate pooled connections behind the gate of
 tests/helpers.py, which holds the CPU row: every job holds CPU, so every release() locks that row
-first after its allocation. S0 (db/seed.sql): resources 1 cpu, 2 ram, 3 gpu 0, 4 gpu 1, with 28,800
+first after its allocation. S0 (db/demo.sql): resources 1 cpu, 2 ram, 3 gpu 0, 4 gpu 1, with 28,800
 millicores, 117,964 MiB and 14,745 MiB per GPU outside the reserve. Each docstring names the bug the
 test catches.
 """

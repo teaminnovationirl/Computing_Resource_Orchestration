@@ -142,18 +142,31 @@ def test_a_missing_table_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path):
     settled_invariants(sysdb.app_url)  # db/invariants.sql does not read problem_tags
 
 
-@pytest.mark.parametrize(("table", "column"), [("jobs", "language"), ("attempts", "peak_ram_mib")])
-def test_a_database_made_before_c3_is_refused_and_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path, table: str,
+@pytest.mark.parametrize(("table", "column"), [("jobs", "language"), ("attempts", "peak_ram_mib"),
+                                               ("users", "name"), ("users", "status")])
+def test_a_database_made_before_a_column_is_refused_and_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path, table: str,
                                                                column: str):
     """D-321: catches a server that starts on an older database and then fails every submit, or every ending."""
     with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
-        conn.execute(sql.SQL("ALTER TABLE {} DROP COLUMN {}").format(sql.Identifier(table), sql.Identifier(column)))
+        conn.execute(sql.SQL("ALTER TABLE {} DROP COLUMN {} CASCADE").format(sql.Identifier(table), sql.Identifier(column)))
     with pytest.raises(StartFailed):
         serve()
     [refused] = logged(server_log(data_dir), "schema_mismatch")
     assert refused["reason"] == (f"the database is older than this server: missing column {table}.{column}; "
                                  "rebuild it with scripts/reset_db")
     assert undone(data_dir) == ["pool", "data_dir_lock"]
+
+
+def test_a_database_made_before_the_accounts_slice_is_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path):
+    """E4-10: catches the owner's own database answered with a list of missing tables and no word on what to do."""
+    with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
+        conn.execute("DROP TABLE account_events, personal_codes, class_members, classes")
+        conn.execute("ALTER TABLE users DROP COLUMN name, DROP COLUMN status CASCADE")
+    with pytest.raises(StartFailed):
+        serve()
+    [refused] = logged(server_log(data_dir), "schema_mismatch")
+    assert refused["reason"] == ("the database is older than this server: missing column users.name, users.status; "
+                                 "rebuild it with scripts/reset_db")
 
 
 def test_a_second_instance_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path):

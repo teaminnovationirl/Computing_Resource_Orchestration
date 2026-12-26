@@ -55,7 +55,7 @@ def test_reserve_is_ceil_of_ten_percent(total, reserved):
 
 
 def test_s0_on_the_seed_changes_nothing(app_tx):
-    """Catches S0 numbers drifting from db/seed.sql, and delete-and-reinsert renumbering the rows
+    """Catches S0 numbers drifting from db/demo.sql, and delete-and-reinsert renumbering the rows
     that fix the lock order (1 CPU, 2 RAM, 3 and 4 GPUs)."""
     app_tx.role("e3_role")
     assert capacity.apply(app_tx.conn, capacity.s0_rows()) == S0
@@ -321,6 +321,29 @@ def test_reset_script_stops_before_anything_when_db_name_differs(urls, tmp_path)
     finally:
         with psycopg.connect(urls.owner, autocommit=True) as conn:
             conn.execute("DROP DATABASE IF EXISTS orch_guard_check WITH (FORCE)")
+
+
+@pytest.mark.parametrize("demo", [False, True], ids=["an install", "the demo"])
+def test_reset_script_loads_the_demo_only_when_asked(urls, tmp_path, demo):
+    """E4-10 (D-377): catches a new server that starts with demo accounts, whose passwords are in the repository, or a
+    demo without its people or its problem's files. Runs this platform's reset script on a database of its own."""
+    data = tmp_path / "data"
+    name = "orch_reset_check"
+    env = os.environ | {"DB_NAME": name, "DATABASE_URL": make_conninfo(urls.app, dbname=name), "DATA_DIR": str(data),
+                        "ADMIN_DATABASE_URL": make_conninfo(urls.owner, dbname="postgres"), "CAPACITY_PROFILE": "s0"}
+    flag = [] if not demo else ["-Demo" if sys.platform == "win32" else "--demo"]
+    try:
+        done = subprocess.run([*RESET_SCRIPT, *flag], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+        assert done.returncode == 0, done.stdout + done.stderr
+        with psycopg.connect(make_conninfo(urls.owner, dbname=name)) as conn:
+            counts = conn.execute("SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM problems), "
+                                  "(SELECT count(*) FROM workload_types), (SELECT count(*) FROM resources)").fetchone()
+        assert counts == ((4, 1, 7, 4) if demo else (0, 0, 7, 4))
+        assert (data / "problems" / "12" / "01.in").is_file() == demo
+        assert sorted(path.name for path in data.iterdir()) == ["logs", "payloads", "problems", "runs", "spool"]
+    finally:
+        with psycopg.connect(urls.owner, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
 
 def _apply_once_the_other_run_waits(conn, monitor, rows, barrier, other_done) -> None:

@@ -22,7 +22,7 @@ from app.e4_monitoring.auth import Auth
 from app.e4_monitoring.hub import Hub
 from tests.e4.sockets import Driver, Tokens, hub_app, no_owner
 from tests.e4.support import CHEAP_DUMMY, Checks
-from tests.helpers import ROOT, TempDb
+from tests.helpers import TempDb, load_seed
 
 FOLDERS = ("spool", "payloads", "runs", "problems", "logs")
 ADDRESS = "10.0.0.1"
@@ -123,11 +123,11 @@ class RealE2:
 
 @pytest.fixture
 def seeded_e2(db: TempDb, config: Config) -> RealE2:
-    """The real E2 on this database with db/seed.sql loaded (the workload types, the S0 capacity, problem 12,
+    """The real E2 on this database with db/seed.sql and db/demo.sql loaded (the workload types, the S0 capacity, problem 12,
     students 01FE24BCS901 and 902), on the API's DATA_DIR, installed as e2 beside the stubs; the db fixture uninstalls
     every engine afterwards."""
     with psycopg.connect(db.owner_url, autocommit=True) as conn:
-        conn.execute((ROOT / "db" / "seed.sql").read_bytes())
+        load_seed(conn)
     service = E2Service(config)
     install_engines(Engines(e1=db.stubs.e1, e2=service, e3=db.stubs.e3, e4=db.stubs.e4))
     return RealE2(service, config)
