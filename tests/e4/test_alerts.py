@@ -268,6 +268,12 @@ def test_every_kind_that_the_server_raises_has_words_without_dashes():
             assert text.endswith(".") and text.isascii() and " - " not in text and "--" not in text, (kind, text)
 
 
+@pytest.mark.parametrize("kind", ["admission_paused", "sandbox_failing"])
+def test_a_pause_is_ended_with_resume_not_with_a_restart(kind: str):
+    """Amendment 1: a restart in the middle of a lab costs every running job."""
+    assert "press Resume" in WORDS[kind].do and "restart" not in WORDS[kind].do
+
+
 # --- the hub: who gets the list, and when ----------------------------------------------------------------------------
 
 def test_a_staff_page_that_connects_later_gets_the_alerts_raised_before(clock: FakeClock, tokens: Tokens):

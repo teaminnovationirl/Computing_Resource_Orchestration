@@ -16,6 +16,8 @@ from typing import Any
 import pytest
 
 from app.common.clock import FakeClock
+from app.common.db import tx
+from app.common.errors import ApiError
 from app.common.types import AdmissionState, Limits
 from app.config import Config
 from app.e1_execution import supervisor as supervisor_module
@@ -177,6 +179,22 @@ def test_a_resume_with_a_working_sandbox_is_not_paused_by_failures_from_before_i
         assert rig.attempts(job)[0][3:] == ("completed", "Exited 0")
     assert not e2.admission_state().paused and pauses == ["sandbox failing"]
     assert_invariants(settled=True)
+
+
+def test_whether_programs_can_start_is_said_in_the_runners_own_words(rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    """D-360: what the server's start asks, for the administrator who resumes. Catches the reason swallowed (the page
+    could only say 'no'), a runner's error that becomes a 500, and Docker asked while a transaction holds locks."""
+    rig.e1.check_sandboxes()  # FakeRunner is always ready
+    with tx("E1"), pytest.raises(RuntimeError, match="open transaction"):
+        rig.e1.check_sandboxes()
+
+    def missing() -> dict[str, Any]:
+        raise SandboxError("the image judge-c:1 is not there: build it")
+
+    monkeypatch.setattr(rig.runner, "check", missing)
+    with pytest.raises(ApiError) as refused:
+        rig.e1.check_sandboxes()
+    assert (refused.value.status, refused.value.error) == (409, "the image judge-c:1 is not there: build it")
 
 
 def test_admission_already_paused_is_not_paused_again(rig: Rig):

@@ -1024,6 +1024,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | GET /api/resources, GET /api/queue | any; blocked | plan 10.2 | 200 | E4-2+3 | proposal |
 | GET /api/admin/workers | administrators; blocked | every live worker and those lost in the last hour: job, attempt, last heartbeat, status; at most 200 | 200; 403 | C-3 | proposal (D-322) |
 | PUT /api/admin/policy, GET /api/admin/status | administrators; faculty for the status; blocked | e2.set_policy, e2.admission_state() | 200; 400; 403 | E4-2+3 | proposal |
+| POST /api/admin/resume | administrators; blocked | ends a pause of admission: asks what the server's start asks of Docker (e1.check_sandboxes, outside E2's lock), then e2.resume_admission(); nothing when nothing is paused (D-360) | 200 {paused: false}; 403; 409 with the reason while no program can start, and admission stays paused; 503 while another resume asks | C-1c | owner decision (D-360); the 503 proposal |
 | POST /api/jobs/{id}/cancel | owner, administrators; blocked | plan 10.2 | 202; 403; 404; 409 | X-1 | proposal |
 | GET /api/evaluations | everyone; evaluation (only the open one while a lab sitting is open) | students: published evaluations they may join or start; faculty: their own; administrators: all | 200 [{lab_session_id, title, kind, opens_at, closes_at, duration_s, status, my_sitting}] | E4-8 | proposal |
 | POST /api/evaluations/{id}/sittings | students; always | e2.join (lab) or e2.start (practice), with the token's hash and the client's address | 201 {sitting_id, deadline, server_now}; 403 roster or IP range; 409 already joined, outside the window, a lab sitting open, a draft | E4-8 | proposal |
@@ -1061,6 +1062,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | E2Port.announce(lab_session_id, text, by), rejudge(lab_session_id, problem_id, by), cancel_rejudge(lab_session_id, problem_id, by), undo_end_now(lab_session_id, by), release(lab_session_id, results, cases, by), record_flags(sitting_id, counts); every control method takes request_id | section 13 | E2-8 | proposal |
 | E2Port.set_reserve(lab_session_id, on, by) | the reserve switch, in memory (section 15) | E2-9 | proposal |
 | E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases are hidden | E2-8 | proposal |
+| E1Port.check_sandboxes() | read-only: asks the runner what the server's start asks (Docker answers, on cgroup version 2, the image is there); ApiError 409 in its words while no program can start; up to 20 s, so never under a lock | C-1c | owner decision (D-360) |
 | E1Port.publish_problems(problem_ids, by) | visibility bank, idempotent; EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
 
 ## 18. Pages

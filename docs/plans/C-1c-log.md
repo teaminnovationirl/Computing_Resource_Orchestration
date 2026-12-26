@@ -73,3 +73,16 @@ Rulings:
 - clocks_apart leaves out the time the question itself took, so a slow answer is no difference.
 - InstanceLock asks on libpq's own calls: psycopg waits for an answer without a limit, and statement_timeout is the database's, which a silent network keeps to itself. It ends its own old connection before it asks for the lock, so nobody has to look up who holds it.
 - LOCK_RECENT_S and the reason "sandbox failing" moved to app/common/types.py, since the watchdog imports no engine.
+
+## The Resume button, server side (amendment 1; 2026-12-26)
+
+- POST /api/admin/resume for administrators, E1Port.check_sandboxes(), SandboxRunner.check() (FakeRunner is always ready). Rows in PRODUCT_SPEC section 17 (the route and the port's method) and in the role matrix (faculty 403). admission_paused and sandbox_failing say "press Resume".
+- New tests: test_api_reads 5, test_breaker 1, test_alerts 2, tests/system/test_resume.py 1 on the real server; one row each in test_roles and test_ports. Seen failing first for the missing route, method and words.
+- Runs: test_ports, test_roles, test_api_reads, test_alerts, test_breaker 81 passed; test_resume 1 passed, after its second Run no longer asked for a private problem. ruff 0, pyright 0.
+- On the real Docker, once by hand: judge-c:1 is ready after 0.6 s; an image that is not there gives 409 "the image no-such-image:1 is not there: build it with docker build ...".
+
+Rulings:
+- One resume at a time asks Docker; another meanwhile gets 503 "the server is busy: try again". Docker may hang for 20 s, and every click would hold a request thread and a docker process (D-364, a proposal).
+- Whatever the pause's reason, Docker is asked: jobs start after any resume.
+- The log has two lines of its own: resumed_by (who, and which reason ended) and resume_refused (WARNING, with the runner's words).
+- Left for step 10: section 20's row "The sandbox cannot start" still says that an administrator resumes once a test job starts; D-360 lets the server ask Docker instead.

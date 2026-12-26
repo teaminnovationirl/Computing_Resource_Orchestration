@@ -47,6 +47,7 @@ class E1Port(Protocol):
     def dispatch(self, job_id: int, allocation_id: int, limits: Limits, file_ref: str) -> int: ...  # message 5
     def stop(self, job_id: int) -> None: ...      # message 9: stop and confirm; raises StopNotConfirmed
     def cancel(self, job_id: int, by: str) -> None: ...                    # message 9; proposal name
+    def check_sandboxes(self) -> None: ...        # D-360: ApiError 409 in the runner's words while none can start
 
 
 class E4Port(Protocol):

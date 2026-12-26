@@ -17,7 +17,7 @@ import shutil
 import stat
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Final
@@ -195,6 +195,7 @@ class E4State:
     # How many requests ended in an internal error, and the last one's method and route; changed on the event loop only,
     # where the watchdog's callback reads it (C-1c)
     failed_requests: tuple[int, str] = (0, "")
+    resuming: threading.Lock = field(default_factory=threading.Lock)  # held by the one resume that asks Docker (D-360)
 
 
 def caps_for(workload_type: str, config: Config) -> Caps:
@@ -758,6 +759,31 @@ def put_policy(body: schemas.PolicyBody,
     engines().e2.set_policy(body.policy)
     log.info("policy_set", engine="E4", user_id=user.user_id, policy=body.policy)
     return {"policy": body.policy}
+
+
+@router.post("/admin/resume")
+def post_resume(request: Request,
+                caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, bool]:
+    """Ends a pause of admission (D-360), once E1 says that programs can start: 409 in the runner's words until then, and
+    admission stays paused. E1 is asked before E2 and outside its lock, since Docker may hang; one request at a time asks,
+    any other gets 503. When nothing is paused, nothing is asked or changed."""
+    user, state = signed_in(caller), state_of(request)
+    if not state.resuming.acquire(blocking=False):
+        raise ApiError(503, UPLOADS_BUSY, retry_after_s=UPLOADS_RETRY_AFTER_S)
+    try:
+        admission = engines().e2.admission_state()
+        if admission.paused:
+            try:
+                engines().e1.check_sandboxes()
+            except ApiError as refused:
+                log.warning("resume_refused", engine="E4", user_id=user.user_id, reason=admission.reason,
+                            error=refused.error)
+                raise
+            engines().e2.resume_admission()
+            log.info("resumed_by", engine="E4", user_id=user.user_id, reason=admission.reason)
+    finally:
+        state.resuming.release()
+    return {"paused": False}
 
 
 @router.get("/admin/status")

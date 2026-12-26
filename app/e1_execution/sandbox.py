@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 
 from app.common.types import Limits
 
@@ -42,6 +42,11 @@ class SandboxRunner(Protocol):
     def runs_ml(self) -> bool:
         """Whether a python_ml job can run here (design 9 of E1-3's plan, D-268): FakeRunner's True; DockerRunner's
         False until slice E1-3b builds the ML image, and the supervisor ends such a job before start."""
+        ...
+
+    def check(self) -> dict[str, Any]:
+        """Whether sandboxes can start here: what the server's start asks, and a resume of admission (D-360).
+        SandboxError naming the fix when they cannot; else docker info, or {} where there is no Docker."""
         ...
 
     def start(self, spec: SandboxSpec) -> None:

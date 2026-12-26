@@ -138,6 +138,16 @@ class E1Service:
                 _alert("sandbox_not_removed", job_id)
         return removed
 
+    def check_sandboxes(self) -> None:
+        """For the administrator who resumes admission (D-360): asks the runner what the server's start asks. ApiError 409
+        in the runner's words, which name the fix, while no program can start: each start that fails costs a student's
+        job (D-06). Up to 20 s when Docker hangs, so never under a lock."""
+        assert_outside_tx("e1.check_sandboxes")
+        try:
+            self._ctx.runner.check()
+        except SandboxError as exc:
+            raise ApiError(409, str(exc)) from exc
+
     def cancel(self, job_id: int, by: str) -> None:
         """FR-10, built by X-1 (PRODUCT_SPEC section 9 row 15). Until then a job that has left the queue cannot be
         cancelled: ApiError 409 {error, job_id}, which E4-2+3 maps as it maps E2's 409; E2's cancel_queued()

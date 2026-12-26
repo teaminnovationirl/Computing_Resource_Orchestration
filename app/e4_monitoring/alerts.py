@@ -68,7 +68,7 @@ WORDS: Final[dict[str, Words]] = {
         "Check the database. After 2 minutes restart the server program.", True),
     "admission_paused": Words(
         "Starting jobs is paused, and jobs wait.",
-        'If the reason is "sandbox failing": start Docker, then restart the server program.', True),
+        'If the reason is "sandbox failing": start Docker, then press Resume.', True),
     "queue_standing": Words(
         "Jobs wait, none runs, and nothing is paused.", "Wait 4 minutes, then restart the server program.", True),
     "jobs_failing": Words(
@@ -146,7 +146,7 @@ WORDS: Final[dict[str, Words]] = {
     # E1's
     "sandbox_failing": Words(
         "3 programs in a row could not start, so starting jobs is paused.",
-        "Start Docker or build the missing image, then restart the server program."),
+        "Start Docker or build the missing image, then press Resume."),
     "admission_pause_failed": Words(
         "Programs cannot start, and the pause failed too.", "Start Docker, then check the database."),
     "dispatch_failed": Words("A job could not start and was cancelled.", "It has to be sent again."),
