@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -63,6 +64,9 @@ class StubE1(_Recorder):
         self._record("check_sandboxes")
         if self.sandbox_error is not None:
             raise self.sandbox_error
+
+    def publish_problems(self, problem_ids: Sequence[int], by: str) -> None:
+        self._record("publish_problems", problem_ids, by)
 
 
 class StubE2(_Recorder):

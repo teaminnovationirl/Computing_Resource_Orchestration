@@ -27,10 +27,6 @@ Moved from docs/SUMMARY.md on 2026-12-23 (D-318).
 - The hub's protocol (E4-4, D-237; web/js/live.js speaks it, C-5a and C-5b reuse it): open WS /ws/events and send {"type": "auth", "token"} at once (4401 after 5 s without it); the answer is {"type": "hello", "user_id", "role", "topics"} (user:<id> and, for staff, staff; a student in a lab sitting also evaluation:<id>). Capacity and admission come on the system topic: {"type": "subscribe", "topic": "system"} (refused to a student in a lab sitting); monitor:<id> takes an id. A subscribe is answered {"type": "subscribed", "topic", "id"} or, whatever the reason, {"type": "refused", "topic", "id"}. Answer {"type": "ping"} (every 20 s) with {"type": "pong"}: a socket silent for 40 s closes 4408. At most 4 KiB a message and 10 a second. Every event carries topic, seq (per socket and topic, from 1, no gaps) and sent_at; a new socket starts again at 1, so the page refetches what it shows on every connect and reconnect, ignores an event whose `at` is older than the last it saw for that job (an event can be lost after COMMIT or arrive out of order, D-47), and fetches the job (GET /api/jobs/{id}) once a terminal state arrives (the event carries only the verdict). Close codes: 4401 sends the page to the login; 4409 (replaced by a newer page of the same user, a fourth socket) is not retried by itself: the page reconnects when its user comes back to it (a focus or visibilitychange event), then refetches (the owner, D-238); 4408, 4429, 1001, 1011, 1013 and a refused handshake (HTTP 403) are retried as the note above says; 1008 and 1009 mean the page sent something malformed. A student's job_state holds type, job_id, state, verdict, sitting_id, rejudge_of and at; staff also get user_id and reason, and admission's in_doubt. Alerts come on the topic staff as one message with the whole list, right after the hello and at each change, at most once a second (C-1c): {type: "alerts", at, rev, started_at, alerts, more}; a list with a higher rev replaces the last one, and a new started_at begins anew. GET /api/admin/status carries the same list.
 - Built in web/js/login.js (D-297; D-226): the login page retries a 429 by itself after its Retry-After: the bcrypt slots answer 429 "the server is busy" when 4 checks run and none frees within 2 s, and an exam start of 300 logins from one address relies on the retry (tests/e4/test_login_burst.py).
 
-## E1-4
-
-- For E1-4 (D-201): scripts/add_problem.py refuses a problem whose largest derived limit over the four languages, for a Submit of its cases or a Run of 5 inputs, exceeds code_eval's or code_run's maximum; E1 cannot import `derived_time_limit_s`, so keep a copy and a parity test, as test_profiles.py does for the factors. For X-7 (D-197): the import scan of section 12, with its measured budget.
-
 ## E4-10
 
 - For E4-10 (D-356, D-357): users gains columns and there are new tables, a change to the baseline. Its plan shows the exact columns and tables to the owner before anything is built, with the row for PRODUCT_SPEC section 23; the ER diagram is the owner's. The plan also says what becomes of a student's data when they leave: block, export or erase.
@@ -44,6 +40,8 @@ No note of its own. Read: Every slice with a page; "For E4-8 and C-5b, from the 
 Read also: "For X-1: cancel (FR-10)" under X-1, for the queued Runs of a sitting.
 
 - For E2-8, from the product slices (D-356): a class (E4-10) fills evaluation_roster.
+- For E2-8, from E1-4: seed_data/problems/13 has its statement and samples; E2-8 adds the row and the 5 cases. The statement promises N from 1 to 1,000 and values from -2,147,483,648 to 2,147,483,647, so the cases keep to that, and one of them holds negative numbers only (a program that starts its maximum at 0 fails it). tests/schema/test_seed_data.py expects no case there yet.
+- For E2-8 and E4-8, from E1-4: E1Port.publish_problems(problem_ids, by) is built and nothing calls it yet. It raises NotFound for an unknown id and lets a database error through, so EV003 reaches E4-8 as psycopg's error with that SQLSTATE; E4-8 answers 409.
 - For E2-8 and E4-8, from C-1c's plan (D-361; docs/plans/C-1.md section 5 moved them here): PRODUCT_SPEC section 20 asks for a staff alert at an end now and at an extension over 30 min. Each comes with its words in WORDS (app/e4_monitoring/alerts.py), or the test over the alerts that app/ raises fails.
 
 - E2-8 turns the remaining cases of `docs/drafts/p1_ddl_cases.sql` into tests as it folds its part of the DDL into db/schema.sql (D-191); E2-7 did cases 21, 22, 30 to 34 and 113 (D-202).
@@ -139,6 +137,7 @@ Read also: Every slice with a page; "For C-2 and C-5a, from E4-3" under C-5a.
 
 ## X-3
 
+- For X-3, from E1-4 (D-371): app/e1_execution/problems.py has the checks of a problem's files and settings, with the file and the reason in plain words, and the write that is all or nothing; the upload unpacks into a folder and calls read_problem() and add_problem(). It adds only: a problem that jobs name is not changed by it.
 - For X-3: an expected output larger than OUTPUT_CAP_BYTES can never be AC (a cut output is WA). For E4-5+6+7 and X-5: `a<n>.stale-*` folders and the `job/` of ended attempts may be deleted. For C-1: DATA_DIR and its five folders must belong to the server and be writable by nobody else, or another local account can put a run folder of its own in place.
 
 ## K-1
@@ -159,7 +158,9 @@ Read also: "For I-1, N-1 and N-2" under I-1 and N-1. Read: "For E1-3b, python_ml
 
 ## X-7
 
-No note of its own. Read: "For E1-4 (D-201)" under E1-4; "For E1-3b (D-262" under E1-3b, for GPU pinning.
+Read also: "For E1-3b (D-262" under E1-3b, for GPU pinning.
+
+- For X-7 (D-197): the import scan of PRODUCT_SPEC section 12, with its measured budget.
 
 ## X-2
 
