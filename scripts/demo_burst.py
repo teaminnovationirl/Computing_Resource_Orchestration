@@ -68,7 +68,7 @@ SECONDS: Final = re.compile(r"[0-9]{1,9}")
 ANSWER_MAX: Final = 65536
 ERROR_MAX: Final = 200  # characters of the server's error text
 HTTP_S: Final = 30.0
-EXISTING: Final = "SELECT user_id FROM users WHERE user_id = ANY(%s)"
+EXISTING: Final = 'SELECT upper(user_id COLLATE "C") FROM users WHERE upper(user_id COLLATE "C") = ANY(%s)'
 LANGUAGES: Final = ("C", "C++", "Java", "Python")
 PROGRAMS: Final = (
     ("prog.c", """// fake: sleep {hold}

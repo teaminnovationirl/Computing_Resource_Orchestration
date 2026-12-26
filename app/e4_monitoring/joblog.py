@@ -25,10 +25,9 @@ from pydantic_core import PydanticCustomError
 from app.common.db import Tx, tx
 from app.common.errors import ApiError
 from app.common.types import Language, User
-from app.e4_monitoring.auth import STAFF
+from app.e4_monitoring.auth import STAFF, USER_ID, canonical
 
 MAX_ID: Final = 2**63 - 1            # bigint: a larger id is a 400, never a database error
-_USER_ID: Final = re.compile(r"[A-Za-z0-9._-]{3,32}")  # users.user_id's CHECK
 _DIGITS: Final = re.compile(r"[0-9]{1,19}")  # MAX_ID's length
 _DATED: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]")
 Shown = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -50,9 +49,11 @@ _FORMULA: Final = re.compile(f"(^|;)([\\s\"{_HIDDEN}]*+)([{_SIGNS}])")
 
 
 def _user_id(value: str) -> str:
-    if _USER_ID.fullmatch(value) is None:
+    """As the server counts it (canonical()), so every spelling finds the one account's jobs."""
+    typed = canonical(value)
+    if USER_ID.fullmatch(typed) is None:
         raise PydanticCustomError("user_id", "must be 3 to 32 letters, digits, dots, hyphens or underscores")
-    return value
+    return typed
 
 
 def _digits(value: object) -> object:
@@ -127,6 +128,10 @@ _STATE: Final[dict[Shown, sql.SQL]] = {
 }
 
 
+# One lookup before the scan, so jobs_user_idx still serves the filter; an unknown ID is NULL and matches no job
+_WHOSE: Final = sql.SQL('j.user_id = (SELECT user_id FROM users WHERE upper(user_id COLLATE "C") = %s)')
+
+
 def _scope(user: User, everyone: bool) -> tuple[sql.SQL, list[object]]:
     """The first condition of every list and export (D-325): staff who ask for every job get no condition; anyone else,
     a role unknown here included, gets their own jobs."""
@@ -141,7 +146,7 @@ def read_jobs(t: Tx, user: User, everyone: bool, want: JobFilter, before: int, l
     where: list[sql.SQL] = [scope, sql.SQL("j.job_id < %s")]
     values.append(before)
     given: list[tuple[sql.SQL, object]] = [
-        (sql.SQL("j.user_id = %s"), want.user_id), (sql.SQL("j.language = %s"), want.language),
+        (_WHOSE, want.user_id), (sql.SQL("j.language = %s"), want.language),
         (sql.SQL("j.problem_id = %s"), want.problem_id), (sql.SQL("j.submitted_at >= %s"), want.since),
         (sql.SQL("j.submitted_at < %s"), want.until)]
     for condition, value in given:

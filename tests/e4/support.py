@@ -36,9 +36,9 @@ BOUNDARY: Final = "e4test7MA4YWxkTrZu0gW"
 
 
 def make_accounts(count: int, role: str = "student", password: str | None = None) -> list[tuple[str, str]]:
-    """count new users of role, written by E4, each with its own password unless one is given; [(user_id,
-    password)]."""
-    made = [(f"{role[:3]}_{secrets.token_hex(5)}", password or secrets.token_urlsafe(9)) for _ in range(count)]
+    """count new users of role, written by E4 in capitals as every new account is, each with its own password unless one
+    is given; [(user_id, password)]."""
+    made = [(f"{role[:3]}_{secrets.token_hex(5)}".upper(), password or secrets.token_urlsafe(9)) for _ in range(count)]
     hashes = [bcrypt.hashpw(pw.encode(), bcrypt.gensalt(CHEAP_COST)).decode() for _, pw in made]
     with tx("E4") as t:
         t.execute(INSERT_USERS, ([u for u, _ in made], [role] * count, hashes))
@@ -47,6 +47,16 @@ def make_accounts(count: int, role: str = "student", password: str | None = None
 
 def make_account(role: str = "student") -> tuple[str, str]:
     return make_accounts(1, role)[0]
+
+
+def make_person(user_id: str, role: str = "student", status: str = "active", name: str | None = None,
+                password: str | None = None) -> str:
+    """The account user_id exactly as spelled, in any state, written by E4; without a password unless one is given."""
+    hashed = None if password is None else bcrypt.hashpw(password.encode(), bcrypt.gensalt(CHEAP_COST)).decode()
+    with tx("E4") as t:
+        t.execute("INSERT INTO users (user_id, role, password_hash, name, status) VALUES (%s, %s, %s, %s, %s)",
+                  (user_id, role, hashed, name, status))
+    return user_id
 
 
 def bearer(token: str) -> dict[str, str]:
@@ -159,6 +169,7 @@ class Checks:
         self.gate: threading.Event | None = None
         self.started = threading.Event()
         self.calls = 0
+        self.against: list[bytes] = []  # the hash of each check, in order
         self.running = 0
         self.most = 0
         self._lock = threading.Lock()
@@ -166,6 +177,7 @@ class Checks:
     def __call__(self, password: bytes, hashed: bytes) -> bool:
         with self._lock:
             self.calls += 1
+            self.against.append(hashed)
             self.running += 1
             self.most = max(self.most, self.running)
         self.started.set()
@@ -178,6 +190,19 @@ class Checks:
         finally:
             with self._lock:
                 self.running -= 1
+
+
+class Hashes(Checks):
+    """bcrypt.hashpw at CHEAP_COST, counted and held as Checks holds a check: what a new password costs."""
+
+    def __init__(self, hold_s: float = 0.0) -> None:
+        super().__init__(hold_s)
+        self.made = 0
+
+    def make(self, secret: bytes) -> bytes:
+        self(secret, CHEAP_DUMMY)  # counted, gated and held; its verdict does not matter
+        self.made += 1
+        return bcrypt.hashpw(secret, bcrypt.gensalt(CHEAP_COST))
 
 
 @dataclass

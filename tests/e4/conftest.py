@@ -21,7 +21,7 @@ from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import Auth
 from app.e4_monitoring.hub import Hub
 from tests.e4.sockets import Driver, Tokens, hub_app, no_owner
-from tests.e4.support import CHEAP_DUMMY, Checks
+from tests.e4.support import CHEAP_DUMMY, Checks, Hashes
 from tests.helpers import TempDb, load_seed
 
 FOLDERS = ("spool", "payloads", "runs", "problems", "logs")
@@ -51,8 +51,13 @@ def checks() -> Checks:
 
 
 @pytest.fixture
-def auth(config: Config, clock: FakeClock, checks: Checks) -> Auth:
-    return Auth(config, clock, dummy_hash=CHEAP_DUMMY, check=checks)
+def hashes() -> Hashes:
+    return Hashes()
+
+
+@pytest.fixture
+def auth(config: Config, clock: FakeClock, checks: Checks, hashes: Hashes) -> Auth:
+    return Auth(config, clock, dummy_hash=CHEAP_DUMMY, check=checks, make=hashes.make)
 
 
 @pytest.fixture

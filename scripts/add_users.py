@@ -1,4 +1,4 @@
-"""Create accounts from a CSV file, or give existing ones new passwords (plan 10.1 and 16.1; slice E4-2).
+"""Create accounts from a CSV file, or give existing ones new passwords (plan 10.1 and 16.1; slices E4-2 and E4-10).
 
     python -m scripts.add_users users.csv            create the accounts      (from the repository root)
     python -m scripts.add_users --reset users.csv    new passwords for existing accounts (the demo's, plan 16.1)
@@ -6,11 +6,13 @@
 The file starts with the header user_id,role,password and holds one account a line. Every row is checked before
 anything is hashed or written: a user_id as the users table allows it (3 to 32 letters, digits, dots, dashes or
 underscores), the role student, faculty or administrator, a password of 1 to 72 bytes without a NUL character and
-other than its user_id, and no user_id twice. Accounts that share a password are named in a warning, by line, since
-students cannot change their password (security review of E4-2). Each password is hashed with bcrypt at cost 12
+other than its user_id, and no user_id twice. A user_id counts in capitals and without spaces around it (D-376), and is
+stored so. Accounts that share a password are named in a warning (security review of E4-2). Each password is hashed with bcrypt at cost 12
 (BCRYPT_COST, the cost login's dummy check uses); then one tx("E4") writes every account, or none. Creating, a user_id
-that already exists refuses the whole file; with --reset every user_id must exist with the role the file gives (a
-role is never changed here), and each account's login sessions end. The file is staff's own, and still bounded: at
+that already exists, in any spelling, refuses the whole file; with --reset every user_id must exist with the role the file
+gives (a role is never changed here), and each account's login sessions and its personal code end. --reset also opens an
+account that nobody opened yet or that waits for a teacher, and leaves a blocked one blocked: it is the way back in for a
+server whose only administrator forgot the password. Each account gets one row in account_events. The file is staff's own, and still bounded: at
 most FILE_MAX_BYTES and ROWS_MAX rows (proposals). Passwords are never printed.
 
 Exit 0 when written; 1 when the database refuses or cannot be reached; 2 for a bad argument, setting or file.
@@ -31,20 +33,22 @@ from psycopg.conninfo import conninfo_to_dict
 
 from app.common.db import close_pool, init_pool, tx
 from app.config import Config
-from app.e4_monitoring.auth import BCRYPT_COST, PASSWORD_MAX_BYTES, ROLES, USER_ID
+from app.e4_monitoring.accounts import SCRIPT, lock_accounts, record
+from app.e4_monitoring.auth import BCRYPT_COST, PASSWORD_MAX_BYTES, ROLES, USER_ID, canonical
 
 FILE_MAX_BYTES: Final = 1048576   # 1 MiB
 ROWS_MAX: Final = 2000
 HEADER: Final = ["user_id", "role", "password"]
 CHECK_S_AT_COST_12: Final = 0.36  # one bcrypt hash at cost 12 on the development laptop, for the estimate printed
-EXISTING: Final = "SELECT user_id FROM users WHERE user_id = ANY(%s) ORDER BY user_id LIMIT 1"
+EXISTING: Final = 'SELECT user_id FROM users WHERE upper(user_id COLLATE "C") = ANY(%s) ORDER BY user_id LIMIT 1'
 INSERT: Final = ("INSERT INTO users (user_id, role, password_hash) "
                  "SELECT * FROM unnest(%s::text[], %s::text[], %s::text[])")
-ROLES_OF: Final = "SELECT user_id, role FROM users WHERE user_id = ANY(%s)"
-NEW_HASHES: Final = ("UPDATE users SET password_hash = given.password_hash "
+NEW_HASHES: Final = ("UPDATE users SET password_hash = given.password_hash, "
+                     "status = CASE WHEN users.status = 'blocked' THEN 'blocked' ELSE 'active' END "
                      "FROM unnest(%s::text[], %s::text[]) AS given (user_id, password_hash) "
                      "WHERE users.user_id = given.user_id")
 END_SESSIONS: Final = "DELETE FROM login_sessions WHERE user_id = ANY(%s)"
+END_CODES: Final = "DELETE FROM personal_codes WHERE user_id = ANY(%s)"
 
 
 class UsersError(Exception):
@@ -92,17 +96,17 @@ def _accounts(rows: Any) -> list[Account]:
             raise UsersError(f"more than {ROWS_MAX} accounts")
         if len(row) != len(HEADER):
             raise UsersError(f"line {line}: expected 3 fields, user_id,role,password")
-        user_id, role, password = row
+        user_id, role, password = canonical(row[0]), row[1], row[2]
         if not USER_ID.fullmatch(user_id):
             raise UsersError(f"line {line}: user_id must be 3 to 32 letters, digits, dots, dashes or underscores")
         if user_id in seen:
-            raise UsersError(f"line {line}: user {user_id} appears twice")
+            raise UsersError(f"line {line}: user {row[0]} appears twice")
         if role not in ROLES:
             raise UsersError(f"line {line}: role must be student, faculty or administrator")
         size = len(password.encode("utf-8"))
         if not 1 <= size <= PASSWORD_MAX_BYTES or "\x00" in password:
             raise UsersError(f"line {line}: the password must be 1 to {PASSWORD_MAX_BYTES} bytes, without NUL")
-        if password == user_id:
+        if canonical(password) == user_id:
             raise UsersError(f"line {line}: the password must not be the user_id")
         seen.add(user_id)
         accounts.append(Account(user_id, role, password))
@@ -128,8 +132,8 @@ def hash_accounts(accounts: list[Account], cost: int = BCRYPT_COST) -> list[tupl
 
 def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = False) -> None:
     """Every row in one tx("E4") on a pool of one connection, or none. Creating: UsersError when a user_id exists.
-    Resetting: UsersError when a user_id does not exist or has another role; the passwords replaced and the accounts'
-    login sessions deleted. This process opens and closes the pool, so write() refuses to run where a pool is
+    Resetting: UsersError when a user_id does not exist or has another role; the passwords replaced, the accounts opened
+    unless they are blocked, and their login sessions and personal codes deleted. rows' IDs are canonical()'s. This process opens and closes the pool, so write() refuses to run where a pool is
     already open (as in the server)."""
     init_pool(database_url, min_size=1, max_size=1)
     try:
@@ -140,15 +144,19 @@ def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = 
                 if taken is not None:
                     raise UsersError(f"user {taken[0]} already exists (--reset gives existing accounts new passwords)")
                 t.execute(INSERT, (ids, [row[1] for row in rows], [row[2] for row in rows]))
+                record(t, "created", ids, SCRIPT)
                 return
-            roles = dict(t.execute(ROLES_OF, (ids,)).fetchall())
+            found = {canonical(account.user_id): account for account in lock_accounts(t, ids)}
             for user_id, role, _ in rows:
-                if user_id not in roles:
+                if user_id not in found:
                     raise UsersError(f"user {user_id} does not exist")
-                if roles[user_id] != role:
-                    raise UsersError(f"user {user_id} is {roles[user_id]}, not {role}: --reset changes no role")
-            t.execute(NEW_HASHES, (ids, [row[2] for row in rows]))
-            t.execute(END_SESSIONS, (ids,))
+                if found[user_id].role != role:
+                    raise UsersError(f"user {user_id} is {found[user_id].role}, not {role}: --reset changes no role")
+            stored = [found[user_id].user_id for user_id in ids]
+            t.execute(NEW_HASHES, (stored, [row[2] for row in rows]))
+            t.execute(END_SESSIONS, (stored,))
+            t.execute(END_CODES, (stored,))
+            record(t, "password_reset", stored, SCRIPT)
     finally:
         close_pool()
 
@@ -178,7 +186,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, co
         return 2
     for ids in shared_passwords(accounts):
         print(f"add_users.py: warning: {len(ids)} accounts share one password ({', '.join(ids[:5])}"
-              f"{', ...' if len(ids) > 5 else ''}); students cannot change it", file=sys.stderr)
+              f"{', ...' if len(ids) > 5 else ''})", file=sys.stderr)
     print(f"Hashing {len(accounts)} passwords at cost {cost}: about "
           f"{max(1, round(len(accounts) * CHECK_S_AT_COST_12 * 2 ** (cost - BCRYPT_COST)))} s.")
     rows = hash_accounts(accounts, cost)
