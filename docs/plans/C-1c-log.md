@@ -212,3 +212,63 @@ Fixed: 8 tests failed first; 118 passed in the five files.
 27. [15] Style. board.js:68 is too long. Status: adopted, fixed.
 
 Fixed: 21 tests failed first (20 on Node, 1 in pytest), then 258 Node tests (240 before) and 43 in tests/web passed. Planted page bugs: 10 of 10 caught. Three older tests got new requests, their assertions kept: the hub's pings during a wait of 60 s, the live line's own timer counted out, and a gap in seq to have two reads under way. The fake fetch now ends a request that the page breaks off, as a browser does.
+
+## Step 9: the silent failure hunter (2026-12-26, Opus 5.6 at high effort, on 7522f66)
+
+The console on the real server was checked once more on 7522f66: 24 of 24 on desktop and phone.
+
+### Pass 1, the watchdog: 12 findings, no critical one
+
+1. [90] Important. A rotation of server.log that never succeeds is swallowed: the file grows past its bound, and nothing says so (logging.py:130). Status: adopted, fixed: log_not_written says that it cannot be rotated, and why.
+2. [85] Important. Lines lost during the start are taken for the baseline (watchdog.py:509): the fix of step 8's finding 6 left this count out. Status: adopted, fixed: it counts from 0, as configure() begins it anew.
+3. [85] Important. "Over" is said while the check cannot see: the hub's tick and the requests after a stuck loop, the clocks after one failed question, sweep_silent once the sweep fails, a job in doubt once a pause begins. Status: adopted, fixed: a check says that it cannot tell, or that the cause lasts again but not yet for its limit, and an alert that holds goes on.
+4. [75] Minor. After a failed callback on the event loop the other checks go on with the old copy (watchdog.py:488). Status: adopted, fixed: no copy, as while the loop is stuck.
+5. [65] Minor. database_refuses_writes is over a minute after the last refused write, though nothing was written since (watchdog.py:645). Status: rejected: the plan's table says "in the last minute", the next write raises it again, and a full disk is disk_low's.
+6. [60] Minor. PASS_MISSING_S holds "however many stalls" only for stalls of the sweep, not of the whole process (watchdog.py:59). Status: adapted, fixed: the comments say so; the process's stalls are server_stalled each time.
+7. [55] Minor. Connections that fail at accept are in edge_summary only (main.py:703). Status: rejected: the plan left "no new connection gets in" out, and a client can cause such a failure at will.
+8. [45] Minor. Python's "Exception ignored in" and warnings still go to stderr (logging.py:342). Status: rejected: no source of either is known, and a log call from inside the garbage collector could wait for the window's lock that its own thread holds.
+9. [40] Minor. Without an edge connections_refused is off without a word (main.py:703). Status: rejected: main() always sets it; only a test's application has none.
+10. [40] Minor. recover_stuck names one job although several hang (watchdog.py:608). Status: rejected: what to do is the same, and the next one is named when the first ends.
+11. [35] Minor. A check that fails every other look is never check_failing, and writes a traceback at each failure (watchdog.py:270). Status: adopted, fixed: it is well again after FAILED_LATELY_S without a failure, as the loops are.
+12. [25] Minor. An alert_over whose publish fails is not sent again (watchdog.py:329). Status: rejected: publish() has no way to raise for it.
+
+Fixed: 12 tests failed first, then 121 in test_watchdog and test_log_routing passed. Planted bugs: 9 of 9 caught.
+
+### Pass 2, the alerts: 13 findings, no critical one
+
+1. [90] Important. A dispatch that fails after its COMMIT is shown as "A page may show old data" (alerts.py:132), while a job holds its place and does not start. Status: adopted, fixed: the words name both.
+2. [85] Important. server_stalled says that running jobs start again by themselves; after a sleep they end at their time limit (alerts.py:100). Step 8's finding 6 left this one out. Status: adopted, fixed: the words. Whether such a job should run again is the owner's to decide.
+3. [85] Minor. stop_not_confirmed holds until the whole recover returns, and in one case until a restart (recovery.py:296): step 8's finding 8 was fixed in part. Status: adapted, fixed: the plan ends it when the recover returns, so the first case stays; the second ends too, since the confirmed stop is remembered.
+4. [80] Minor. job_stuck is over while its recover is kept or under way (recovery.py:403). Status: adopted, fixed.
+5. [80] Minor. Six alerts carry no cause though the code has it (supervisor.py:388, 1020, 1100; recovery.py:333; service.py:135). Status: adapted, fixed: all but dispatch_failed, which has none at hand.
+6. [75] Minor. dispatch_failed says that the job was cancelled before the cancel is tried (supervisor.py:340). Status: adopted, fixed.
+7. [70] Minor. jobs_failing and admission_pause_failed name Docker, not a full disk (alerts.py:76, 152): step 8's finding 1 was fixed in part. Status: adapted, fixed: the words; why the pause failed joins the detail.
+8. [60] Minor. "Jobs wait, and nothing is lost" of a database that does not answer: programs that ran may run again (alerts.py:110). Status: adopted, fixed: the words.
+9. [50] Minor. While the watchdog is silent its other alerts still hold (alerts.py:135). Status: adopted, fixed: the words say that they may be over.
+10. [45] Minor. "Happened 3 times" counts alerts, not failures (alerts.py:260). Status: rejected: a number in the detail would make each one a line of its own, and server.log has every failure.
+11. [40] Minor. server_restarted does not say how many jobs the start could not settle (recovery.py:513). Status: adopted, fixed.
+12. [35] Minor. A kind without words does not name itself (alerts.py:44). Status: rejected: test_alerts walks the code and fails for such a kind.
+13. [30] Minor. hub_inbox_full reaches server.log only (hub.py:354). Status: rejected: older than the slice, every page connects again and reads everything, and a loop that is held for long is event_loop_stuck.
+
+Fixed: 23 tests failed first, then the eight files of E1 and E4 passed (175 tests). Planted bugs: 8 of 8 caught, one of them after a further test. Ten older assertions on an alert's fields now name its cause too, so they ask for more than before.
+
+### Pass 3, the console: 16 findings, no critical one
+
+1. [92] Important. For about 35 s after the server's PC is gone the page says that new alerts still come over the live line (alerts.js:125, live.js:95). Step 8's fixes 1 and 3 do not fit together. Status: adopted, fixed: said only while the line brought something within 25 s, a ping and some slack.
+2. [93] Important. An old read that hangs blocks its kind for up to 30 s after a reconnect (board.js:130), by step 8's fix 2. Status: adopted, fixed: a read that starts anew has a record of its own.
+3. [88] Important. An exception while an answer is drawn stops that kind of read for good (board.js:136), by the same fix. Status: adopted, fixed: try and finally.
+4. [90] Important. Apply has no longest wait (board.js:419). Status: adopted, fixed: 30 s, as Resume.
+5. [92] Minor. A page whose live line never came up says "No event since this page opened." for ever (alerts.js:246). Status: adopted, fixed.
+6. [88] Minor. A screen reader is not told when the same alert comes back (board.js:88). Status: adapted, fixed: the hidden line is written each time; the status line keeps put(), which step 8's finding 15 asked for.
+7. [85] Minor. A capacity event with an older time is dropped, and the bars stand still for as long as the clock stepped back (board.js:367). Older than the slice. Status: adopted, fixed: it asks for a read.
+8. [80] Minor. While the live line is taken or down the console reads everything but the bars (board.js:336). Older. Status: adopted, fixed.
+9. [80] Minor. "Press Apply again" is overwritten by the next failed read, then by "Live" (board.js:154, 430). Older. Status: adopted, fixed: it stands until what it says no longer holds.
+10. [60] Minor. "The server's own checks do not run" outlives the reads (alerts.js:135). Status: adopted, fixed.
+11. [55] Minor. "No alerts since the server started" stands under the red line when both ways are gone (alerts.js:106). Status: adapted, fixed: it is hidden then.
+12. [50] Minor. A reconnect writes "Live" over failed reads (board.js:479). Older. Status: adopted, fixed.
+13. [45] Minor. A slow server is called one that does not answer (alerts.js:125). Status: adopted, fixed: "in time".
+14. [35] Minor. For its first 7 s the Alerts part is an empty heading (alerts.js:131). Status: adopted, fixed: "Asking the server."
+15. [30] Minor. On a phone the steady clock may stop during a sleep, so the age may be too small until the first answer (alerts.js:138). Status: rejected here: not verified, and over at the first answer; a note for the slice that checks the phones.
+16. [20] Minor. A status answer without alerts is dropped without a word (alerts.js:186). Status: rejected: the server always sends them, and its tests say so.
+
+Fixed: 16 Node tests failed first, then 267 (258 before) and 43 in tests/web passed. Planted page bugs: 12 of 12 caught; a thirteenth changed nothing that anyone sees, and the line it touched is gone. Two older tests got new requests, their assertions kept: the live line up where it was not, and its pings.

@@ -3,8 +3,8 @@
 // (app/e4_monitoring/alerts.py), so every page shows the same ones. The whole list comes over the live line and with the
 // status read; the newer one wins. Above it stands how long ago the server checked itself: when the reads fail or get no
 // answer, the page's own steady clock lets that age grow; the words then say whether the live line still brings what is
-// new. A screen reader hears of a new alert that holds, and of nothing else here. The events are the last ones of the live line with their delay.
-// Every server text is text. The numbers here are proposals.
+// new. A screen reader hears of a new alert that holds, and of nothing else here. The events are the last ones of the live
+// line with their delay. Every server text is text. The numbers here are proposals.
 import { runtime } from './api.js';
 import { append, attr, el, put, setHref } from './dom.js';
 import { drawRows, table } from './table.js';

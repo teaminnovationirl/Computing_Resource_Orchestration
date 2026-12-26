@@ -56,7 +56,7 @@ UPLOADS_FULL_S: Final = 15.0
 SWEEP_SILENT_S: Final = 30.0
 PASSES_FAILED: Final = 3
 PASS_SILENT_S: Final = 300.0        # since the last pass or the last stall
-PASS_MISSING_S: Final = 1200.0      # since the last pass, however many stalls of the sweep; one of the process is a late look
+PASS_MISSING_S: Final = 1200.0      # since the last pass, however often the sweep stalled; a stall of the process is a late look
 RECOVER_STUCK_S: Final = 240.0
 CLOCKS_APART_S: Final = 2.0         # more than this
 CLOCKS_APART_FOR_S: Final = 60.0
@@ -105,8 +105,8 @@ class Look:
         return (kind, job_id) in self.held and (at is None or at < self.since)
 
     def goes_on(self, kind: str, job_id: int | None = None) -> None:
-        """Said by a check that cannot tell: an alert that holds is not over, and none begins. Without it "over" is said because nobody could look (the silent failure review's
-        finding 3)."""
+        """Said by a check that cannot tell: an alert that holds is not over, and none begins. Without it "over" is said
+        because nobody could look (the silent failure review's finding 3)."""
         self.going_on.add((kind, job_id))
 
 

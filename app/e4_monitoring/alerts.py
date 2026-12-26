@@ -145,7 +145,8 @@ WORDS: Final[dict[str, Words]] = {
     # the start's
     "server_restarted": Words(
         "The server program started again and found jobs that were cut off.",
-        "Jobs that had not ended start again by themselves, up to 2 times. If the line below names a broken rule, keep server.log."),
+        "Jobs that had not ended start again by themselves, up to 2 times. If the line below names a broken rule, keep "
+        "server.log."),
     "restart_during_evaluation": Words(
         "The server program restarted while a lab session was open.", "Ask whether students lost time."),
     # E1's

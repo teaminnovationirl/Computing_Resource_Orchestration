@@ -477,9 +477,9 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
     Returns the counts that the reconcile_done line logs with its ms.
 
     A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Jobs that the last
-    stop cut off, or a broken rule, are one alert, server_restarted (slice C-1c). Every alive worker
-    row, and every closed row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction per job: an
-    admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as
+    stop cut off, or a broken rule, are one alert, server_restarted (slice C-1c). Every alive worker row, and every closed
+    row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction
+    per job: an admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as
     a lost worker's; an ended job that holds an allocation is recovered, which releases it and requeues it only if its
     end is E4's (decision 3); a released job whose end is E4's, with retries left, is recovered, which requeues it (the
     restart came between its release and its requeue). The recovers run on the executor, and reconcile() waits up to
