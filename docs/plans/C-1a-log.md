@@ -173,3 +173,7 @@ The failure: test_a_client_that_holds_unread_answers_keeps_no_one_out, a student
 - The distance grows with the cap: a connection that stays silent is pushed out after 32 to 209 ms at 40, 176 to 434 ms at 150, 372 to 794 ms at 300, 1.0 to 1.4 s at 600. At the shipped 3,000 that makes seconds (not measured), where a request takes milliseconds.
 - The test's cap is now 300, with answers of 512 KiB so that the budget of unread answers is not reached; its assertions are the same three. With the student held up before each request the old scale fails 4 of 4 at 15 ms and 3 of 3 at 25 ms, with this very message, and the new one passes 2 of 2 at each. Planted again: the order before D-351, and paused connections never taken, each caught 3 of 3.
 - The other tests with an attacker at work: test 7's cap of 150 needs all 149 newcomers and 130 ms or more; the storm's caps are 600, or have no attacker beside the student.
+
+On 902374a, which differs from 242dd60 in that test and this log only: the full suite, 2,609 passed, 14 skipped in 1,202 s (before the slice 2,464 and 14).
+
+The records: docs/SUMMARY.md; docs/NOTES.md (C-1a's group left, all the notes promised above are in); docs/PRODUCT_SPEC.md section 21, four rows; D-352 to D-355, proposals, for what the build changed.

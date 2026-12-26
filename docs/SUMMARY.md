@@ -1,6 +1,6 @@
 # Summary
 
-The current state of the build on 2026-12-24. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
+The current state of the build on 2026-12-26. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
 
 - Where work stands: docs/HANDOFF.md. Open notes, by the slice that needs them: docs/NOTES.md. Decisions, by number: docs/decisions.md.
 - The long version of 2026-12-11 (step records, a detailed code map, the decisions by status): docs/archive/SUMMARY-2026-12-11.md. Where a comment or an older document cites a SUMMARY note, look in docs/NOTES.md, then there.
@@ -36,12 +36,14 @@ All on main, in merge order, each with its merge commit.
 - E1-3a (e7ee4be): DockerRunner and the judge image, real code in real containers.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
+- C-1a (built on slice/C-1a, waiting for the owner's merge): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
 
 ## Code map
 
 app/
 - `main.py`: create_app(), the lifespan's startup steps and bounded stop, web/ served, main().
-- `edge.py`: uvicorn_config(), the one way to build uvicorn.
+- `edge.py`: uvicorn_config(), the one way to build uvicorn; the bounds on every connection; Windows' accept loop.
+- `connections.py`: the edge's numbers, and its registry: who gets a place, whose is taken, how many bytes wait.
 - `config.py`: Config, 42 settings from environment variables (.env.example).
 - `__init__.py` of E2 exports E2Service, of E3 snapshot, allocate and release; E1's imports nothing, for the worker; E4 has none.
 
@@ -52,7 +54,7 @@ app/common/
 - `ports.py`: E1Port to E4Port, install(), engines().
 - `events.py`: the Hub protocol.
 - `errors.py`: ApiError, IllegalTransition, StopNotConfirmed, NotFound.
-- `logging.py`: JSON lines to stdout and the rotating DATA_DIR/logs/server.log.
+- `logging.py`: JSON lines to stdout and the rotating DATA_DIR/logs/server.log; a fault that repeats once a minute.
 
 app/e1_execution/
 - `service.py`: E1Service, the E1Port: dispatch, stop, the shutdown, leftover sandboxes; cancel answers 409 until X-1.
@@ -173,17 +175,17 @@ Get-Content -Raw db\invariants.sql | docker compose exec -T db psql -U postgres 
 
 The demo students, the burst and the review's walk: docs/DEMO.md. Linux: `. .venv/bin/activate` and `./scripts/reset_db.sh`; the suite has not run there yet (C-4).
 
-Last full results (2026-12-24, slice C-3 at its close, Python 3.13.5, PostgreSQL 16.16):
-- `pytest -q`: 2464 passed, 14 skipped, 86 deselected in 1133 s.
-- `pytest -q -m docker`: 86 passed in 335 s. Node: 207 of 207.
-- pyright and ruff: 0. db/invariants.sql on C-3's test database of 210 real jobs: 0 rows.
+Last full results (2026-12-26, slice C-1a at its close, Python 3.13.5, PostgreSQL 16.16):
+- `pytest -q`: 2609 passed, 14 skipped, 86 deselected in 1202 s.
+- `pytest -q -m docker tests/system`: 7 passed in 105 s; all 86 Docker tests last ran at C-3's close. Node: 207 of 207.
+- pyright and ruff: 0. db/invariants.sql on the browser check's database of 9,107 jobs: 0 rows.
 - A clean checkout: reset_db.ps1, the server and smoke.py, every step passed.
 
 ## Build order
 
 D-316, the owner's order of 2026-12-11, with D-345. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-1a (next), C-1c, E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
+1. C-1c (next), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
 2. E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
 3. X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2.
 4. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.
