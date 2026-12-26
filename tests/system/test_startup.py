@@ -54,14 +54,16 @@ def server_log(data_dir: Path) -> Path:
     return data_dir / "logs" / "server.log"
 
 
-def lock_free(url: str) -> bool:
-    """The instance lock can be taken (and is let go again at once)."""
-    with psycopg.connect(url, autocommit=True) as conn:
-        row = conn.execute("SELECT pg_try_advisory_lock(%s)", (INSTANCE_LOCK_KEY,)).fetchone()
-        taken = row is not None and bool(row[0])
-        if taken:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (INSTANCE_LOCK_KEY,))
-    return taken
+def lock_free(url: str, within_s: int = 5) -> bool:
+    """The instance lock can be taken (and is let go again at once). PostgreSQL lets a closed connection's lock go a few
+    ms after the close, so the wait is for the lock itself, in the database; a lock that is still held fails it."""
+    with psycopg.connect(url, autocommit=True, options=f"-c lock_timeout={within_s}s") as conn:
+        try:
+            conn.execute("SELECT pg_advisory_lock(%s)", (INSTANCE_LOCK_KEY,))
+        except psycopg.errors.LockNotAvailable:
+            return False
+        conn.execute("SELECT pg_advisory_unlock(%s)", (INSTANCE_LOCK_KEY,))
+    return True
 
 
 def free_port() -> int:
@@ -164,8 +166,9 @@ def test_a_second_instance_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path
     [refused] = logged(server_log(data_dir), "instance_locked")
     assert (refused["level"], refused["step"]) == ("ERROR", "instance_lock")
     assert undone(data_dir) == ["pool", "data_dir_lock"]
+    assert lock_free(sysdb.app_url)
     served = serve()  # the other server gone, this one starts
-    assert not lock_free(sysdb.app_url)
+    assert not lock_free(sysdb.app_url, within_s=1)
     served.stop()
     assert lock_free(sysdb.app_url)
     settled_invariants(sysdb.app_url)
@@ -414,6 +417,7 @@ def test_a_lock_that_another_server_took_is_lost_until_that_one_ends(sysdb: SysD
             for _ in range(2):
                 lock.check()  # the database answers all the same
                 assert lock.lost and holders(owner) == [other.info.backend_pid]
+        assert lock_free(sysdb.app_url)
         lock.check()
         assert not lock.lost and len(holders(owner)) == 1
         assert len(logged(json_log, "instance_lock_retaken")) == 1
@@ -483,7 +487,7 @@ def _refused(*_args: Any, **_kwargs: Any) -> Any:
     raise psycopg.OperationalError("test: connection refused")
 
 
-@pytest.mark.parametrize("when", ["connecting", "taken"])
+@pytest.mark.parametrize("when", ["connecting", "taken", "answered"])
 def test_a_stop_while_the_lock_is_taken_again_leaves_nothing_held(sysdb: SysDb, json_log: Path, when: str,
                                                                   owner: psycopg.Connection[tuple[Any, ...]],
                                                                   monkeypatch: pytest.MonkeyPatch):
@@ -492,7 +496,8 @@ def test_a_stop_while_the_lock_is_taken_again_leaves_nothing_held(sysdb: SysDb, 
     lock = InstanceLock(sysdb.app_url)
     owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
     entered, release = threading.Event(), threading.Event()
-    owned, attribute = (main_module.psycopg, "connect") if when == "connecting" else (lock, "_take")
+    owned, attribute = {"connecting": (main_module.psycopg, "connect"), "taken": (lock, "_take"),
+                        "answered": (lock, "_time")}[when]
     real = getattr(owned, attribute)
 
     def held(*args: Any, **kwargs: Any) -> Any:
@@ -511,7 +516,7 @@ def test_a_stop_while_the_lock_is_taken_again_leaves_nothing_held(sysdb: SysDb, 
         release.set()
         checking.exception(30)
     monkeypatch.undo()
-    assert holders(owner) == [] and lock_free(sysdb.app_url)
+    assert lock_free(sysdb.app_url) and holders(owner) == []
     with pytest.raises(RuntimeError):
         lock.check()
 
