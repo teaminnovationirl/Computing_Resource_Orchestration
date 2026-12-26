@@ -86,8 +86,10 @@ def queue_entry(entry: QueueEntry, position: int, now: float, show_user: bool) -
             "vram_mib": entry.vector.vram_mib}
 
 
-def admission(state: AdmissionState, queued: int, running: int) -> dict[str, object]:
-    """GET /api/admin/status: E2's admission state (D-196), which shows the breaker's pause (D-216), and the counts."""
+def status(state: AdmissionState, queued: int, running: int, watchdog_s: float | None,
+           alerts: dict[str, object]) -> dict[str, object]:
+    """GET /api/admin/status: E2's admission state (D-196), which shows the breaker's pause (D-216), the counts, the
+    watchdog's age (null while none runs) and the alerts, as the message on the topic staff has them (C-1c)."""
     return {"paused": state.paused, "reason": state.reason, "policy": state.policy, "in_doubt": state.in_doubt,
             "lock_held_s": state.lock_held_s, "last_cycle_s": state.last_cycle_s, "queued": queued,
-            "running": running}
+            "running": running, "watchdog_s": watchdog_s, "alerts": alerts}

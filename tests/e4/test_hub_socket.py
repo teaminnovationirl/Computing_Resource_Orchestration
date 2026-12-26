@@ -18,7 +18,7 @@ from app.e4_monitoring import hub as hub_module
 from app.e4_monitoring.auth import Caller, end_session, owns_evaluation, token_hash
 from app.e4_monitoring.hub import (ACCESS, POLICY, REFUSALS_MAX, REPLACED, SERVER_ERROR, SLOW, TOO_BIG, TOO_MANY,
                                    TRY_AGAIN, UNAUTHENTICATED_AN_ADDRESS, UNAUTHORIZED)
-from tests.e4.sockets import Driver, Page
+from tests.e4.sockets import Driver, Page, tick
 from tests.e4.support import bearer, make_account, session_for, until
 from tests.helpers import TempDb, logged
 
@@ -54,13 +54,6 @@ def signed_in(driver: Driver, role: str = "student") -> tuple[Page, str, str]:
     page = driver.connect()
     page.auth(token)
     return page, user_id, token
-
-
-def tick(driver: Driver, clock: FakeClock, seconds: float) -> None:
-    """Moves the fake time, then waits until the ticker has seen it and its tick has run on the loop."""
-    clock.advance(seconds)
-    clock.wait_for_waiters(1)
-    driver.settle()
 
 
 def without_sent_at(message: dict[str, Any] | None) -> dict[str, Any]:
@@ -394,7 +387,7 @@ def test_the_hub_refuses_sockets_past_its_cap_and_while_not_running(app: FastAPI
     try:
         page = idle.connect()
         assert page.refused and page.close_code == TRY_AGAIN
-        idle.hub.publish({"type": "alert", "kind": "test", "job_id": 1})
+        idle.hub.publish({"type": "evaluation", "lab_session_id": 1, "kind": "test", "at": None})
     finally:
         idle.close()
     monkeypatch.setattr(hub_module, "SOCKETS_MAX", 3)

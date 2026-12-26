@@ -69,6 +69,13 @@ def alerts(db: TempDb, kind: str) -> list[dict[str, Any]]:
     return [e for e in db.stubs.hub.events if e.get("type") == "alert" and e.get("kind") == kind]
 
 
+def alerts_and_ends(db: TempDb, *kinds: str) -> list[tuple[str, str, int | None]]:
+    """The alerts of the kinds given and their ends (alert_over) that the stub hub received, in order, as (type, kind,
+    job_id)."""
+    return [(e["type"], e["kind"], e["job_id"]) for e in db.stubs.hub.events
+            if e.get("type") in ("alert", "alert_over") and e.get("kind") in kinds]
+
+
 def end_backend(t: Tx, owner_url: str) -> None:
     """End the backend of t's connection from the owner's connection, which waits until it is gone, so t's next
     statement fails as a dropped connection does (E1's DropTheDatabase does the same to a save)."""

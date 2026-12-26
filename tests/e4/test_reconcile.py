@@ -447,3 +447,39 @@ def test_a_released_job_whose_last_end_is_e1s_is_left_alone_and_not_counted(
     assert counts["released"] == 0
     assert (job_state(job), retries_of(job)) == ("released", 1)
     assert_invariants()
+
+
+# ---- what staff learn of a restart (slice C-1c) ---------------------------------------------------------------------
+
+def test_a_start_that_finds_cut_off_jobs_says_so_and_one_that_finds_none_says_nothing(
+        db: TempDb, data: Path, restart: Callable[[], Restarted]):
+    """Catches a crash that nobody learns of (a colleague starts the server again, and the running programs were lost),
+    and an alert after every planned restart with nothing running: the second start finds only queued jobs."""
+    make_job("queued")
+    running_attempt()
+    make_job("running")
+    make_job("allocated")
+    counts = reconcile(restart().recovery, Config(data_dir=data))
+    assert (counts["running"], counts["allocated"], counts["violations"]) == (2, 1, 0)
+    assert alerts(db, "server_restarted") == [
+        {"type": "alert", "kind": "server_restarted", "job_id": None, "detail": "jobs cut off: 1 allocated, 2 running"}]
+    db.stubs.hub.events.clear()
+    counts = reconcile(restart().recovery, Config(data_dir=data))
+    assert counts == dict.fromkeys(counts, 0) and alerts(db, "server_restarted") == []
+    assert_invariants(settled=True)
+
+
+def test_a_start_that_finds_a_broken_rule_names_it(db: TempDb, data: Path, restart: Callable[[], Restarted]):
+    """Catches a broken invariant found at a start that only server.log knows."""
+    with tx("E3") as t:
+        apply(t, s0_rows())
+        row = t.execute("UPDATE resources SET allocated = allocated + 1 WHERE resource_id = "
+                        "(SELECT min(resource_id) FROM resources) RETURNING resource_id").fetchone()
+    assert row is not None
+    try:
+        reconcile(restart().recovery, Config(data_dir=data))
+    finally:
+        with tx("E3") as t:
+            t.execute("UPDATE resources SET allocated = allocated - 1 WHERE resource_id = %s", (row[0],))
+    assert [alert["detail"] for alert in alerts(db, "server_restarted")] == ["broken rules: capacity"]
+    assert_invariants()

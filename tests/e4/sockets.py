@@ -4,7 +4,8 @@ The app runs as under uvicorn: one event loop, each socket's ASGI messages in or
 be held, as uvicorn holds them while the peer does not read (both wait until the transport is writable); a close before
 accept is a refused handshake (uvicorn's 403), and a send after the peer left raises OSError as uvicorn's does. Socket
 runs on the caller's loop (the storm test's); Driver runs a loop on a thread of its own for a synchronous test, with
-Page as a socket's synchronous face. Tokens and hub_app() serve the tests that need no database.
+Page as a socket's synchronous face. Tokens, no_owner(), hub_app() and page_of() serve the tests that need no
+database; tick() moves the FakeClock and waits for the hub's tick.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from typing import Any, TypeVar, cast
 from fastapi import FastAPI
 from starlette.types import ASGIApp, Message
 
+from app.common.clock import FakeClock
 from app.common.errors import ApiError
 from app.common.types import User
 from app.e4_monitoring.auth import LOGIN_REQUIRED, Caller, Scope, token_hash
@@ -220,6 +222,7 @@ class Page:
 
     def __init__(self, driver: Driver, socket: Socket) -> None:
         self.driver, self.socket = driver, socket
+        self.alerts: dict[str, Any] | None = None  # the list a staff page gets right after its hello (C-1c)
 
     @property
     def accepted(self) -> bool:
@@ -270,10 +273,15 @@ class Page:
         return self.socket.close_code
 
     def auth(self, token: str) -> dict[str, Any]:
-        """Sends the auth message and gives the hello."""
+        """Sends the auth message and gives the hello; a staff page's list of alerts, which must follow it at once, is
+        kept in alerts."""
         self.send({"type": "auth", "token": token})
         hello = self.receive()
         assert hello is not None and hello["type"] == "hello", hello
+        if "staff" in hello["topics"]:
+            self.alerts = self.receive()
+            assert self.alerts is not None, "the socket ended"
+            assert (self.alerts["type"], self.alerts["topic"], self.alerts["seq"]) == ("alerts", "staff", 1), self.alerts
         return hello
 
     def subscribe(self, topic: str, ident: object = None) -> dict[str, Any]:
@@ -318,3 +326,25 @@ def hub_app(hub: Hub) -> FastAPI:
     app.state.hub = hub
     app.include_router(hub_router)
     return app
+
+
+def no_owner(_user: User, _lab_session_id: int) -> bool:
+    """The ownership check of a hub without a database: nobody owns an evaluation."""
+    return False
+
+
+def page_of(driver: Driver, tokens: Tokens, user_id: str, role: str = "student", scope: Scope | None = None,
+            *, system: bool = False) -> Page:
+    """A page authenticated as user_id, subscribed to system when asked."""
+    page = driver.connect()
+    page.auth(tokens.add(user_id, role, scope))
+    if system:
+        assert page.subscribe("system")["type"] == "subscribed"
+    return page
+
+
+def tick(driver: Driver, clock: FakeClock, seconds: float) -> None:
+    """Moves the fake time, then waits until the ticker has seen it and its tick has run on the loop."""
+    clock.advance(seconds)
+    clock.wait_for_waiters(1)
+    driver.settle()

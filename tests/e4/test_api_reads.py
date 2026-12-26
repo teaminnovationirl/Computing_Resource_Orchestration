@@ -230,7 +230,8 @@ def test_the_admin_routes(client, db):
     db.stubs.e2.admission = AdmissionState(True, "sandbox failing", "need", None, 0.5, 1.25)
     status = client.get("/api/admin/status", headers=bearer(faculty[1])).json()
     assert status == {"paused": True, "reason": "sandbox failing", "policy": "need", "in_doubt": None,
-                      "lock_held_s": 0.5, "last_cycle_s": 1.25, "queued": 2, "running": 1}
+                      "lock_held_s": 0.5, "last_cycle_s": 1.25, "queued": 2, "running": 1, "watchdog_s": None,
+                      "alerts": client.app.state.hub.alerts.snapshot()}
 
 
 def _worker(status: str, silent_s: float) -> tuple[int, int]:

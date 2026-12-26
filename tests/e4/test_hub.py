@@ -6,7 +6,7 @@ from __future__ import annotations
 import random
 import threading
 import tracemalloc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,7 +20,7 @@ from app.e4_monitoring.auth import Caller, Scope, token_hash
 from app.e4_monitoring.hub import (CONTROL_MAX, DRAIN_BATCH, ENDS_KEPT, INBOX_MAX, PING_EVERY_S, QUERIES_AT_ONCE,
                                    QUEUE_MAX, RECHECK_S, REPLACED, SERVER_ERROR, SLOW, TRY_AGAIN,
                                    UNAUTHENTICATED_AN_ADDRESS, UNAUTHORIZED, Hub)
-from tests.e4.sockets import Driver, Page, Tokens, hub_app
+from tests.e4.sockets import Driver, Page, Tokens, page_of
 from tests.e4.support import until
 from tests.helpers import logged
 
@@ -28,47 +28,7 @@ STUDENTS = 300
 BUDGET = 16 * 2**20  # bytes of hub.py's allocations for STUDENTS held sockets with full queues (the plan's budget)
 ENVELOPE = {"topic", "seq", "sent_at"}
 STUDENT_JOB = {"type", "job_id", "state", "verdict", "sitting_id", "rejudge_of", "at"}
-
-
-def no_owner(_user: User, _lab_session_id: int) -> bool:
-    return False
-
-
-@pytest.fixture
-def tokens() -> Tokens:
-    return Tokens()
-
-
-@pytest.fixture
-def hubs(clock: FakeClock, tokens: Tokens) -> Iterator[Callable[..., Driver]]:
-    """Starts hubs on the FakeClock with the Tokens' access query, no owner and close_wait_s 0.2 unless given; all
-    stopped after."""
-    started: list[Driver] = []
-
-    def start(**kwargs: Any) -> Driver:
-        hub = Hub(clock, **{"load": tokens.load, "owns": no_owner, "close_wait_s": 0.2, **kwargs})
-        driver = Driver(hub_app(hub), hub)
-        started.append(driver)
-        return driver
-
-    yield start
-    for driver in started:
-        driver.close()
-
-
-@pytest.fixture
-def fake(hubs: Callable[..., Driver]) -> Driver:
-    return hubs()
-
-
-def page_of(driver: Driver, tokens: Tokens, user_id: str, role: str = "student", scope: Scope | None = None,
-            *, system: bool = False) -> Page:
-    """A page authenticated as user_id, subscribed to system when asked."""
-    page = driver.connect()
-    page.auth(tokens.add(user_id, role, scope))
-    if system:
-        assert page.subscribe("system")["type"] == "subscribed"
-    return page
+SITTING = Scope(sitting_id=7, lab_session_id=3)  # a page of it gets the topic evaluation:3
 
 
 def at(second: int) -> str:
@@ -96,16 +56,17 @@ def admission(second: int, paused: bool = False) -> dict[str, Any]:
             "in_doubt": 1042 if paused else None, "at": at(second)}
 
 
-def alert(job_id: int, kind: str = "test") -> dict[str, Any]:
-    return {"type": "alert", "kind": kind, "job_id": job_id}
+def evaluation(kind: object) -> dict[str, Any]:
+    """An event that no newer one replaces, for the pages of SITTING."""
+    return {"type": "evaluation", "lab_session_id": SITTING.lab_session_id, "kind": str(kind), "at": None}
 
 
 # --- focus 1: publish() never waits ----------------------------------------------------------------------------------
 
-def _publish_alerts(hub: Hub, barrier: threading.Barrier, first: int) -> None:
+def _publish_50(hub: Hub, barrier: threading.Barrier, first: int) -> None:
     barrier.wait()
     for k in range(50):
-        hub.publish(alert(first + k))
+        hub.publish(evaluation(first + k))
 
 
 def test_publish_returns_with_the_loop_held_and_wakes_it_once_a_batch(fake: Driver, tokens: Tokens):
@@ -113,13 +74,13 @@ def test_publish_returns_with_the_loop_held_and_wakes_it_once_a_batch(fake: Driv
     for each event instead of one a batch: 4 threads publish 50 events each while the loop is held, 100 times; every
     publish returns before the loop is released, one wake is posted, and drains of DRAIN_BATCH route all 200 to a
     socket that keeps up, never closed for it."""
-    page = page_of(fake, tokens, "FAC001", "faculty")
+    page = page_of(fake, tokens, "S1", scope=SITTING)
     for rep in range(100):
         posted, drains = fake.hub.stats.posted, fake.hub.stats.drains
         release = fake.hold_loop()
         try:
             barrier = threading.Barrier(4)
-            threads = [threading.Thread(target=_publish_alerts, args=(fake.hub, barrier, rep * 1000 + n * 100))
+            threads = [threading.Thread(target=_publish_50, args=(fake.hub, barrier, rep * 1000 + n * 100))
                        for n in range(4)]
             for thread in threads:
                 thread.start()
@@ -131,7 +92,7 @@ def test_publish_returns_with_the_loop_held_and_wakes_it_once_a_batch(fake: Driv
             release.set()
         got = page.receive_many(200)
         assert [message["seq"] for message in got] == list(range(rep * 200 + 1, rep * 200 + 201))
-        assert sorted(message["job_id"] for message in got) == sorted(
+        assert sorted(int(message["kind"]) for message in got) == sorted(
             rep * 1000 + n * 100 + k for n in range(4) for k in range(50))
         assert fake.hub.stats.drains == drains + -(-200 // DRAIN_BATCH)
 
@@ -139,22 +100,22 @@ def test_publish_returns_with_the_loop_held_and_wakes_it_once_a_batch(fake: Driv
 def test_a_stuck_socket_is_closed_without_slowing_publish_or_the_others(fake: Driver, tokens: Tokens,
                                                                          json_log: Path):
     """Focus 1 and 3. Catches a publish() or a drain that waits for a socket that never reads, a queue without a cap
-    and a slow socket that delays the others: of 300 staff sockets one is held; publish() returns at once, the 299
-    others get all 100 alerts numbered without a gap, and the held one is closed (hub_slow_client_closed) once full."""
-    pages = [page_of(fake, tokens, f"FAC{n:03d}", "faculty") for n in range(300)]
+    and a slow socket that delays the others: of 300 pages' sockets one is held; publish() returns at once, the 299
+    others get all 100 events numbered without a gap, and the held one is closed (hub_slow_client_closed) once full."""
+    pages = [page_of(fake, tokens, f"S{n:03d}", scope=SITTING) for n in range(300)]
     stuck = pages[0]
     stuck.hold()
     for k in range(100):
-        fake.hub.publish(alert(k))
+        fake.hub.publish(evaluation(k))
     for page in pages[1:]:
         got = page.receive_many(100)
-        assert [(message["topic"], message["seq"], message["job_id"]) for message in got] == [
-            ("staff", k + 1, k) for k in range(100)]
+        assert [(message["topic"], message["seq"], message["kind"]) for message in got] == [
+            ("evaluation:3", k + 1, str(k)) for k in range(100)]
     until(lambda: stuck.ended)  # its close frame waited at most the close wait, the peer never reading
     assert fake.hub.stats.slow_closed == 1
-    assert [record["user_id"] for record in logged(json_log, "hub_slow_client_closed")] == ["FAC000"]
+    assert [record["user_id"] for record in logged(json_log, "hub_slow_client_closed")] == ["S000"]
     users = fake.users()
-    assert "FAC000" not in users and len(users) == 299
+    assert "S000" not in users and len(users) == 299
 
 
 def test_a_queue_holds_64_waiting_entries_and_the_next_closes_the_socket_4408(hubs: Callable[..., Driver],
@@ -162,14 +123,14 @@ def test_a_queue_holds_64_waiting_entries_and_the_next_closes_the_socket_4408(hu
     """Focus 3. Catches a cap other than QUEUE_MAX and a close with another code: a held socket has one entry in
     flight and QUEUE_MAX waiting; one more closes it 4408, whose frame leaves once the peer reads."""
     driver = hubs(close_wait_s=10.0)
-    page = page_of(driver, tokens, "FAC001", "faculty")
+    page = page_of(driver, tokens, "S1", scope=SITTING)
     page.hold()
     for k in range(QUEUE_MAX + 1):
-        driver.hub.publish(alert(k))
+        driver.hub.publish(evaluation(k))
     until(lambda: driver.hub.stats.routed == QUEUE_MAX + 1)
     driver.settle()
     assert driver.hub.stats.slow_closed == 0 and not page.ended
-    driver.hub.publish(alert(QUEUE_MAX + 1))
+    driver.hub.publish(evaluation(QUEUE_MAX + 1))
     until(lambda: driver.hub.stats.slow_closed == 1)
     page.release()
     assert page.closed() == SLOW
@@ -280,7 +241,8 @@ def test_a_page_gets_only_allow_listed_fields_and_never_another_students_events(
                                                                  "total": 1, "reserved": 0, "allocated": 0,
                                                                  "holder": "S2"}]})
     fake.hub.publish(admission(9, paused=True))
-    fake.hub.publish({**alert(8, "attempt_end_refused"), "address": "10.0.0.9", "detail": "x", "user_id": "S2"})
+    fake.hub.publish({"type": "alert", "kind": "attempt_end_refused", "job_id": 8, "address": "10.0.0.9",
+                      "detail": "x", "user_id": "S2"})
     mine = a.receive_many(3)
     assert mine[0].keys() == ENVELOPE | STUDENT_JOB
     assert {key: mine[0][key] for key in STUDENT_JOB} == {
@@ -293,10 +255,13 @@ def test_a_page_gets_only_allow_listed_fields_and_never_another_students_events(
     assert theirs[0]["job_id"] == 8 and theirs[0]["verdict"] is None  # a nested value is never sent
     assert [message["type"] for message in theirs] == ["job_state", "capacity", "admission"]
     staffs = staff.receive_many(4)
-    assert [message["type"] for message in staffs] == ["job_state", "capacity", "admission", "alert"]
+    assert [message["type"] for message in staffs] == ["job_state", "capacity", "admission", "alerts"]
     assert staffs[0].keys() == ENVELOPE | STUDENT_JOB | {"user_id", "reason"} and staffs[0]["job_id"] == 9
     assert staffs[2]["in_doubt"] == 1042
-    assert staffs[3].keys() == ENVELOPE | {"type", "kind", "job_id", "address", "detail"}
+    assert staffs[3].keys() == ENVELOPE | {"type", "at", "rev", "started_at", "alerts", "more"}
+    [entry] = staffs[3]["alerts"]
+    assert entry.keys() == {"id", "kind", "state", "since", "until", "times", "job_id", "address", "detail", "what", "do"}
+    assert [entry[key] for key in ("kind", "job_id", "address", "detail")] == ["attempt_end_refused", 8, "10.0.0.9", "x"]
     fake.settle()
     assert a.waiting() == [] and b.waiting() == [] and staff.waiting() == []
 
@@ -349,28 +314,28 @@ def test_an_unknown_or_unwritable_event_is_dropped_and_logged_and_the_rest_go(fa
                                                                             json_log: Path):
     """Catches an event of an unknown type routed anywhere (it has no allow-list) or logged once per event, and one
     unwritable event (NaN is not JSON) that stops the drain for the events after it."""
-    page = page_of(fake, tokens, "FAC001", "faculty")
+    page = page_of(fake, tokens, "S1", scope=SITTING)
     for _ in range(3):
-        fake.hub.publish({"type": "secret_dump", "user_id": "FAC001", "data": "x"})
-    fake.hub.publish({**alert(1), "detail": float("nan")})
-    fake.hub.publish(alert(2, "marker"))
+        fake.hub.publish({"type": "secret_dump", "user_id": "S1", "data": "x"})
+    fake.hub.publish({**evaluation(1), "at": float("nan")})
+    fake.hub.publish(evaluation("marker"))
     got = page.receive()
     assert got is not None and got["kind"] == "marker" and got["seq"] == 1
     fake.settle()
     assert page.waiting() == []
     assert [record["type"] for record in logged(json_log, "hub_event_dropped")] == ["secret_dump"]
-    assert [record["type"] for record in logged(json_log, "hub_event_failed")] == ["alert"]
+    assert [record["type"] for record in logged(json_log, "hub_event_failed")] == ["evaluation"]
 
 
 def test_an_event_that_is_not_an_object_is_dropped_and_the_rest_of_its_batch_goes(fake: Driver, tokens: Tokens,
                                                                                  json_log: Path):
     """The code review's finding 7. Catches an error handler that fails again on an event that is not a mapping and
     so drops the rest of its batch: the marker shares the batch."""
-    page = page_of(fake, tokens, "FAC001", "faculty")
+    page = page_of(fake, tokens, "S1", scope=SITTING)
     release = fake.hold_loop()
     try:
-        fake.hub.publish(cast(Any, ["alert", 1]))
-        fake.hub.publish(alert(2, "marker"))
+        fake.hub.publish(cast(Any, ["evaluation", 1]))
+        fake.hub.publish(evaluation("marker"))
     finally:
         release.set()
     got = page.receive()
@@ -414,7 +379,7 @@ def test_a_ping_in_the_turn_of_a_full_batch_never_closes_a_socket_that_reads(fak
                                                                             clock: FakeClock, tick_first: bool):
     """Finding 8. Catches the hub's own messages counted against the events' cap: a ping due in the same turn of the
     loop as a batch of QUEUE_MAX events closed a socket that reads everything (4408), whichever came first."""
-    page = page_of(fake, tokens, "FAC001", "faculty")
+    page = page_of(fake, tokens, "S1", scope=SITTING)
     clock.wait_for_waiters(1)
 
     def ping_due() -> None:
@@ -426,13 +391,13 @@ def test_a_ping_in_the_turn_of_a_full_batch_never_closes_a_socket_that_reads(fak
         if tick_first:
             ping_due()
         for k in range(QUEUE_MAX):
-            fake.hub.publish(alert(k))
+            fake.hub.publish(evaluation(k))
         if not tick_first:
             ping_due()
     finally:
         release.set()
     got = page.receive_many(QUEUE_MAX + 1)
-    assert sorted(message["type"] for message in got) == ["alert"] * QUEUE_MAX + ["ping"]
+    assert sorted(message["type"] for message in got) == ["evaluation"] * QUEUE_MAX + ["ping"]
     assert fake.hub.stats.slow_closed == 0 and not page.ended
 
 
@@ -507,7 +472,7 @@ def test_a_socket_closed_during_its_query_keeps_the_querys_slot_until_it_returns
         release = driver.hold_loop()
         try:
             for k in range(INBOX_MAX + 1):  # the overflow closes every socket, the four in their queries among them
-                driver.hub.publish(alert(k))
+                driver.hub.publish(evaluation(k))
         finally:
             release.set()
         assert [page.closed() for page in first] == [SLOW] * QUERIES_AT_ONCE

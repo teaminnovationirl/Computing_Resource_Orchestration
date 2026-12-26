@@ -32,7 +32,8 @@ from app.e4_monitoring.liveness import PASS_S, Liveness, open_liveness_pool
 from app.e4_monitoring.recovery import (GRACE_S, REASON_LEAK, REASON_LOST, REASON_STUCK, Recovery, RecoveryPass,
                                         recover)
 from app.e4_monitoring.state import transition
-from tests.e4.workers import LOST_AFTER_S, Pool, age, age_job, alerts, open_attempt, row_of, running_attempt
+from tests.e4.workers import (LOST_AFTER_S, Pool, age, age_job, alerts, alerts_and_ends, open_attempt, row_of,
+                              running_attempt)
 from tests.helpers import TempDb, advance, assert_invariants, job_history, job_state, logged, make_job
 from tests.stubs import StubE1
 
@@ -956,4 +957,88 @@ def test_the_longest_recover_counts_from_when_it_began(db: TempDb, ports: Ports)
         second_gate.set()
         assert recovery.shutdown(10)
     assert recovery.longest_recover() is None and recovery.closed
+    assert_invariants(settled=True)
+
+
+# ---- the end of a job's alert (slice C-1c) --------------------------------------------------------------------------
+
+def test_a_recover_that_returns_ends_the_alerts_of_its_job(db: TempDb, ports: Ports, liveness: Liveness):
+    """Catches an alert that says for ever that a program could not be stopped, or that a lost job cannot be put back,
+    though its recover has returned since; and an end said while the recover still fails. The end is said for
+    stop_not_confirmed also when Recovery itself never raised it: E1's supervisor raises it too."""
+    clock = FakeClock()
+    kinds = ("stop_not_confirmed", "recover_failing")
+    with clocked(clock) as recovery:
+        job, other = make_job("running"), make_job("running")
+        ports.failures["e1.stop"] = [StopNotConfirmed(f"test: job {job}: a sandbox is left")]
+        ports.failures["e2.requeue"] = [psycopg.OperationalError("test: the connection dropped")] * 3
+        assert recovery.submit(job, REASON_LOST, 0)
+        assert recovery.wait_idle(10)
+        run = RecoveryPass(recovery, liveness)
+        for _ in range(3):  # its requeue fails at 30, 60 and 90 s, the last 60 s after the first
+            clock.advance(PASS_S)
+            run.run()
+            assert recovery.wait_idle(10)
+        assert alerts_and_ends(db, *kinds) == [("alert", "stop_not_confirmed", job), ("alert", "recover_failing", job)]
+        clock.advance(PASS_S)
+        run.run()
+        assert recovery.wait_idle(10)
+        assert job_state(job) == "queued"
+        assert sorted(alerts_and_ends(db, *kinds)[2:]) == [("alert_over", "recover_failing", job),
+                                                           ("alert_over", "stop_not_confirmed", job)]
+        assert recovery.submit(other, REASON_LOST, 0)
+        assert recovery.wait_idle(10)
+        assert ("alert_over", "stop_not_confirmed", other) in alerts_and_ends(db, *kinds)
+    assert_invariants(settled=True)
+
+
+def test_a_pass_that_no_longer_finds_a_job_ends_its_alert(db: TempDb, ports: Ports, recovery: Recovery,
+                                                          liveness: Liveness):
+    """Catches allocation_leak and job_stuck that hold for ever once the pass has settled the job, one that ends while
+    the pass still finds the job, and an end said again at every pass."""
+    stuck, _ = running_attempt()
+    leak = ended_holding()
+    for job in (stuck, leak):
+        age_job(db, job, PAST)
+    raised = [("alert", "allocation_leak", leak), ("alert", "job_stuck", stuck)]
+    ports.failures["e1.stop"] = [StopNotConfirmed("test: a sandbox is left")] * 2
+    run = RecoveryPass(recovery, liveness)
+    run.run()
+    assert recovery.wait_idle(10)
+    run.run()  # still found, and recovered this time
+    assert recovery.wait_idle(10)
+    assert (job_state(stuck), job_state(leak)) == ("queued", "released")
+    assert alerts_and_ends(db, "allocation_leak", "job_stuck") == raised
+    for _ in range(2):
+        run.run()
+        assert recovery.wait_idle(10)
+    assert alerts_and_ends(db, "allocation_leak", "job_stuck") == [
+        *raised, ("alert_over", "allocation_leak", leak), ("alert_over", "job_stuck", stuck)]
+    assert_invariants(settled=True)
+
+
+def test_ends_the_hub_refuses_are_logged_and_recovery_goes_on(
+        db: TempDb, ports: Ports, recovery: Recovery, liveness: Liveness, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch):
+    """Catches an end published unguarded: a board that raises would make a recover that did all its work count as
+    failed and run again, and end the pass before it tries the kept recovers."""
+    def refuse(event: dict[str, Any]) -> None:
+        if event.get("type") == "alert_over":
+            raise RuntimeError("test: the board raised")
+
+    leak, kept = ended_holding(), make_job("running")
+    age_job(db, leak, PAST)
+    monkeypatch.setattr(db.stubs.hub, "publish", refuse)
+    run = RecoveryPass(recovery, liveness)
+    run.run()
+    assert recovery.wait_idle(10)
+    assert job_state(leak) == "released" and recovery.kept() == {}
+    ports.failures["e1.stop"] = [StopNotConfirmed(f"test: job {kept}: a sandbox is left")]
+    assert recovery.submit(kept, REASON_LOST, 0)
+    assert recovery.wait_idle(10)
+    run.run()  # the leak's end is refused, and the kept recover still runs
+    assert recovery.wait_idle(10)
+    assert job_state(kept) == "queued" and recovery.kept() == {}
+    assert ("allocation_leak", leak) in [(r["kind"], r["job_id"]) for r in logged(json_log, "alert_failed")]
+    assert logged(json_log, "recover_failed") == [] and logged(json_log, "recovery_pass_failed") == []
     assert_invariants(settled=True)

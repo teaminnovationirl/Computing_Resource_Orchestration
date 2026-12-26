@@ -157,10 +157,19 @@ def _alert(kind: str, job_id: int | None, detail: str | None = None) -> None:
     event: dict[str, object] = {"type": "alert", "kind": kind, "job_id": job_id}
     if detail is not None:
         event["detail"] = detail
+    _publish(event)
+
+
+def _over(kind: str, job_id: int) -> None:
+    """The end of a job's alert (slice C-1c); without such an alert it changes nothing."""
+    _publish({"type": "alert_over", "kind": kind, "job_id": job_id})
+
+
+def _publish(event: dict[str, object]) -> None:
     try:
         engines().e4.publish(event)
     except Exception:  # noqa: BLE001 (the ERROR line stands; recovery goes on)
-        log.exception("alert_failed", engine="E4", kind=kind, job_id=job_id)
+        log.exception("alert_failed", engine="E4", type=event["type"], kind=event["kind"], job_id=event["job_id"])
 
 
 class Recovery:
@@ -288,6 +297,8 @@ class Recovery:
                 self._failures.pop(job_id, None)
                 self._raising_since.pop(job_id, None)
                 self._alerted -= {(kind, job_id) for kind in ("stop_not_confirmed", "recover_failing")}
+            _over("stop_not_confirmed", job_id)  # E1's supervisor may have raised it, so it is said every time
+            _over("recover_failing", job_id)
         finally:
             self._settle(partial(self._recover_ended, job_id))
 
@@ -387,6 +398,8 @@ class RecoveryPass:
             self._alert_once("job_stuck", job_id, state=state, attempt_id=attempt_id, status=status)
             submitted += self._recovery.submit(job_id, REASON_STUCK, retries)
         kept = self._recovery.retry_kept()
+        for kind, job_id in sorted(self._alerted - found):
+            _over(kind, job_id)
         self._alerted &= found
         if leaks or stuck or kept:
             log.info("recovery_pass", engine="E4", leaks=len(leaks), stuck=len(stuck), submitted=submitted, kept=kept)
@@ -452,7 +465,8 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
     starts and before uvicorn takes a request (a submit in progress owns a payload folder that no job names yet).
     Returns the counts that the reconcile_done line logs with its ms.
 
-    A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Every alive worker
+    A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Jobs that the last
+    stop cut off, or a broken rule, are one alert, server_restarted (slice C-1c). Every alive worker
     row, and every closed row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction per job: an
     admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as
     a lost worker's; an ended job that holds an allocation is recovered, which releases it and requeues it only if its
@@ -483,13 +497,25 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
         counts["unfinished"] = len(recovery.in_flight_jobs())
         counts["kept"] = len(recovery.kept())
         counts["payloads_removed"], counts["payloads_left"] = _payload_orphans(config.data_dir)
-        counts["violations"] = _violations()
+        broken = _violations()
+        counts["violations"] = len(broken)
     except Exception:  # logged and raised: C-1 does not start (E47-SF-1)
         log.exception("reconcile_failed", engine="E4", ms=round((_CLOCK.monotonic() - start) * 1000, 1),
                       in_flight=recovery.in_flight_jobs(), **counts)
         raise
     log.info("reconcile_done", engine="E4", ms=round((_CLOCK.monotonic() - start) * 1000, 1), **counts)
+    _restarted(counts, broken)
     return counts
+
+
+def _restarted(counts: dict[str, int], broken: list[str]) -> None:
+    """server_restarted (slice C-1c), only when the last stop cut jobs off or a rule is broken: a planned restart with
+    nothing running says nothing."""
+    cut = [f"{counts[row]} {row}" for row in ("admitted", *REASON_AT_RESTART) if counts[row]]
+    parts = [*([f"jobs cut off: {', '.join(cut)}"] if cut else []),
+             *([f"broken rules: {', '.join(sorted(set(broken)))}"] if broken else [])]
+    if parts:
+        _alert("server_restarted", None, "; ".join(parts))
 
 
 def _live_sessions() -> list[tuple[int, str]]:
@@ -571,16 +597,16 @@ def _kind(found: os.stat_result) -> str:
     return "folder" if stat.S_ISDIR(found.st_mode) else "file"
 
 
-def _violations() -> int:
-    """Both queries of db/invariants.sql (plan 10.7), each row an ERROR line; returns how many rows they gave."""
+def _violations() -> list[str]:
+    """Both queries of db/invariants.sql (plan 10.7), each row an ERROR line; returns the rule each row breaks."""
     queries = _named_queries(_INVARIANTS_SQL.read_text(encoding="utf-8"))
-    rows = 0
+    broken: list[str] = []
     with tx("E4") as t:
         for name in ("invariants", "leaks"):
             for row in t.execute(queries[name]).fetchall():
-                rows += 1
+                broken.append(str(row[0]))
                 log.error("reconcile_violation", engine="E4", query=name, check=row[0], subject=row[1], detail=row[2])
-    return rows
+    return broken
 
 
 def _named_queries(text: str) -> dict[str, bytes]:

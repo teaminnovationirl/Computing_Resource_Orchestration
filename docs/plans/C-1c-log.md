@@ -25,3 +25,21 @@ Rulings (small choices the plan leaves open):
 - The window's writer has a descriptor of its own (os.dup). With sys.stdout itself, a write that hangs would hold the lock that Python's exit takes, and the stop would end in a fatal error.
 - A line that server.log cannot take is only counted. logging's own answer, a traceback on stderr, waits for a paused window as well, with the file's lock held.
 - The hook's name in troubles() is the function's: the text of a partial holds its arguments, a user_id among them. The log line stays as it was.
+
+## Step 2: the list of alerts (2026-12-26)
+
+- New tests (12 to 22 of the plan): test_alerts.py 22, test_recovery 3, test_reconcile 2, test_requeue_cancel 2, one more case of test_validation. Seen failing first: those outside test_alerts.py one by one (10 failures, test_the_admin_routes among them), test_alerts.py because its module did not exist.
+- Adapted, no assertion taken away. The five hub files: 70 tests before, 70 after; seven tests of test_hub.py, one of test_hub_socket.py and the storm's flood publish `evaluation` events to pages bound to a sitting; the allow-list test checks the list's fields and its entry's. The fixtures tokens, hubs and fake moved to conftest.py, page_of, no_owner and tick to sockets.py; Page.auth() takes a staff page's list and asserts that it follows the hello. test_validation's lost COMMIT expects the one alert where it expected no event at all.
+- Runs: test_alerts, the five hub files, test_api_reads, test_roles: 116 passed. test_recovery, test_reconcile, E2's test_admission, test_requeue_cancel, test_validation, test_cycle: 205 passed (one after a fix of the test's own order). test_startup, test_sweep, test_liveness, test_throttle: 67 passed, 1 skipped. ruff 0, pyright 0.
+- Found while reading my own code, with a test that failed first: a laptop's sleep would have ended watchdog_silent although no look had come. Only a look ends it now.
+
+Rulings:
+- The order of the list: those that hold first, the server's own before the jobs', the oldest first; then the others, the newest first. So 64 stuck jobs never hide a full disk.
+- "The same alert" of those that happened: the same kind, job, address and text. Of those that hold: the same kind and job, with the newest address and text.
+- `until` of one that happened is when it happened last.
+- `more` counts the ones left out by the hour, so it goes down again after 24 h.
+- An empty list goes out after the hello too: it carries started_at, which the quiet line on the console needs.
+- Recovery says the end of stop_not_confirmed and recover_failing each time a recover returns, whether or not it raised them, since E1's supervisor raises stop_not_confirmed too.
+- queue_resync names its jobs in the text and has no job_id, since it may be about several.
+- server_restarted counts every row of plan 10.7's table, an admitted job too; its text gives each row's number and the names of the broken rules.
+- hub_tick_failed names the part that failed (watchdog, alerts or timers), and the parts no longer stop each other.

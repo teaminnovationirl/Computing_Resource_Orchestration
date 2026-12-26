@@ -761,15 +761,17 @@ def put_policy(body: schemas.PolicyBody,
 
 
 @router.get("/admin/status")
-def get_status(caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+def get_status(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
     """E2's admission state (D-196: paused and its reason, the breaker's pause among them, D-216; the policy; the job
-    in doubt; the ages of E2's lock and of the last cycle) and the counts of queued and running jobs."""
+    in doubt; the ages of E2's lock and of the last cycle), the counts of queued and running jobs, the watchdog's age
+    and the whole list of alerts, which a page whose live line was taken gets here only (C-1c)."""
     signed_in(caller)
     admission = engines().e2.admission_state()
     with tx("E4") as t:
         row = t.execute(_COUNTS).fetchone()
     queued, running = (0, 0) if row is None else (row[0], row[1])
-    return schemas.admission(admission, queued, running)
+    hub = state_of(request).hub
+    return schemas.status(admission, queued, running, hub.watchdog_age(), hub.alerts.snapshot())
 
 
 @router.get("/admin/workers")

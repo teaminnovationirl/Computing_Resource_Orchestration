@@ -310,6 +310,7 @@ class E2Service:
         except BaseException:
             if reached_commit:
                 log.exception("submit_commit_unknown", engine="E2", user_id=user.user_id, payload_path=payload_path)
+                _alert("submit_commit_unknown", f"{user.user_id}, {req.workload_type}")
             else:
                 _remove(folder)
                 log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=payload_path)
@@ -730,7 +731,7 @@ class E2Service:
     def _resync_queue(self) -> list[int]:
         """The periodic resync of D-106, run by run_cycle() under E2's lock once RESYNC_S has passed, paused or
         not: _push_missing(). A warning names the jobs it pushed or dropped; a run that changed nothing writes
-        a DEBUG line. Returns the jobs it pushed."""
+        a DEBUG line. Staff get one alert when it pushed jobs (section 20). Returns the jobs it pushed."""
         start = self._clock.monotonic()
         pushed, dropped = self._push_missing()
         ms = _ms(self._clock.monotonic() - start)
@@ -740,6 +741,8 @@ class E2Service:
                                "or remove hook that failed (after_commit_failed)")
         else:
             log.debug("queue_resync", engine="E2", pushed=pushed, dropped=dropped, queued=len(self.queue), ms=ms)
+        if pushed:
+            _alert("queue_resync", f"{len(pushed)} job{'s' if len(pushed) > 1 else ''}: {', '.join(map(str, pushed[:20]))}")
         return pushed
 
     def _admission_state(self) -> _Admission:
@@ -994,6 +997,15 @@ def _ms(seconds: float) -> float:
 
 def _publish(event: dict[str, Any]) -> None:
     engines().e4.publish(event)
+
+
+def _alert(kind: str, detail: str) -> None:
+    """An alert for staff (section 20), outside every transaction; publish() never waits, so E2's lock may be held.
+    Never raises: the line logged before it stands, and the submit or the cycle goes on."""
+    try:
+        _publish({"type": "alert", "kind": kind, "job_id": None, "detail": detail})
+    except Exception:  # noqa: BLE001 (logged; a board that fails must not change what E2 does)
+        log.exception("alert_failed", engine="E2", kind=kind)
 
 
 def _remove(folder: Path) -> None:
