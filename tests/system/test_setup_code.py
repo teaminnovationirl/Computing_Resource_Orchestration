@@ -39,7 +39,7 @@ def test_the_code_is_in_the_window_and_in_no_file(unclaimed: SysDb, data_dir: Pa
     try:
         port = served_port(log, child)
         wait_for(lambda: SHOWN.search(window.read_text(encoding="utf-8")) is not None, 10, "the code in the window")
-        [code] = SHOWN.findall(window.read_text(encoding="utf-8"))
+        [code] = set(SHOWN.findall(window.read_text(encoding="utf-8")))
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
             assert client.get("/api/setup").json() == {"needed": True}
             made = client.post("/api/setup", json={"code": code, "user_id": "BOSS1", "name": "Asha Rao", "password": "a long password"})

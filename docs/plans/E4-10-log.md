@@ -62,3 +62,22 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 - Tests first: 10 failed for the missing name, 117 passed; then tests/e4/test_job_log.py and test_api_reads.py: 127 passed. test_roles.py, test_spelling.py, test_api_errors.py and tests/system/test_lab_exam_fake.py passed with them. ruff 0, pyright 0.
 - A page of the job log looks a name up at most once a job (counted in the plan's nodes). The queue's names are one statement for each refresh of the shared view, after E2's lock is let go.
 - Adapted: a job of the list has 19 fields, the export a column `name` after `student`, so three tests count one column further. No assertion weakened.
+
+## Step 9, the close of part 1
+
+### The planted bugs, one at a time, each put back
+
+| | Caught by | |
+| --- | --- | --- |
+| 1 | test_accounts_races.py, race 1 with two classes on the list, race 4 with a personal code | 2 failed |
+| 2 | test_spelling.py | 1 failed, at the second attempt, see below |
+| 3 | test_classlist.py | 1 failed |
+| 4 | test_accounts_races.py, race 5, a block and a new code | 2 failed, in turns 5 and 4 of 100 |
+| 5 | test_signup.py | 3 failed |
+| 6 | test_people.py | 7 failed |
+| 7 | tests/system/test_setup_code.py | 1 failed, see below |
+| 8 | test_signup.py | 2 failed |
+
+- Bug 2 planted in the throttle alone was not caught (18 passed): typed_id() has made the ID canonical before, and either of the two is enough. With the ID as typed all the way into the throttle, the sixth guess logs in and the test fails.
+- Bug 7 first failed for another reason: the code was in the window twice. The test now takes the code from the window once, however often it is there, and fails on server.log.
+- The automatic security review reported bug 6 (high) while it was planted. Not a finding: the committed reach() asks for the class.
