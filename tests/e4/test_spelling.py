@@ -54,3 +54,16 @@ def test_the_job_logs_filter_finds_the_jobs_of_every_spelling(client, db, stored
         assert [job["job_id"] for job in reply.json()] == [job_id], typed
         export = client.get("/api/jobs.csv", params={"user_id": typed}, headers=staff)
         assert export.status_code == 200 and f"{job_id},{stored}," in export.text
+
+
+@pytest.mark.parametrize("stored", ["01FE24BCS034", "01fe24bcs034"])
+@pytest.mark.parametrize("listed", ["01FE24BCS034", "01fe24bcs034 ", "\u00a001Fe24bcs034"])
+def test_a_class_list_finds_the_one_account_in_every_spelling(client, db, stored, listed):
+    """Catches a list in small letters that makes a second account, or answers with a 500 (users_one_spelling_uk)."""
+    make_person(stored, name="Asha Rao", password=PASSWORD)
+    token = session_for(make_person("FAC001", "faculty", password=PASSWORD))
+    class_id = client.post("/api/classes", json={"name": "5A"}, headers=bearer(token)).json()["class_id"]
+    done = client.post(f"/api/classes/{class_id}/list", content=f"USN,Name\n{listed},Asha Rao\n".encode(), headers=bearer(token))
+    assert (done.status_code, done.json()["added"], done.json()["new_accounts"]) == (200, 1, 0)
+    [member] = client.get(f"/api/classes/{class_id}", headers=bearer(token)).json()["members"]
+    assert (member["user_id"], member["status"]) == (stored, "active")

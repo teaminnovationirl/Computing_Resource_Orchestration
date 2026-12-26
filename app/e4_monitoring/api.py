@@ -1,7 +1,7 @@
 """The REST API (plan 10.2, PRODUCT_SPEC sections 17 and 19; slices E4-2 and E4-3).
 
 install(app, config, clock) puts E4's routes under /api, behind an edge middleware that adds section 19's headers to
-every answer and caps every request body (JSON_BODY_MAX, POST /api/jobs the largest upload), with the error map: an
+every answer and caps every request body (JSON_BODY_MAX, POST /api/jobs the largest upload, a class list its own), with the error map: an
 ApiError answers {error, field, job_id} (the last two when set) with its status, Retry-After for its retry_after_s and
 WWW-Authenticate for a 401; every validation error answers 400 {field, error} instead of FastAPI's 422; Starlette's
 own refusals answer a fixed text with their headers; NotFound answers 404 and IllegalTransition 409; anything else
@@ -39,6 +39,9 @@ from app.config import Config
 from app.e4_monitoring import joblog, schemas
 from app.e4_monitoring.auth import ADMINISTRATORS, ANYONE, STAFF, Auth, Caller, RouteClass, access, signed_in
 from app.e4_monitoring.auth import router as auth_router
+from app.e4_monitoring.classes import is_class_list
+from app.e4_monitoring.classes import router as classes_router
+from app.e4_monitoring.classlist import LIST_MAX_BYTES
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
@@ -76,7 +79,7 @@ _SECURITY_RAW: Final = [(name.encode(), value.encode()) for name, value in SECUR
 _SECURITY_NAMES: Final = frozenset(name.encode() for name, _ in SECURITY_HEADERS)
 _NO_STORE_RAW: Final = (NO_STORE[0].encode(), NO_STORE[1].encode())
 _CLOSE_RAW: Final = (b"connection", b"close")
-JSON_BODY_MAX: Final = 4096          # every body but POST /api/jobs's (proposal)
+JSON_BODY_MAX: Final = 4096          # every body but POST /api/jobs's and a class list's (proposal)
 JOBS_PAGE: Final = 50
 ML: Final = "python_ml"
 CODE_RUN: Final = "code_run"
@@ -237,6 +240,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.add_exception_handler(Exception, _failed)
     app.add_middleware(EdgeMiddleware, upload_cap=body_cap)
     app.include_router(auth_router, prefix="/api")
+    app.include_router(classes_router, prefix="/api")
     app.include_router(router, prefix="/api")
     app.include_router(hub_router)
 
@@ -252,8 +256,8 @@ class EdgeMiddleware:
     """Pure ASGI, so no body is buffered: section 19's headers on every answer it carries, and every request body
     capped: Content-Length over the cap answers 413 before the app runs; a body without one is counted as it is
     pulled, and passing the cap raises Starlette's 413. Either way the rest of the body is never read, so the answer
-    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A query
-    string over QUERY_MAX answers 400 the same way, whoever sends it."""
+    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A class list
+    gets LIST_MAX_BYTES. A query string over QUERY_MAX answers 400 the same way, whoever sends it."""
 
     def __init__(self, app: ASGIApp, upload_cap: int) -> None:
         self.app = app
@@ -263,7 +267,7 @@ class EdgeMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        cap = self.upload_cap if is_upload(scope) else JSON_BODY_MAX
+        cap = self.upload_cap if is_upload(scope) else LIST_MAX_BYTES if is_class_list(scope) else JSON_BODY_MAX
         no_store = scope["path"].startswith("/api/")
         seen = 0
         # Set once the counted body passes the cap: whatever the app answers then closes the connection, or uvicorn's

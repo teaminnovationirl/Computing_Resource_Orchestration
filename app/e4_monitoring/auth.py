@@ -527,6 +527,7 @@ ROLES: Final = frozenset({"student", "faculty", "administrator"})
 PUBLIC: Final = frozenset({"public"})
 ANYONE: Final = ROLES
 STAFF: Final = frozenset({"faculty", "administrator"})
+TEACHERS: Final = frozenset({"faculty"})
 ADMINISTRATORS: Final = frozenset({"administrator"})
 
 

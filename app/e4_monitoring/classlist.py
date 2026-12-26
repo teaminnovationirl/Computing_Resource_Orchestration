@@ -83,6 +83,14 @@ def read_name(text: str) -> str:
     return name
 
 
+def typed_name(text: str) -> str:
+    """A name that somebody types on a page, of a person or of a class: read_name(), with its refusal as the page's 400."""
+    try:
+        return read_name(text)
+    except Unreadable as bad:
+        raise ApiError(400, str(bad), "name") from None
+
+
 def parse(data: bytes) -> ClassList:
     """The students of the file data, in its order. ApiError(400) on the field file for a file that is no such list."""
     if data.startswith(WORKBOOKS):

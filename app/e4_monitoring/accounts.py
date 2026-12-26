@@ -7,7 +7,8 @@ the same transaction. Neither a password nor a code is ever logged.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+import secrets
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, NamedTuple
 
@@ -17,11 +18,16 @@ from app.e4_monitoring.auth import canonical
 Kind = Literal["created", "signed_up", "accepted", "refused", "named", "blocked", "unblocked", "code_made", "code_used",
                "password_reset"]  # account_events' CHECK
 ADDRESS_MAX: Final = 64            # characters, account_events' CHECK
+ALPHABET: Final = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 31: nobody misreads or mishears one of them (D-377)
+CLASS_CODE: Final = 8              # characters
+PERSONAL_CODE: Final = 12          # a setup code's too
 
 _LOCK: Final = ('SELECT user_id, role, name, status FROM users WHERE upper(user_id COLLATE "C") = ANY(%s) '
                 'ORDER BY upper(user_id COLLATE "C") FOR NO KEY UPDATE')
-_RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) "
-                  "SELECT u.user_id, %s, %s, %s, %s FROM unnest(%s::text[]) WITH ORDINALITY AS u (user_id, n) ORDER BY u.n")
+_RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) SELECT e.user_id, %s, e.kind, %s, %s "
+                  "FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS e (kind, user_id, n) ORDER BY e.n")
+_ASKED: Final = ("SELECT DISTINCT ON (user_id) user_id, class_id FROM account_events WHERE kind = 'signed_up' "
+                 "AND user_id = ANY(%s) ORDER BY user_id, event_id DESC")
 
 
 class Account(NamedTuple):
@@ -49,6 +55,25 @@ def lock_accounts(t: Tx, user_ids: Sequence[str]) -> list[Account]:
     return [Account(*row) for row in t.execute(_LOCK, ([canonical(typed) for typed in user_ids],)).fetchall()]
 
 
+def record_each(t: Tx, events: Iterable[tuple[Kind, str]], by: By, class_id: int | None = None) -> None:
+    """One row for each (kind, user_id), in their order, in one statement: user_ids as they are stored."""
+    pairs = list(events)
+    if pairs:
+        t.execute(_RECORD, (by.actor_id, class_id, by.address[:ADDRESS_MAX], [kind for kind, _ in pairs],
+                            [user_id for _, user_id in pairs]))
+
+
 def record(t: Tx, kind: Kind, user_ids: Sequence[str], by: By, class_id: int | None = None) -> None:
     """One event an account, in the order given: user_ids as they are stored."""
-    t.execute(_RECORD, (by.actor_id, kind, class_id, by.address[:ADDRESS_MAX], list(user_ids)))
+    record_each(t, ((kind, user_id) for user_id in user_ids), by, class_id)
+
+
+def class_asked(t: Tx, user_ids: Sequence[str]) -> dict[str, int]:
+    """The class whose code each of user_ids (as stored) used last, for those who ever used one. Read it after their
+    accounts are locked, in this statement of its own, so that it is the latest (R1)."""
+    return dict(t.execute(_ASKED, (list(user_ids),)).fetchall())
+
+
+def new_code(length: int) -> str:
+    """A class code, a personal code or a setup code."""
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))

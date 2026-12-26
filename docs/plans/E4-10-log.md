@@ -26,3 +26,11 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 
 - tests/e4/test_classlist.py: 47 passed. ruff 0, pyright 0. Its tests were written first but not run before the parser existed, against the plan's order; run afterwards against a naive parser (split at line ends and commas), 46 of the 47 fail.
 - .xls is refused with the same words as .xlsx, and UTF-16 (Excel's "Unicode Text") as text that cannot be read.
+
+## Step 4, classes
+
+- Tests first against a skeleton: 37 failed. Then tests/e4/test_classes.py 37 passed; test_accounts_races.py, test_spelling.py and test_roles.py 30 passed. ruff 0, pyright 0.
+- R3 with 500 accounts and race 8 passed at once, so each was run once with its bug: FOR UPDATE gives LockNotAvailable (2 tests fail), an import without its ORDER BY a deadlock in the 2nd of 100 turns.
+- An import runs 8 statements at most, with the route's own check 9 (the plan's bound is 10), for 1 row as for 500.
+- Settled here: a name that a list changes or gives is an event too (`named`), written with the others in one statement. An account that has no name (scripts/add_users.py made it) gets the list's; nothing is lost. Names that differ in capitals alone are not listed as different, or a list in capitals would show 60 of them and hide the wrong one.
+- tests/e4/test_roles.py: nine rows more; the walk over create_app()'s routes puts a 1 for every path parameter, not for two named ones (request only).
