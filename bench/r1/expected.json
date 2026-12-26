@@ -1,0 +1,22 @@
+{
+  "ac_c_long_long.c": {},
+  "ac_c_recursion.c": {},
+  "ac_c_strtoll.c": {},
+  "ac_cpp_accumulate.cpp": {},
+  "ac_cpp_blanks_at_the_end.cpp": {},
+  "ac_java_no_last_newline.java": {},
+  "ac_java_scanner.java": {},
+  "ac_py_sum.py": {},
+  "ce_c_undeclared.c": "compilation_error",
+  "ce_java_no_main_class.java": "compilation_error",
+  "mle_c_512_mib.c": "memory_limit",
+  "re_c_segmentation_fault.c": {"1": "RE", "2": "RE", "3": "RE", "4": "RE", "5": "RE", "6": "RE", "7": "RE", "8": "RE", "9": "RE", "10": "RE"},
+  "re_cpp_exit_3.cpp": {"1": "RE", "2": "RE", "3": "RE", "4": "RE", "5": "RE", "6": "RE", "7": "RE", "8": "RE", "9": "RE", "10": "RE"},
+  "tle_c_forever.c": {"1": "TLE", "2": "TLE", "3": "TLE", "4": "TLE", "5": "TLE", "6": "TLE", "7": "TLE", "8": "TLE", "9": "TLE", "10": "TLE"},
+  "tle_java_sleeps.java": {"1": "TLE", "2": "TLE", "3": "TLE", "4": "TLE", "5": "TLE", "6": "TLE", "7": "TLE", "8": "TLE", "9": "TLE", "10": "TLE"},
+  "tle_py_large_cases.py": {"9": "TLE", "10": "TLE"},
+  "wa_c_32_bits.c": {"7": "WA", "8": "WA", "10": "WA"},
+  "wa_cpp_skips_the_last.cpp": {"1": "WA", "2": "WA", "3": "WA", "4": "WA", "5": "WA", "7": "WA", "8": "WA", "9": "WA", "10": "WA"},
+  "wa_java_int.java": {"7": "WA", "8": "WA", "10": "WA"},
+  "wa_py_no_signs.py": {"2": "WA", "4": "WA", "5": "WA", "8": "WA", "9": "WA"}
+}
