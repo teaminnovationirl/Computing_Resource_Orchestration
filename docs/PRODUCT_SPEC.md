@@ -1058,7 +1058,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | E2Port.set_reserve(lab_session_id, on, by) | the reserve switch, in memory (section 15) | E2-9 | proposal |
 | E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases are hidden | E2-8 | proposal |
 | E1Port.check_sandboxes() | read-only: asks the runner what the server's start asks (Docker answers, on cgroup version 2, the image is there); ApiError 409 in its words while no program can start; up to 20 s, so never under a lock | C-1c | owner decision (D-360) |
-| E1Port.publish_problems(problem_ids, by) | visibility bank, idempotent; EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
+| E1Port.publish_problems(problem_ids, by) | visibility bank for all of them, or NotFound for an unknown id and none; idempotent; from E2-8 EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
 
 ## 18. Pages
 
