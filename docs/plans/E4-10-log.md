@@ -133,6 +133,12 @@ Finding 6 was checked: with FOR NO KEY UPDATE taken from both of the staff route
 - reach() is asked again under the account's lock, in a statement of its own. An account whose role changed while an administrator waited is a 409 to look at again, since the administrators' lock must come before the row's.
 - Assertions changed with the behaviour, none weakened: five wrong codes now delay the next code, not the login (D-379); a refusal of a list without headings ends with what to do.
 
+### The close of part 1, at a8b9c3d
+
+- `pytest -q`: 3342 passed, 15 skipped, 88 deselected in 1626 s. `pytest -q -m docker tests/system`: 8 passed in 126 s; E1's other Docker tests were not run, E1's execution is unchanged. ruff 0, pyright 0, also for .claude/hooks.
+- The hand check of the plan's section 9 on a clean checkout with database orch_e410 and a DATA_DIR of its own, on Docker: every answer as planned, driven by a script over HTTP and the live socket. The list was written byte by byte as Excel's CSV UTF-8 is, not by Excel itself. db/invariants.sql: no rows. `reset_db.ps1 -Demo`: the demo accounts log in, the smoke passes, scripts.demo_burst makes its 40 students.
+- Removed: orch_e410 and the checkout. Three data folders of 43 KB in all stay in this chat's temporary folder: the guard hook refuses a recursive delete there. The owner's orch and ./data are as before (rows, tables, files and times compared).
+
 ### For the owner
 
 1. Choice C (step 7's entry): any teacher reaches any student by putting them on a class list. Recommended: for a student who is also in another teacher's class, only an administrator makes a personal code; and a teacher's page of a student shows that teacher's classes only (security 9).
