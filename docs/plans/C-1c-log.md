@@ -86,3 +86,8 @@ Rulings:
 - Whatever the pause's reason, Docker is asked: jobs start after any resume.
 - The log has two lines of its own: resumed_by (who, and which reason ended) and resume_refused (WARNING, with the runner's words).
 - Left for step 10: section 20's row "The sandbox cannot start" still says that an administrator resumes once a test job starts; D-360 lets the server ask Docker instead.
+
+## The first half's last run (2026-12-26)
+
+- Every test file of steps 1 to 4 and of the Resume button once more, on 06fb60e, in three parts: tests/common, seven files of E2, test_startup and test_resume 464 passed, 1 skipped (POSIX only); test_alerts, the five hub files, test_api_reads, test_api_errors, test_roles and test_uploads 200 passed; test_supervisor, test_breaker, test_dispatch, test_sweep, test_recovery and test_reconcile 139 passed. ruff 0 and pyright 0 on the whole project. No test database was left behind.
+- Not run: the full suite, the pages' tests and the tests marked docker. The planted bugs (1 to 26 and the two of amendment 1) and the reviews are steps 7 to 9.
