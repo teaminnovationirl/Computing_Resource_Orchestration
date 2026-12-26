@@ -44,8 +44,8 @@ from starlette.types import Scope
 
 import app.e3_allocation as e3
 from app.common.clock import Clock, RealClock
-from app.common.db import CONNECT_TIMEOUT_S, close_pool, init_pool, tx
-from app.common.logging import configure, log, wait_written
+from app.common.db import CONNECT_TIMEOUT_S, Troubles, close_pool, init_pool, troubles, tx
+from app.common.logging import configure, dead_threads_logged, log, wait_written
 from app.common.ports import Engines, install
 from app.config import Config
 from app.e1_execution.docker_runner import DockerRunner, worker_env
@@ -541,7 +541,7 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
     sweep, recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
     cfg, clock = seams.config, seams.clock
     steps = _Steps()
-    started = _REAL.monotonic()
+    started, counted = _REAL.monotonic(), troubles()  # what fails from here on is the watchdog's, though it starts last
     configured = False
     try:
         with steps.step("data_dir"):
@@ -616,7 +616,8 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
                                           on_pass=RecoveryPass(recovery, liveness).start, grace_s=GRACE_S)
             running.sweep.start()
         with steps.step("watchdog"):  # last: what it watches runs by now
-            watchdog = running.watchdog = _watchdog(app, running, running.admission, running.sweep, cfg, clock)
+            watchdog = running.watchdog = _watchdog(app, running, running.admission, running.sweep, cfg, clock,
+                                                     counted)
             stack.push_async_callback(_stop_watchdog, stops, hub, watchdog)
             watchdog.start()
             hub.watch(watchdog.last_look)
@@ -678,8 +679,8 @@ def _capacity(info: dict[str, Any], cfg: Config) -> None:
 
 
 def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: LivenessSweep, cfg: Config,
-              clock: Clock) -> Watchdog:
-    """The watchdog and its two probes, on what the start has built. Called on the event loop, whose own limiter of
+              clock: Clock, counted: Troubles) -> Watchdog:
+    """The watchdog and its two probes, on what the start has built; counted is what db.py had counted before it. Called on the event loop, whose own limiter of
     request threads it needs."""
     e1, hub, lock = running.e1, running.hub, running.lock
     state, edge = cast(E4State, app.state.e4), cast("Edge | None", getattr(app.state, "edge", None))
@@ -707,7 +708,7 @@ def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: L
     parts = Parts(admission=admission, sweep=sweep, recovery=running.recovery, uploads=state.uploads,
                   state=running.e2.admission_state, running=lambda: len(e1.supervised()), faults=e1.faults,
                   disk=probes[0], database=probes[1], lock_lost=lambda: lock.lost,
-                  post=asyncio.get_running_loop().call_soon_threadsafe, seen=seen)
+                  post=asyncio.get_running_loop().call_soon_threadsafe, seen=seen, counted=counted)
     return Watchdog(checks_of(parts), clock, hub.publish, probes)
 
 
@@ -791,7 +792,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(BAD_SETTING)
     server = uvicorn.Server(uvicorn_config(create_app(config), host=args.host, port=args.port))
     try:
-        server.run()
+        with dead_threads_logged():
+            server.run()
     except KeyboardInterrupt:  # uvicorn raises Ctrl+C's SIGINT again after its graceful stop, as uvicorn.run() expects
         return
 

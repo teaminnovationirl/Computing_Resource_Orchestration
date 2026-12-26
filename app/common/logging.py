@@ -16,6 +16,8 @@ import os
 import sys
 import threading
 from collections import deque
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import TextIOWrapper, UnsupportedOperation
 from logging.handlers import RotatingFileHandler
@@ -49,6 +51,7 @@ _HANDSHAKE: Final = ('%s - "WebSocket ', "connection open", "connection closed",
                      "HTTP response sent")
 PEER_WARNING_S: Final = 60.0
 KINDS_MAX: Final = 256
+ROTATE_AGAIN_S: Final = 60.0   # after a rotation that somebody's open file stopped (a proposal)
 WINDOW_LINES: Final = 2000     # lines that wait for the server's window at most: a proposal of the C-1c plan
 WINDOW_STOP_S: Final = 1.0     # what a stop gives the window's writer
 _STDERR: Final = "orch-stderr"  # the name of to_stderr()'s handler
@@ -98,13 +101,45 @@ log: Final = EventLog()
 class _PrivateLog(RotatingFileHandler):
     """server.log, and the new file each rollover starts, created for the server's user alone (0600 on POSIX): the lines
     hold user_ids, addresses and tracebacks (C-1b's security review, finding 5). A file made before keeps its mode;
-    reset_db.sh makes logs/ 700. A line it cannot write (a full disk; on Windows an editor that holds the file open at its
-    rotation) is counted in unwritten with the reason, for the watchdog's log_not_written (C-1c); logging's own answer, a
-    traceback on stderr, would wait for a paused window with this handler's lock held."""
+    reset_db.sh makes logs/ 700. A line it cannot write (a full disk) is counted in unwritten with the reason, for the
+    watchdog's log_not_written (C-1c); logging's own answer, a traceback on stderr, would wait for a paused window with this
+    handler's lock held. A file that somebody holds open, which Windows then does not rename, stops only the rotation: the
+    lines go on into server.log, and after ROTATE_AGAIN_S it is tried again. logging's own shifts the old files first, so
+    each line cost one of them (C-1c's code review, finding 9)."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, clock: Clock) -> None:
         super().__init__(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
         self.unwritten: tuple[int, str] = (0, "")
+        self._clock = clock
+        self._not_before = float("-inf")  # no rotation until then
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        return self._clock.monotonic() >= self._not_before and bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:
+        """server.log becomes server.log.next, and only then the old files move up and make place for it. What stops in
+        between is finished by the next rotation, before it touches server.log; nothing is ever written over but the
+        oldest file."""
+        if self.stream:
+            self.stream.close()
+            self.stream = None  # pyright: ignore[reportAttributeAccessIssue] (as logging's own: None while it is closed)
+        try:
+            self._move_up()
+            os.replace(self.baseFilename, f"{self.baseFilename}.next")
+            self._move_up()
+        except OSError:
+            self._not_before = self._clock.monotonic() + ROTATE_AGAIN_S
+        self.stream = self._open()
+
+    def _move_up(self) -> None:
+        """Makes server.log.next, if there is one, server.log.1. Done again after a failure it goes on where it stopped."""
+        following = f"{self.baseFilename}.next"
+        if not os.path.exists(following):
+            return
+        names = [following, *(f"{self.baseFilename}.{n}" for n in range(1, self.backupCount + 1))]
+        gap = next((n for n, name in enumerate(names) if n and not os.path.exists(name)), len(names) - 1)
+        for n in range(gap, 0, -1):
+            os.replace(names[n - 1], names[n])
 
     def _open(self) -> TextIOWrapper:
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # the text layer translates
@@ -256,6 +291,29 @@ class Faults(Repeats):
         return _fault(record) or str(record.msg)[:30]
 
 
+class OtherLines(Repeats):
+    """The filter of Rest: a kind is a fault, or the logger and the message's first words, since a library may format what
+    a peer sent into the message."""
+
+    def kind(self, record: logging.LogRecord) -> str | None:
+        return _fault(record) or f"{record.name}: {str(record.msg)[:30]}"
+
+
+class Rest(logging.Handler):
+    """The root logger's: what a library outside ROUTED logs at WARNING and above goes where the server's lines go
+    (python_multipart warns of each malformed upload). Without it logging writes it to stderr on the thread that logged,
+    which a paused window blocks (C-1c's code review, finding 2)."""
+
+    def __init__(self, handlers: Sequence[logging.Handler], clock: Clock) -> None:
+        super().__init__(logging.WARNING)
+        self._handlers = handlers
+        self.addFilter(OtherLines(clock))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        for handler in self._handlers:
+            handler.handle(record)
+
+
 class FailedRequests(Repeats):
     """The filter of the application's own logger: api_failed alone, by its fault. Everything else passes, a job's
     failures and the alerts above all."""
@@ -281,14 +339,36 @@ def to_stderr() -> None:
     LOGGER.addHandler(handler)
 
 
+@contextmanager
+def dead_threads_logged() -> Iterator[None]:
+    """While it lasts, a thread that an exception ends is the line thread_died, with its traceback. Python's own answer goes
+    to stderr on the dying thread: a paused window blocks it, so a loop that died counted as alive, and the cause stood in
+    no file (C-1c's code review, findings 3 and 8)."""
+    before = threading.excepthook
+
+    def died(args: threading.ExceptHookArgs) -> None:
+        if args.exc_value is not None and not isinstance(args.exc_value, SystemExit):  # which ends a thread quietly
+            LOGGER.error("thread_died", exc_info=args.exc_value,
+                         extra={"fields": {"thread": args.thread.name if args.thread is not None else None}})
+
+    threading.excepthook = died
+    try:
+        yield
+    finally:
+        threading.excepthook = before
+
+
 def configure(data_dir: Path, clock: Clock | None = None) -> None:
-    """Send the records of every logger of ROUTED to stdout, through a thread of its own (_Window), and to
-    data_dir/logs/server.log as JSON lines, the file rotated past LOG_MAX_BYTES and uvicorn's per-peer lines held back on
-    clock (real time unless given); main.py calls this once at startup. Calling it again replaces the handlers and the
-    filter."""
+    """Send the records of every logger of ROUTED, and the warnings of any other (Rest), to stdout, through a thread of its
+    own (_Window), and to data_dir/logs/server.log as JSON lines, the file rotated past LOG_MAX_BYTES and uvicorn's per-peer
+    lines held back on clock (real time unless given); main.py calls this once at startup. Calling it again replaces the
+    handlers and the filter."""
     global _file
+    used, root = clock if clock is not None else RealClock(), logging.getLogger()
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    for old in [handler for handler in root.handlers if isinstance(handler, Rest)]:
+        root.removeHandler(old)
     for logger in ROUTED:
         for old in logger.handlers[:]:
             logger.removeHandler(old)
@@ -297,9 +377,9 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         for old_filter in logger.filters[:]:
             if isinstance(old_filter, Repeats):
                 logger.removeFilter(old_filter)
-        logger.addFilter(repeats(clock if clock is not None else RealClock()))
+        logger.addFilter(repeats(used))
     formatter = _JsonLines()
-    _file = _PrivateLog(log_dir / "server.log")
+    _file = _PrivateLog(log_dir / "server.log", used)
     handlers: list[logging.Handler] = [_file]
     if sys.stdout is not None:  # a program without a window (pythonw) has none
         handlers.append(_Window(sys.stdout))
@@ -307,6 +387,7 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         handler.setFormatter(formatter)
         for logger in ROUTED:
             logger.addHandler(handler)
+    root.addHandler(Rest(handlers, used))
     for logger in (LOGGER, UVICORN):
         logger.setLevel(logging.INFO)
     for logger in (LIBRARY, ASYNCIO):  # the pool's INFO line for every connection it hands out stays out

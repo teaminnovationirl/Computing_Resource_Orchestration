@@ -4,21 +4,26 @@ the FakeClock: look() runs one look on the test's thread, start() the real threa
 catches."""
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Generic, NamedTuple, TypeVar
 
 import psycopg
 import pytest
 
+import app.main as main_module
 import app.watchdog as watchdog_module
 from app.common import db as db_module
 from app.common.clock import FakeClock
 from app.common.db import Troubles, tx
 from app.common.types import AdmissionState, Failing
+from app.config import Config
 from app.e4_monitoring.alerts import WORDS
 from app.e4_monitoring.hub import WATCHDOG_SILENT_S, Hub
 from app.watchdog import (CHECK_FAILING_S, CLEAR_S, REPEAT_S, Check, Disk, Found, Held, Look, Parts, Probe, Rise, Seen,
@@ -324,6 +329,30 @@ def test_a_wake_up_whose_clock_was_corrected_is_server_stalled_alone(clock: Step
     assert board.kinds() == [("alert", "server_stalled"), ("alert_over", "server_stalled")]
 
 
+def test_a_clock_put_right_again_is_said_too(clock: Stepping, board: Board, json_log: Path):
+    """The code review's finding 7. Catches the second step dropped because the first was said a moment ago: staff read
+    "an hour ahead" of a clock that is right. Another number goes out 5 s after the last one, the newest waits for it, and
+    the log has both."""
+    dog = dog_of(clock, board)
+    dog.look()
+    clock.shift += 3600.0
+    look(dog, clock, 3)
+    clock.shift -= 3600.0
+    look(dog, clock, 30)
+    assert [event.get("detail") for event in board.events] == ["by +3600.0 s", "by -3600.0 s", None]
+    assert [line["detail"] for line in logged(json_log, "watchdog_alert")] == ["by +3600.0 s", "by -3600.0 s"]
+
+
+def test_a_clock_that_steps_at_every_look_is_said_every_5_s(clock: Stepping, board: Board):
+    """Catches the answer to finding 7 as a flood: each step has another number."""
+    dog = dog_of(clock, board)
+    dog.look()
+    for n in range(20):
+        clock.shift += 3.0 + n
+        look(dog, clock, 1)
+    assert board.kinds() == [("alert", "clock_step")] * 4
+
+
 # --- what the log cannot hold up (28), and the end of a look (30) ---------------------------------------------------------
 
 def test_the_alert_goes_out_although_the_log_blocks(clock: Stepping, board: Board, monkeypatch: pytest.MonkeyPatch):
@@ -335,6 +364,39 @@ def test_the_alert_goes_out_although_the_log_blocks(clock: Stepping, board: Boar
     disk.on = database.on = True
     dog_of(clock, board, disk, database).look()
     assert out_before_the_log == [2, 2]
+
+
+def test_an_alert_goes_out_before_a_traceback_is_read(clock: Stepping, board: Board, monkeypatch: pytest.MonkeyPatch):
+    """The code review's finding 4. Catches a traceback made during the look: its source lines come from the disk, and on
+    one that hangs no alert of that look would go out."""
+    sent_before: list[int] = []
+    real = watchdog_module.traceback.format_exception
+
+    def reading(*args: Any, **kwargs: Any) -> list[str]:
+        sent_before.append(len(board.events))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(watchdog_module.traceback, "format_exception", reading)
+    broken, disk = Switch(), Switch("disk_silent")
+    broken.broken, disk.on = RuntimeError("no answer"), True
+    dog_of(clock, board, broken, disk).look()
+    assert sent_before == [1]
+
+
+def test_a_check_whose_exception_has_no_words_stops_nothing(clock: Stepping, board: Board):
+    """The code review's finding 8. Catches an exception that cannot be read, which would end the watchdog itself."""
+    class Unreadable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no words")
+
+    broken, disk = Switch(), Switch("disk_silent")
+    broken.broken, disk.on = Unreadable(), True
+    dog = dog_of(clock, board, broken, disk)
+    dog.look()
+    look(dog, clock, int(CHECK_FAILING_S))
+    assert ("alert", "disk_silent") in board.kinds()
+    [failing] = [event for event in board.events if event["kind"] == "check_failing"]
+    assert failing["detail"].endswith("Unreadable")
 
 
 def test_last_look_moves_only_at_the_end_of_a_look(clock: Stepping, board: Board):
@@ -831,6 +893,167 @@ def test_a_wake_up_raises_none_of_them(clock: Stepping):
              waited_recent_s=slept if t < 1 else 7201.0 if t < 11 else 0.0, in_doubt=7 if t < 20 else None)
 
     assert found_in(world, waking, 400, since=woke_at, checks=checks) == []
+
+
+def _healed(w: World, _t: int) -> None:
+    """Everything is well again; turn() sees to the times."""
+    w.programs, w.uploads.free, w.database.value, w.database.error = 1, 16, 0.0, None
+    w.recovery.recover = None
+    w.e2(queued=0, paused=False, reason=None, in_doubt=None)
+    w.loop(busy=3, waiting=0)
+    for loop in (w.admission, w.sweep):
+        loop.turn(w.clock.monotonic(), False)
+
+
+SLOW = {kind: ROWS[kind].past for kind in (
+    "admission_in_doubt", "admission_paused", "queue_standing", "uploads_full", "sweep_silent", "recovery_pass_silent",
+    "recover_stuck", "clocks_apart", "disk_silent", "database_unreachable", "hub_ticker_silent", "requests_waiting")} | {
+    "admission_cycle_failed": lambda w, t: w.admission.turn(w.clock.monotonic(), True),
+    "sweep_failing": lambda w, t: w.sweep.turn(w.clock.monotonic(), True)}
+
+
+@pytest.mark.parametrize("kind", SLOW)
+def test_an_alert_whose_cause_outlasts_a_sleep_goes_on_holding(clock: Stepping, board: Board, kind: str):
+    """The code review's finding 1. Catches "over" said of what goes on: ages start again at a wake-up, so a check whose
+    limit is over 10 s found nothing for a while. Its end after the wake-up is said as soon as ever."""
+    world = World(clock)
+    dog = Watchdog(checks_of(world.parts()), clock, board.publish)
+
+    def live(scenario: Scenario, seconds: range) -> None:
+        for t in seconds:
+            world.turn()
+            scenario(world, t)
+            if kind == "clocks_apart" and slept <= t < slept + 9:  # the first question after the wake-up takes a while
+                world.database.good_at = fell_asleep
+            world.run_posted()
+            dog.look()
+            clock.advance(1.0)
+
+    slept, fell_asleep = ROWS[kind].second + 5, 0.0
+    live(SLOW[kind], range(slept))
+    said = [event for event in board.events if event["kind"] == kind]
+    assert [event["type"] for event in said] == ["alert"]
+    fell_asleep = clock.monotonic() - 1.0
+    clock.advance(40.0)
+    live(SLOW[kind], range(slept, slept + 50))
+    assert "alert_over" not in [event["type"] for event in board.events if event["kind"] == kind]
+    live(_healed, range(slept + 50, slept + 50 + 40))
+    assert board.events[-1] == {"type": "alert_over", "kind": kind, "job_id": said[0]["job_id"]}
+
+
+def test_a_cause_that_ended_in_a_sleep_is_over_and_a_new_one_needs_its_whole_time(clock: Stepping, board: Board):
+    """Catches an alert that goes on for ever after a sleep, and one that comes back at once: what holds on is the cause
+    from before the sleep, not the next one."""
+    world = World(clock)
+    dog = Watchdog(checks_of(world.parts()), clock, board.publish)
+
+    def live(paused: bool, seconds: int) -> None:
+        for _ in range(seconds):
+            world.turn()
+            world.e2(paused=paused, reason="sandbox failing" if paused else None)
+            dog.look()
+            clock.advance(1.0)
+
+    def times() -> list[str]:
+        return [event["type"] for event in board.events if event["kind"] == "admission_paused"]
+
+    live(True, 70)
+    clock.advance(40.0)
+    live(False, 5)
+    live(True, 59)
+    assert times() == ["alert", "alert_over"]
+    live(True, 5)
+    assert times() == ["alert", "alert_over", "alert"]
+
+
+@pytest.mark.parametrize("how", ["fails", "hangs"])
+def test_one_old_answer_of_the_database_is_no_wrong_clock(clock: Stepping, how: str):
+    """The code review's finding 5. Catches clocks_apart from a reading that nothing confirms: Docker's clock is behind
+    for one answer after a wake-up, then the database is gone."""
+    def scenario(w: World, _t: int) -> None:
+        w.database.value, w.database.good_at = -30.0, w.began
+        w.database.error = psycopg.OperationalError("connection refused") if how == "fails" else None
+    assert [one for _, one in found_in(World(clock), scenario, 200) if one.kind == "clocks_apart"] == []
+
+
+def test_what_failed_during_the_start_is_an_alert(clock: Stepping):
+    """The code review's finding 6. Catches a hook that failed after a COMMIT of the start, or a write it was refused,
+    taken for what the count stood at: the watchdog starts last. What another server of the process counted stays out."""
+    world = World(clock)
+    kinds = [one.kind for _, one in found_in(world, _nothing, 0, checks=checks_of(world.parts()))]
+    assert kinds == []
+    checks = checks_of(replace(world.parts(), counted=Troubles(3, "", 4, "")))
+    assert [one.kind for _, one in found_in(world, _nothing, 0, checks=checks)] == [
+        "database_refuses_writes", "after_commit_failed"]
+
+
+def _wired(clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **given: Any) -> Parts:
+    """The Parts that app/main.py makes of a server whose lock and edge are the test's."""
+    made: list[Parts] = []
+
+    def checks(parts: Parts) -> list[tuple[str, Check]]:
+        made.append(parts)
+        return []
+
+    monkeypatch.setattr(main_module, "checks_of", checks)
+    monkeypatch.setattr(main_module, "Probe", lambda name, ask, _clock: SimpleNamespace(name=name, ask=ask))
+    state = SimpleNamespace(uploads=Uploads(), failed_requests=(5, "GET /api/jobs"))
+    app: Any = SimpleNamespace(state=SimpleNamespace(e4=state, edge=given.get("edge")))
+    running: Any = SimpleNamespace(e1=SimpleNamespace(supervised=lambda: [1, 2], faults=lambda: (0, 0)), e2=World(clock),
+                                   hub=SimpleNamespace(last_tick=lambda: 12.5, publish=None), recovery=Repair(),
+                                   lock=given.get("lock", SimpleNamespace(lost=False)))
+    running.e2.admission_state = lambda: running.e2.state
+
+    async def wire() -> None:
+        loops: Any = Loop()
+        main_module._watchdog(app, running, loops, loops, replace(Config(), data_dir=tmp_path), clock,
+                              Troubles(0, "", 0, ""))
+
+    asyncio.run(wire())
+    return made[0]
+
+
+@pytest.mark.parametrize(("ahead", "took", "said"), [
+    (5.0, 0.0, 5.0), (-5.0, 0.0, -5.0), (5.0, 2.0, 5.0), (-5.0, 2.0, -5.0), (0.0, 8.0, 0.0), (0.0, 0.0, 0.0)])
+def test_the_database_clock_is_compared_less_what_the_question_took(clock: Stepping, tmp_path: Path, ahead: float,
+                                                                   took: float, said: float,
+                                                                   monkeypatch: pytest.MonkeyPatch):
+    """The code review's finding 10. Catches a wrong sign, asked and answered mixed up, and a slow answer taken for a wrong
+    clock. The database looks at its clock in the middle of the question; half its time is what nobody can tell."""
+    def check() -> datetime:
+        clock.advance(took / 2)
+        there = datetime.fromtimestamp(clock.time() + ahead, UTC)
+        clock.advance(took / 2)
+        return there
+
+    parts = _wired(clock, tmp_path, monkeypatch, lock=SimpleNamespace(lost=True, check=check))
+    ask: Any = parts.database
+    lost = -took / 2 if ahead > 0 else took / 2 if ahead < 0 else 0.0
+    assert ask.ask() == pytest.approx(said + lost)
+    assert parts.lock_lost()
+
+
+def test_what_the_edge_took_and_refused_and_the_threads_reach_the_checks(clock: Stepping, tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch):
+    """The code review's finding 10. Catches connections_refused that counts only one of the two ends of a place, and the
+    threads' numbers in each other's place."""
+    edge = SimpleNamespace(stats=SimpleNamespace(taken=3, refused=4),
+                           places=SimpleNamespace(busiest=lambda: ("10.0.0.9", 70)))
+    seen = _wired(clock, tmp_path, monkeypatch, edge=edge).seen()
+    assert (seen.hub_ticked_at, seen.busy, seen.places, seen.waiting) == (12.5, 0, 40, 0)
+    assert (seen.failed, seen.failed_at, seen.refused, seen.busiest) == (5, "GET /api/jobs", 7, ("10.0.0.9", 70))
+    bare = _wired(clock, tmp_path, monkeypatch).seen()
+    assert (bare.refused, bare.busiest) == (0, None)
+
+
+def test_the_disks_question_is_for_data_dirs_disk_and_waits_for_the_log(clock: Stepping, tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    asked: list[Any] = []
+    monkeypatch.setattr(main_module.shutil, "disk_usage", lambda path: asked.append(path) or SimpleNamespace(
+        total=100, used=70, free=30))
+    monkeypatch.setattr(main_module, "wait_written", lambda: asked.append("the log"))
+    ask: Any = _wired(clock, tmp_path, monkeypatch).disk
+    assert (ask.ask(), asked) == (Disk(100, 30), [tmp_path, "the log"])
 
 
 def test_a_callback_that_fails_on_the_loop_is_the_checks_failure(clock: Stepping):

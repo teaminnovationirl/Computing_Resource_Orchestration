@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
@@ -164,9 +165,10 @@ def test_a_ctrl_c_stop_ends_quietly(monkeypatch: pytest.MonkeyPatch):
     """Catches main() letting out the KeyboardInterrupt that uvicorn raises again after its graceful stop on Ctrl+C:
     every stop would end with a traceback after server_stopped. uvicorn.run() swallows it; main() runs Server.run()."""
     ran: list[bool] = []
+    before = threading.excepthook
 
     def interrupted(self: uvicorn.Server, sockets: object = None) -> None:
-        ran.append(True)
+        ran.append(threading.excepthook is not before)  # a thread that dies is in server.log while the server runs (C-1c)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(uvicorn.Server, "run", interrupted)

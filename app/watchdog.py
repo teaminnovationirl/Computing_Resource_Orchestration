@@ -36,9 +36,12 @@ LOOK_EVERY_S: Final = 1.0
 REPEAT_S: Final = 60.0
 CLEAR_S: Final = 10.0
 LATE_S: Final = 5.0           # a look this much later than due: the process stood still
+CHANGED_S: Final = 5.0        # between two alerts of a kind that only happens, when the second says something else
+HAPPENS: Final = frozenset({"server_stalled", "clock_step", "after_commit_failed"})  # those; the others hold
 CLOCK_STEP_S: Final = 2.0     # the wall clock against the steady one, from one look to the next
 CHECK_FAILING_S: Final = 60.0
 PROBE_EVERY_S: Final = 10.0
+ANSWER_OLD_S: Final = 30.0    # an answer of a probe that three questions have not confirmed
 # The checks' limits (the plan's table, where each has its closest normal event).
 FAILED_LATELY_S: Final = 15.0       # a loop that failed so lately still fails: failures that come and go count
 FAILING_S: Final = 60.0
@@ -84,13 +87,21 @@ class Found(NamedTuple):
 
 @dataclass(frozen=True)
 class Look:
-    """One look: when it began, and since when ages count (the watchdog's start or the last late look)."""
+    """One look: when it began, since when ages count (the watchdog's start or the last late look), and the alerts that held
+    when that late look came."""
     now: float
     since: float
+    held: frozenset[tuple[str, int | None]] = frozenset()
 
     def age(self, at: float | None) -> float:
         """Seconds since at, or since ages count when that is later or at is None (it has not happened yet)."""
         return self.now - (self.since if at is None else max(self.since, at))
+
+    def still(self, kind: str, at: float | None, job_id: int | None = None) -> bool:
+        """Whether an alert from before the last late look goes on: nothing newer than that look says that its cause, which
+        began or was last well at at, has ended. Without it every alert whose limit is over CLEAR_S would be over soon after
+        a wake-up, and come back (the code review's finding 1)."""
+        return (kind, job_id) in self.held and (at is None or at < self.since)
 
 
 Check = Callable[[Look], Iterable[Found]]
@@ -111,13 +122,17 @@ class Held:
             self._since = look.now
         return look.age(self._since)
 
+    def over(self, look: Look, limit: float, kind: str, job_id: int | None = None) -> bool:
+        """After the call of this look: whether it has been true for limit, or its alert goes on after a late look."""
+        return self._since is not None and (look.age(self._since) >= limit or look.still(kind, self._since, job_id))
+
 
 class Rise:
-    """How much a count grew in the last window_s; what it stood at when the first look came does not count."""
+    """How much a count grew in the last window_s, from what it stood at: at the first look, unless given."""
 
-    def __init__(self, window_s: float) -> None:
+    def __init__(self, window_s: float, last: int | None = None) -> None:
         self._window_s = window_s
-        self._last: int | None = None
+        self._last = last
         self._grown: deque[tuple[float, int]] = deque()  # one entry a look in which it grew
 
     def __call__(self, look: Look, count: int) -> int:
@@ -180,6 +195,8 @@ class _Alert:
     first: float
     sent: float
     seen: float  # when it was last found
+    said: str    # the detail sent last
+    later: Found | None = None  # of HAPPENS: a newer one that says something else, for CHANGED_S after the last
 
 
 @dataclass
@@ -204,6 +221,7 @@ class Watchdog(threading.Thread):
         self._began: float | None = None       # the last look, when it began
         self._ahead = 0.0                       # the wall clock's lead over the steady one, at the last look
         self._alerts: dict[tuple[str, int | None], _Alert] = {}
+        self._held: frozenset[tuple[str, int | None]] = frozenset()  # those that held at the last late look
         self._failing: dict[str, _Failing] = {}  # the checks that raise
 
     def last_look(self) -> float:
@@ -241,7 +259,7 @@ class Watchdog(threading.Thread):
         """One look, on the calling thread: run() calls it, and tests do."""
         now = self._clock.monotonic()
         found = self._itself(now)
-        look = Look(now, self._since)
+        look = Look(now, self._since, self._held)
         lines: list[Callable[[], None]] = []  # what the log gets, once every alert is out
         for name, check in self._checks:
             try:
@@ -269,7 +287,7 @@ class Watchdog(threading.Thread):
             return []
         late = now - began - LOOK_EVERY_S
         if late > LATE_S:
-            self._since = now
+            self._since, self._held = now, frozenset(self._alerts)
             return [("watchdog", Found("server_stalled", f"it stood still for {late:.0f} s"))]
         if abs(stepped) > CLOCK_STEP_S:
             return [("watchdog", Found("clock_step", f"by {stepped:+.1f} s"))]
@@ -281,27 +299,30 @@ class Watchdog(threading.Thread):
         failing = self._failing.setdefault(name, _Failing(now, ""))
         if failing.failure != failure:
             failing.failure = failure
-            stack = "".join(traceback.format_exception(exc))
-            lines.append(lambda: log.error("watchdog_check_failed", check=name, error=failure, traceback=stack))
+            lines.append(lambda: log.error("watchdog_check_failed", check=name, error=failure, traceback=_stack(exc)))
         for alert in self._alerts.values():
             if alert.check == name:
                 alert.seen = now
 
     def _tell(self, look: Look, found: list[tuple[str, Found]], lines: list[Callable[[], None]]) -> None:
-        """The alerts that begin, those that hold for another REPEAT_S, and the ends."""
+        """The alerts that begin, those that hold for another REPEAT_S, and the ends. A kind that only happens may happen
+        again and say something else: the newest such one goes out CHANGED_S after the last, so none that lasts is lost."""
         now = look.now
         for name, one in found:
             key = (one.kind, one.job_id)
             alert = self._alerts.get(key)
             if alert is None:
-                alert = self._alerts[key] = _Alert(name, now, now, now)
-            else:
-                alert.seen = now
-                if now - alert.sent < REPEAT_S:
-                    continue
-                alert.sent = now
-            self._send(_event(*one), lines)
-            lines.append(_line_of(one, now - alert.first))
+                self._alerts[key] = alert = _Alert(name, now, now, now, one.detail)
+                self._out(alert, one, now, lines)
+                continue
+            alert.seen = now
+            if one.kind in HAPPENS and one.detail != alert.said:
+                alert.later = one
+            if now - alert.sent >= REPEAT_S:
+                self._out(alert, one, now, lines)
+        for alert in self._alerts.values():
+            if alert.later is not None and now - alert.sent >= CHANGED_S:
+                self._out(alert, alert.later, now, lines)
         for (kind, job_id), alert in list(self._alerts.items()):
             if look.age(alert.seen) < CLEAR_S:
                 continue
@@ -309,13 +330,18 @@ class Watchdog(threading.Thread):
             self._send({"type": "alert_over", "kind": kind, "job_id": job_id}, lines)
             lines.append(_cleared(kind, job_id, alert.seen - alert.first))
 
+    def _out(self, alert: _Alert, one: Found, now: float, lines: list[Callable[[], None]]) -> None:
+        alert.sent, alert.said, alert.later = now, one.detail, None
+        self._send(_event(*one), lines)
+        lines.append(_line_of(one, now - alert.first))
+
     def _send(self, event: dict[str, Any], lines: list[Callable[[], None]]) -> None:
         try:
             self._publish(event)
         except Exception as exc:  # noqa: BLE001 (logged; not tried again before the alert's next REPEAT_S)
-            failure, stack = _failure(exc), "".join(traceback.format_exception(exc))
-            lines.append(lambda: log.error("alert_failed", type=event["type"], kind=event["kind"], error=failure,
-                                           traceback=stack))
+            failed = exc
+            lines.append(lambda: log.error("alert_failed", type=event["type"], kind=event["kind"], error=_failure(failed),
+                                           traceback=_stack(failed)))
 
 
 def _event(kind: str, detail: str, address: str | None, job_id: int | None) -> dict[str, Any]:
@@ -333,8 +359,16 @@ def _cleared(kind: str, job_id: int | None, held_s: float) -> Callable[[], None]
 
 def _failure(exc: Exception) -> str:
     """A failure as its line and its alert name it, and by which a changed one is told from the same one again."""
-    text = str(exc).strip().splitlines()
+    try:
+        text = str(exc).strip().splitlines()
+    except Exception:  # noqa: BLE001 (an exception that cannot be read must not end the watchdog; its type says enough)
+        text = []
     return f"{type(exc).__qualname__}: {text[0]}" if text else type(exc).__qualname__
+
+
+def _stack(exc: Exception) -> str:
+    """For a line only, never before the alerts are out: it reads the source files from the disk."""
+    return "".join(traceback.format_exception(exc))
 
 
 # --- the checks -------------------------------------------------------------------------------------------------------------
@@ -413,6 +447,7 @@ class Parts:
     seen: Callable[[], Seen]                        # called there
     troubles: Callable[[], Troubles] = troubles
     unwritten: Callable[[], tuple[int, str]] = unwritten
+    counted: Troubles | None = None                 # troubles() before the server's start; None: what the first look sees
 
 
 class _EventLoop:
@@ -470,12 +505,14 @@ class _Checks:
         self._doubted: int | None = None
         self._uploads_full, self._apart, self._threads_busy = Held(), Held(), Held()
         self._disk_low = False
-        self._unwritten, self._refused_writes = Rise(LAST_MINUTE_S), Rise(LAST_MINUTE_S)
+        counted = parts.counted
+        self._unwritten = Rise(LAST_MINUTE_S)
+        self._refused_writes = Rise(LAST_MINUTE_S, None if counted is None else counted.refused_writes)
         self._failed, self._failed_lately = Rise(REQUESTS_FAILED_IN_S), Rise(REQUESTS_FINE_S)
         self._refused = Rise(LAST_MINUTE_S)
         self._refusals: int | None = None
         self._busiest: tuple[str, int] | None = None
-        self._hooks = Rise(LOOK_EVERY_S)
+        self._hooks = Rise(LOOK_EVERY_S, None if counted is None else counted.failed_hooks)
 
     # --- E2's queue and E1's programs ---
 
@@ -485,7 +522,7 @@ class _Checks:
 
     def admission_cycle_failed(self, look: Look) -> Iterable[Found]:
         held = self._cycles_fail(look, _fails(look, self._parts.admission.failing()))
-        if held >= FAILING_S:
+        if self._cycles_fail.over(look, FAILING_S, "admission_cycle_failed"):
             yield Found("admission_cycle_failed", _for(held))
 
     def admission_stalled(self, look: Look) -> Iterable[Found]:
@@ -513,18 +550,19 @@ class _Checks:
             self._doubted = state.in_doubt
             self._doubt(look, False)
         held = self._doubt(look, state.in_doubt is not None and not state.paused)
-        if held >= IN_DOUBT_S:
+        if self._doubt.over(look, IN_DOUBT_S, "admission_in_doubt", state.in_doubt):
             yield Found("admission_in_doubt", f"{_for(held)}; {_wait(state.queued)}", job_id=state.in_doubt)
 
     def admission_paused(self, look: Look) -> Iterable[Found]:
         state = self._parts.state()
-        held = self._paused(look, state.paused)
-        if held >= PAUSED_S and (state.queued or state.reason == SANDBOX_FAILING):
+        self._paused(look, state.paused)
+        if self._paused.over(look, PAUSED_S, "admission_paused") and (state.queued or state.reason == SANDBOX_FAILING):
             yield Found("admission_paused", f"reason: {state.reason}; {_wait(state.queued)}")
 
     def queue_standing(self, look: Look) -> Iterable[Found]:
         state = self._parts.state()
-        if self._standing(look, state.queued > 0 and not state.paused and self._parts.running() == 0) >= STANDING_S:
+        self._standing(look, state.queued > 0 and not state.paused and self._parts.running() == 0)
+        if self._standing.over(look, STANDING_S, "queue_standing"):
             yield Found("queue_standing", _wait(state.queued))
 
     def jobs_failing(self, _look: Look) -> Iterable[Found]:
@@ -534,7 +572,7 @@ class _Checks:
 
     def uploads_full(self, look: Look) -> Iterable[Found]:
         held = self._uploads_full(look, self._parts.uploads.free <= 0)
-        if held >= UPLOADS_FULL_S:
+        if self._uploads_full.over(look, UPLOADS_FULL_S, "uploads_full"):
             yield Found("uploads_full", f"all {self._parts.uploads.most} {_for(held)}")
 
     # --- E4's sweep and recovery ---
@@ -545,12 +583,13 @@ class _Checks:
 
     def sweep_failing(self, look: Look) -> Iterable[Found]:
         held = self._sweeps_fail(look, _fails(look, self._parts.sweep.failing()))
-        if held >= FAILING_S:
+        if self._sweeps_fail.over(look, FAILING_S, "sweep_failing"):
             yield Found("sweep_failing", _for(held))
 
     def sweep_silent(self, look: Look) -> Iterable[Found]:
-        silent = look.age(self._parts.sweep.last_look())
-        if silent >= SWEEP_SILENT_S and not _fails(look, self._parts.sweep.failing()):
+        looked_at = self._parts.sweep.last_look()
+        silent = look.age(looked_at)
+        if (silent >= SWEEP_SILENT_S or look.still("sweep_silent", looked_at)) and not _fails(look, self._parts.sweep.failing()):
             yield Found("sweep_silent", _for(silent))
 
     def recovery_pass_failing(self, _look: Look) -> Iterable[Found]:
@@ -560,13 +599,16 @@ class _Checks:
 
     def recovery_pass_silent(self, look: Look) -> Iterable[Found]:
         """A pass waits its grace from the last stall on, so each stall gives it more time, but not for ever."""
-        missing = look.age(self._parts.recovery.pass_ran_at())
-        if missing >= PASS_MISSING_S or min(missing, look.age(self._parts.sweep.calm_since())) >= PASS_SILENT_S:
+        ran_at = self._parts.recovery.pass_ran_at()
+        missing = look.age(ran_at)
+        if (missing >= PASS_MISSING_S or min(missing, look.age(self._parts.sweep.calm_since())) >= PASS_SILENT_S
+                or look.still("recovery_pass_silent", ran_at)):
             yield Found("recovery_pass_silent", _for(missing))
 
     def recover_stuck(self, look: Look) -> Iterable[Found]:
         longest = self._parts.recovery.longest_recover()
-        if longest is not None and look.age(longest[1]) >= RECOVER_STUCK_S:
+        if longest is not None and (look.age(longest[1]) >= RECOVER_STUCK_S
+                                    or look.still("recover_stuck", longest[1], longest[0])):
             yield Found("recover_stuck", _for(look.age(longest[1])), job_id=longest[0])
 
     def recovery_closed(self, _look: Look) -> Iterable[Found]:
@@ -586,7 +628,7 @@ class _Checks:
 
     def disk_silent(self, look: Look) -> Iterable[Found]:
         silent = look.age(self._parts.disk.good_at)
-        if silent >= DISK_SILENT_S:
+        if silent >= DISK_SILENT_S or look.still("disk_silent", self._parts.disk.good_at):
             yield Found("disk_silent", _for(silent) + _because(self._parts.disk.error))
 
     def log_not_written(self, look: Look) -> Iterable[Found]:
@@ -597,7 +639,7 @@ class _Checks:
 
     def database_unreachable(self, look: Look) -> Iterable[Found]:
         silent = look.age(self._parts.database.good_at)
-        if silent >= DATABASE_SILENT_S:
+        if silent >= DATABASE_SILENT_S or look.still("database_unreachable", self._parts.database.good_at):
             yield Found("database_unreachable", _for(silent) + _because(self._parts.database.error))
 
     def database_refuses_writes(self, look: Look) -> Iterable[Found]:
@@ -606,8 +648,13 @@ class _Checks:
             yield Found("database_refuses_writes", f"{_REFUSED.get(seen.sqlstate, 'an error')} ({seen.sqlstate})")
 
     def clocks_apart(self, look: Look) -> Iterable[Found]:
-        ahead = self._parts.database.value or 0.0
-        if self._apart(look, abs(ahead) > CLOCKS_APART_S) >= CLOCKS_APART_FOR_S:
+        """Only an answer that the next questions confirm counts: right after a wake-up one may be wrong, and with the
+        database gone nothing would correct it."""
+        database = self._parts.database
+        ahead, good_at = database.value or 0.0, database.good_at
+        fresh = database.error is None and (look.now - good_at < ANSWER_OLD_S or look.still("clocks_apart", good_at))
+        self._apart(look, fresh and abs(ahead) > CLOCKS_APART_S)
+        if self._apart.over(look, CLOCKS_APART_FOR_S, "clocks_apart"):
             yield Found("clocks_apart", f"the database's is {abs(ahead):.1f} s {'ahead' if ahead > 0 else 'behind'}")
 
     def instance_lock_lost(self, _look: Look) -> Iterable[Found]:
@@ -632,14 +679,15 @@ class _Checks:
         seen = self._loop.seen
         if seen is None:
             return
-        silent = look.age(max(seen.hub_ticked_at, self._loop.free_since))
-        if silent >= TICK_SILENT_S:
+        ticked_at = max(seen.hub_ticked_at, self._loop.free_since)
+        silent = look.age(ticked_at)
+        if silent >= TICK_SILENT_S or look.still("hub_ticker_silent", ticked_at):
             yield Found("hub_ticker_silent", _for(silent))
 
     def requests_waiting(self, look: Look) -> Iterable[Found]:
         seen = self._loop.seen
         held = self._threads_busy(look, seen is not None and seen.busy >= seen.places and seen.waiting > 0)
-        if seen is not None and held >= REQUESTS_WAITING_S:
+        if seen is not None and self._threads_busy.over(look, REQUESTS_WAITING_S, "requests_waiting"):
             yield Found("requests_waiting", f"all {seen.places} {_for(held)}; {_wait(seen.waiting, 'request')}")
 
     def requests_failing(self, look: Look) -> Iterable[Found]:
