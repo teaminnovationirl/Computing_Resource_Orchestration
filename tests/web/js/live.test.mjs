@@ -201,6 +201,28 @@ test('every other close is retried with backoff', async () => {
   }
 });
 
+test('a socket without a message for 45 s is given up: a server whose PC is gone sends no close', async () => {
+  const env = install({ path: '/system.html', token: 't' });
+  const { seen } = start();
+  env.socket.open();
+  env.socket.hello();
+  for (let n = 0; n < 10; n += 1) {  // the hub pings every 20 s, and that is enough
+    await env.clock.advance(20000);
+    env.socket.receive({ type: 'ping' });
+  }
+  assert.equal(env.sockets.length, 1);
+  await env.clock.advance(44000);
+  assert.equal(env.sockets.length, 1);
+  await env.clock.advance(6000);
+  assert.equal(seen.statuses.some(([status]) => status === 'reconnecting'), true);
+  assert.equal(env.sockets[0].closedBy, 'page');
+  await env.clock.advance(1000);
+  assert.equal(env.sockets.length, 2);
+  await env.clock.advance(120000);  // each new one that gets no answer is given up as well, one at a time
+  assert.equal(open(env) <= 1, true);
+  assert.equal(env.sockets.length >= 3, true);
+});
+
 test('100 failures make 101 sockets, never two open at once', async () => {
   const env = install({ path: '/system.html', token: 'tok', random: 0.999999 });
   start();

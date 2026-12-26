@@ -28,7 +28,7 @@ from psycopg import errors
 
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
-from app.common.logging import LIBRARY, ROUTED, Repeats
+from app.common.logging import LIBRARY, ROUTED, Repeats, Rest
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
@@ -318,6 +318,9 @@ def reset_logging() -> None:
     """Undo app.common.logging.configure(): every logger it routes back to the standard tree, its handlers closed
     (a later test's caplog sees records again, and the file of a temporary DATA_DIR is let go), at its level before:
     NOTSET, and psycopg's WARNING, which psycopg sets only at import."""
+    root = logging.getLogger()
+    for handler in [entry for entry in root.handlers if isinstance(entry, Rest)]:
+        root.removeHandler(handler)
     for logger in ROUTED:
         for handler in logger.handlers[:]:
             logger.removeHandler(handler)

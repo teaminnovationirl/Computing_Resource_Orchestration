@@ -4,11 +4,13 @@
 // resources answer is dropped when a capacity event came while it was in flight. The hub sends staff no other user's
 // job_state (D-237), so the lists are read again after system events, at most once per REFRESH_S plus one trailing, and
 // every POLL_S while the page is visible; an answer older than the last applied one is dropped, and a read that failed
-// is repeated by the next refresh. A row that stays keeps its focused link. Administrators get the policy switch. The
-// console adds what each running job booked and how long it has run, links to the jobs' pages, and the workers. Every
-// server text is text.
+// is repeated by the next refresh. A row that stays keeps its focused link. Administrators get the policy switch and,
+// while admission is paused, Resume beside the reason (D-360). The console adds what each running job booked and how long
+// it has run, links to the jobs' pages, the workers, the alerts and the events (alerts.js); its refresh reads the status
+// each time, for the alerts and the watchdog's age. Every server text is text.
+import { alertsPart, eventsPart } from './alerts.js';
 import { api, runtime } from './api.js';
-import { append, attr, el, setText } from './dom.js';
+import { append, attr, el, put, setText } from './dom.js';
 import { atMicros, connectLive } from './live.js';
 import { liveText } from './page.js';
 import { drawRows, jobCell, table } from './table.js';
@@ -22,6 +24,9 @@ const RUNNING = new Set(['allocated', 'running']);
 const UNITS = { cpu: ['millicores', 1000], ram: ['MiB', 1024], gpu: ['MiB', 1024] };  // a tick each step (D-305)
 const TICK_MIN_PCT = 2;  // at most 50 ticks a bar
 const POLICIES = { fcfs: 'first come, first served', need: 'by need class' };
+const RESUME = 'Resume';
+const CHECKING = 'Checking Docker, up to 20 s';
+const ANSWER_S = 30;  // the longest wait for a read, for Apply and for Resume (a proposal): a database that restarts takes 20 s
 const STAFF = new Set(['faculty', 'administrator']);
 
 const pct = (part, whole) => `${Math.min(100, Math.max(0, (part * 100) / whole))}%`;
@@ -42,7 +47,11 @@ export function board(page, { title, console: full = false }) {
 
   const meters = el('div', { id: 'meters', class: 'meters' });
   const swatch = (name) => el('span', { class: `swatch swatch-${name}`, aria: { hidden: 'true' } });
-  const admState = el('p', { id: 'admission-state', class: 'admission-state' });
+  const admState = el('p', { id: 'admission-state', class: 'admission-state', tabIndex: -1 });
+  const resumeButton = administrator ? el('button', { type: 'button', id: 'resume', class: 'primary' }, RESUME) : null;
+  const resumeSaid = administrator ? el('p', { id: 'resume-said', class: 'resume-said', aria: { live: 'polite' } }) : null;
+  const resumeRow = administrator ? el('div', { id: 'resume-row', class: 'resume', hidden: true }, resumeButton,
+    resumeSaid) : null;
   const admPolicy = el('p', { id: 'admission-policy' });
   const admDoubt = staff ? el('p', { id: 'admission-doubt', hidden: true }) : null;
   const radios = administrator ? {
@@ -57,7 +66,8 @@ export function board(page, { title, console: full = false }) {
     applyButton) : null;
   const admission = el('section', { id: 'admission', class: 'admission', hidden: !staff,
     aria: { labelledby: 'admission-title' } },
-  el('h2', { id: 'admission-title' }, 'Admission'), admState, admPolicy, admDoubt, form);
+  el('h2', { id: 'admission-title' }, 'Admission'),
+  el('div', { class: 'admission-line' }, admState, resumeRow), admPolicy, admDoubt, form);
   const queueSummary = el('p', { id: 'queue-summary', class: 'summary' });
   const runningSummary = el('p', { id: 'running-summary', class: 'summary' });
   const workerSummary = el('p', { id: 'worker-summary', class: 'summary' });
@@ -73,28 +83,37 @@ export function board(page, { title, console: full = false }) {
   const workers = full && el('section', { class: 'workers', aria: { labelledby: 'workers-title' } },
     el('h2', { id: 'workers-title' }, 'Workers'), workerSummary,
     table('worker-rows', 'Workers table', [['Job', 'num'], ['Attempt', 'num'], ['Status'], ['Last heartbeat']]));
-  append(main, el('h1', {}, title),
-    append(el('div', { class: full ? 'monitor console' : 'monitor' },
-      el('section', { class: 'capacity', aria: { labelledby: 'capacity-title' } },
-        el('h2', { id: 'capacity-title' }, 'Capacity'),
-        el('p', { class: 'key' }, swatch('used'), 'in use', swatch('reserve'), 'reserved, never allocated',
-          swatch('free'), 'free'),
-        meters),
-      admission), ...(full ? [running, workers, queue] : [queue, running])));
+  const grid = el('div', { class: full ? 'monitor console' : 'monitor' });
+  const heard = el('p', { id: 'heard', class: 'heard', role: 'status' });  // for a screen reader alone
+  const alerts = full ? alertsPart(grid, title, (words) => setText(heard, words), () => line?.heardAgoS() ?? null) : null;
+  append(grid, el('section', { class: 'capacity', aria: { labelledby: 'capacity-title' } },
+    el('h2', { id: 'capacity-title' }, 'Capacity'),
+    el('p', { class: 'key' }, swatch('used'), 'in use', swatch('reserve'), 'reserved, never allocated',
+      swatch('free'), 'free'),
+    meters),
+  admission, ...(full ? [running, workers, queue] : [queue, running]));
+  const events = full ? eventsPart(grid) : null;
+  append(main, el('h1', {}, title), grid, heard);
   const queueRows = document.getElementById('queue-rows');
   const runningRows = document.getElementById('running-rows');
   const workerRows = document.getElementById('worker-rows');
 
   let live = liveText('connecting');
-  const failed = new Map();  // the kinds whose newest read failed, with its number: said in the status line
+  let line = null;  // connectLive()'s answer
+  let up = false;  // the live line
+  const failed = new Map();  // the kinds whose newest read failed: its number and what the status line says of it
   let applying = false;
-  let told = null;  // Apply's words in the status line: {policy, set}, until an event shows they no longer hold
+  let resuming = false;
+  let told = null;  // Apply's words in the status line: {policy, set, words}, until an event shows they no longer hold
+  const reading = new Map();  // the newest read of each kind: whether it is under way, and whether to read again after it
   const asked = {};
   const applied = {};
   let capAt = null;
   let capVersion = 0;  // capacity events applied, so a resources answer in flight is dropped
+  let capMissed = false;  // one was dropped for its older time: a clock that stepped back, so the bars are read
   let admAt = null;
   let admVersion = 0;
+  let admShown = null;  // the state drawn last
   let policyShown = null;
   let shape = '';
   const parts = new Map();  // resource_id: the meter's elements, updated in place so a width change shows (D-305)
@@ -102,9 +121,41 @@ export function board(page, { title, console: full = false }) {
   let trailing = null;
   let poll = null;
 
-  // The connection's words again, unless a failed read is still to be repeated.
+  // What the status line says between two events: that Apply is to be pressed again, a read that failed, a policy that was
+  // set, or the connection's words.
   function restore() {
-    if (failed.size === 0) status.set(...live);
+    const [last] = [...failed.values()].slice(-1);
+    if (told !== null && !told.set) status.set(told.words, 'error');
+    else if (last !== undefined) status.set(last.words, 'error');
+    else if (told !== null) status.set(told.words, 'info');
+    else status.set(...live);
+  }
+
+  function fail(name, ask, words) {
+    failed.delete(name);  // the newest stands last
+    failed.set(name, { ask, words });
+    restore();
+  }
+
+  // One read of a kind at a time: a server that gives no answer gets no pile of them, and Resume does not wait behind it.
+  // What is asked for meanwhile is read once the answer is there. anew: beside the one under way, whose answer may be from
+  // before a gap in the events, or never come, on a connection that is gone; that one then counts no more.
+  async function once(name, read, anew = false) {
+    const before = reading.get(name);
+    if (before?.busy && !anew) {
+      before.again = true;
+      return;
+    }
+    const now = { busy: true, again: false };
+    reading.set(name, now);
+    try {
+      await read();
+    } catch (error) {  // a mistake of this page's: said, and the next read goes on
+      console.error(error);
+      fail(name, asked[name] ?? 0, 'This page could not show an answer of the server. The monitor tries again.');
+    }
+    now.busy = false;
+    if (now.again) once(name, read);
   }
 
   // The answer of the newest request of its kind, else null: the answer or the failure of an older one is dropped.
@@ -115,15 +166,13 @@ export function board(page, { title, console: full = false }) {
     if (ask < (applied[name] ?? 0)) return null;
     if (done.status !== 200 || done.data === null || typeof done.data !== 'object') {
       if (done.status !== 401) {
-        failed.set(name, ask);
-        status.set(done.status === 0 ? 'The server did not answer. The monitor tries again with the next update.'
-          : `${typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}`}.`,
-        'error');
+        fail(name, ask, done.status === 0 ? 'The server did not answer. The monitor tries again with the next update.'
+          : `${typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}`}.`);
       }
       return null;
     }
     applied[name] = ask;
-    if (failed.get(name) < ask) {
+    if (failed.get(name)?.ask < ask) {
       failed.delete(name);
       restore();
     }
@@ -177,20 +226,30 @@ export function board(page, { title, console: full = false }) {
   }
 
   function drawAdmission(state) {
+    admShown = state;
     admission.hidden = false;
     const paused = state.paused === true;
-    setText(admState, paused ? `Paused: ${state.reason ?? 'no reason given'}` : 'Admitting jobs');
+    put(admState, paused ? `Paused: ${state.reason ?? 'no reason given'}` : 'Admitting jobs');
     admState.className = paused ? 'admission-state paused' : 'admission-state';
+    if (resumeRow !== null) showResume(paused);
     if (admDoubt !== null) {
       const doubt = Number.isInteger(state.in_doubt) ? state.in_doubt : null;
       admDoubt.hidden = doubt === null;
-      setText(admDoubt, doubt === null ? '' : `Job ${doubt} is in doubt: its allocation is checked again next cycle.`);
+      put(admDoubt, doubt === null ? '' : `Job ${doubt} is in doubt: its allocation is checked again next cycle.`);
     }
     showPolicy(state.policy);
   }
 
+  function showResume(paused) {
+    if (!paused) {
+      setText(resumeSaid, '');
+      if (document.activeElement === resumeButton) admState.focus();  // the focus never goes with the button
+    }
+    resumeRow.hidden = !paused;
+  }
+
   function showPolicy(policy) {
-    setText(admPolicy, `Policy: ${named(POLICIES, policy)}`);
+    put(admPolicy, `Policy: ${named(POLICIES, policy)}`);
     if (told !== null && (policy === told.policy) !== told.set) {  // no longer set, or set though no answer came
       told = null;
       restore();
@@ -247,40 +306,53 @@ export function board(page, { title, console: full = false }) {
 
   async function readResources() {
     const version = capVersion;
-    const data = await newest('resources', () => api('/api/resources'));
+    const data = await newest('resources', () => api('/api/resources', { waitS: ANSWER_S }));
     if (Array.isArray(data) && version === capVersion) drawBars(data);
   }
 
   async function readStatus() {
     const version = admVersion;
-    const data = await newest('status', () => api('/api/admin/status'));
-    if (data !== null && !Array.isArray(data) && version === admVersion) drawAdmission(data);
+    const from = runtime.steady();
+    const data = await newest('status', () => api('/api/admin/status', { waitS: ANSWER_S }));
+    if (data === null || Array.isArray(data)) {
+      if (full && failed.has('status')) alerts.failed();
+      return;
+    }
+    if (version === admVersion) drawAdmission(data);
+    if (!full) return;
+    alerts.show(data.alerts);
+    alerts.age(data.watchdog_s, from);
+    line?.notAfter(data.alerts?.at, from);
   }
 
   async function readQueue() {
-    const data = await newest('queue', () => api('/api/queue'));
+    const data = await newest('queue', () => api('/api/queue', { waitS: ANSWER_S }));
     if (Array.isArray(data)) drawQueue(data);
   }
 
   async function readJobs() {
-    const data = await newest('jobs', () => api(`/api/jobs?owner=${staff ? 'all' : 'me'}&state=running`));
+    const path = `/api/jobs?owner=${staff ? 'all' : 'me'}&state=running`;
+    const data = await newest('jobs', () => api(path, { waitS: ANSWER_S }));
     if (Array.isArray(data)) drawRunning(data);
   }
 
   async function readWorkers() {
-    const data = await newest('workers', () => api('/api/admin/workers'));
+    const data = await newest('workers', () => api('/api/admin/workers', { waitS: ANSWER_S }));
     if (Array.isArray(data?.workers)) drawWorkers(objects(data.workers), data.lost_after_s);
   }
 
   // The lists, and with them what failed to be read. The admission state is read again while it names a job in doubt:
-  // each job is in doubt while it is being allocated, and no event follows when the allocation went well.
+  // each job is in doubt while it is being allocated, and no event follows when the allocation went well. The console
+  // reads it each time, so that a page whose live line was taken still gets the alerts (all but the database's own, since
+  // the read needs the database: the words beside the alerts then say that something is wrong).
   function refresh(everything = false) {
     lastRefresh = runtime.now();
-    if (everything || failed.has('resources')) readResources();
-    if (staff && (everything || failed.has('status') || !admDoubt.hidden)) readStatus();
-    readQueue();
-    readJobs();
-    if (full) readWorkers();
+    if (everything || capMissed || (full && !up) || failed.has('resources')) once('resources', readResources, everything);
+    capMissed = false;
+    if (staff && (everything || full || failed.has('status') || !admDoubt.hidden)) once('status', readStatus, everything);
+    once('queue', readQueue, everything);
+    once('jobs', readJobs, everything);
+    if (full) once('workers', readWorkers, everything);
   }
 
   // At most one refresh per REFRESH_S; a request inside the window is served once, at its end.
@@ -313,9 +385,18 @@ export function board(page, { title, console: full = false }) {
   }
 
   function onEvent(message) {
+    if (full && message.type === 'alerts') {
+      alerts.show(message);
+      return;
+    }
+    if (full) showEvent(message);
     if (message.type === 'capacity' && Array.isArray(message.resources)) {
       const micros = newer(message.at, capAt);
-      if (micros === null) return;
+      if (micros === null) {
+        capMissed = true;
+        requestRefresh();
+        return;
+      }
       capAt = micros;
       capVersion += 1;
       drawBars(message.resources);
@@ -328,6 +409,13 @@ export function board(page, { title, console: full = false }) {
       drawAdmission(message);
       requestRefresh();
     }
+  }
+
+  function showEvent(message) {
+    const micros = atMicros(message.at);
+    if (micros === null) return;
+    const now = line?.serverNow() ?? null;
+    events.add(message, now === null ? null : Math.max(0, now - micros / 1000) / 1000);
   }
 
   function startPoll() {
@@ -347,19 +435,46 @@ export function board(page, { title, console: full = false }) {
       applying = true;
       attr(applyButton, 'aria-disabled', 'true');  // not disabled: the pressed button keeps the focus
       const version = admVersion;
-      const done = await api('/api/admin/policy', { method: 'PUT', json: { policy: choice } });
+      const done = await api('/api/admin/policy', { method: 'PUT', json: { policy: choice }, waitS: ANSWER_S });
       applying = false;
       attr(applyButton, 'aria-disabled', 'false');
       if (done.status === 200 && typeof done.data?.policy === 'string') {
         const { policy } = done.data;
         if (version === admVersion) showPolicy(policy);
+        admVersion += 1;  // a status asked for before this answer is older than it
         if (policyShown !== policy) return;  // a newer event has another administrator's
-        told = { policy, set: true };
-        status.set(`Policy set: ${named(POLICIES, policy)}.`, 'info');
+        told = { policy, set: true, words: `Policy set: ${named(POLICIES, policy)}.` };
+        status.set(told.words, 'info');
       } else if (done.status !== 401) {
-        told = { policy: choice, set: false };
-        status.set(done.status === 0 ? 'The server did not answer. Press Apply again.'
-          : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.`, 'error');
+        told = { policy: choice, set: false, words: done.status === 0 ? 'The server did not answer. Press Apply again.'
+          : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.` };
+        restore();
+      }
+    });
+  }
+
+  // Docker may take up to 20 s to answer the server (D-364), so the button says that it is being asked.
+  if (resumeButton !== null) {
+    resumeButton.addEventListener('click', async () => {
+      if (resuming) return;
+      resuming = true;
+      attr(resumeButton, 'aria-disabled', 'true');  // not disabled: the pressed button keeps the focus
+      setText(resumeButton, CHECKING);
+      setText(resumeSaid, '');
+      put(heard, 'Checking Docker.');
+      const version = admVersion;
+      const done = await api('/api/admin/resume', { method: 'POST', waitS: ANSWER_S });
+      resuming = false;
+      attr(resumeButton, 'aria-disabled', 'false');
+      setText(resumeButton, RESUME);
+      if (done.status === 200) {
+        if (version === admVersion) drawAdmission({ ...admShown, paused: false, reason: null });
+        admVersion += 1;  // a status asked for before this answer is older than it
+        put(heard, 'Admission goes on.');
+        once('status', readStatus, true);
+      } else if (done.status !== 401 && !resumeRow.hidden) {
+        setText(resumeSaid, done.status === 0 ? 'The server did not answer. Press Resume again.'
+          : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.`);
       }
     });
   }
@@ -374,13 +489,19 @@ export function board(page, { title, console: full = false }) {
   });
   if (document.visibilityState === 'visible') startPoll();
   reload();
-  connectLive({
+  line = connectLive({
     topics: ['system'],
     onEvent,
     onResync: reload,
     onStatus(kind, detail) {
       live = liveText(kind, detail);
-      status.set(...live);
+      if (kind !== 'refused') up = kind === 'live';
+      if (kind === 'live') {
+        if (told?.set) told = null;
+        restore();  // a read that failed is not answered yet
+      } else status.set(...live);
+      alerts?.live(kind);
+      events?.live(kind);
     },
   });
 }

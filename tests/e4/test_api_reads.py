@@ -6,16 +6,19 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 
 import psycopg
+import pytest
 
 from app.common.clock import FakeClock
 from app.common.db import tx
+from app.common.errors import ApiError
 from app.common.types import AdmissionState, QueueEntry, Vector
 from app.e4_monitoring import api
 from tests.e4.support import (STORED_VECTOR, bearer, make_account, make_bank, session_for, store_attempt, store_job, until,
                               write_tree)
-from tests.helpers import advance, link_folder, make_job, make_problem
+from tests.helpers import advance, link_folder, logged, make_job, make_problem
 
 RESULT = {"compiled": True, "compile_output": "", "memory_limit_mib": 512,
           "runs": [{"k": 1, "sample": None, "verdict": None, "exit_code": 0, "time_ms": 12, "peak_ram_mib": 9,
@@ -230,7 +233,79 @@ def test_the_admin_routes(client, db):
     db.stubs.e2.admission = AdmissionState(True, "sandbox failing", "need", None, 0.5, 1.25)
     status = client.get("/api/admin/status", headers=bearer(faculty[1])).json()
     assert status == {"paused": True, "reason": "sandbox failing", "policy": "need", "in_doubt": None,
-                      "lock_held_s": 0.5, "last_cycle_s": 1.25, "queued": 2, "running": 1}
+                      "lock_held_s": 0.5, "last_cycle_s": 1.25, "queued": 2, "running": 1, "watchdog_s": None,
+                      "alerts": client.app.state.hub.alerts.snapshot()}
+
+
+PAUSED = AdmissionState(True, "sandbox failing", "fcfs", None, None, 0.3)
+RESUMING = ("check_sandboxes", "resume_admission")
+
+
+def _resuming(db) -> list[str]:
+    """What was asked of E1 and E2 to resume."""
+    return [name for engine in (db.stubs.e1, db.stubs.e2) for name, _ in engine.calls if name in RESUMING]
+
+
+def test_a_resume_asks_whether_programs_can_start_and_the_log_names_who_resumed(client, db, json_log: Path):
+    """Amendment 1 (D-360). Catches a resume that E2 never hears of, and one that leaves no trace of who did it."""
+    user_id, token = _user("administrator")
+    db.stubs.e2.admission = PAUSED
+    reply = client.post("/api/admin/resume", headers=bearer(token))
+    assert (reply.status_code, reply.json()) == (200, {"paused": False})
+    assert _resuming(db) == ["check_sandboxes", "resume_admission"]
+    [line] = logged(json_log, "resumed_by")
+    assert (line["user_id"], line["reason"]) == (user_id, "sandbox failing")
+
+
+def test_a_resume_while_no_program_can_start_is_refused_with_the_runners_words(client, db, json_log: Path):
+    """Catches a resume with Docker still off: each of the next three jobs would be cancelled (D-06) before the breaker
+    pauses again."""
+    user_id, token = _user("administrator")
+    db.stubs.e2.admission = PAUSED
+    db.stubs.e1.sandbox_error = ApiError(409, "Docker does not answer: start Docker Desktop")
+    reply = client.post("/api/admin/resume", headers=bearer(token))
+    assert (reply.status_code, reply.json()) == (409, {"error": "Docker does not answer: start Docker Desktop"})
+    assert _resuming(db) == ["check_sandboxes"]
+    [line] = logged(json_log, "resume_refused")
+    assert (line["level"], line["user_id"], line["error"]) == ("WARNING", user_id,
+                                                               "Docker does not answer: start Docker Desktop")
+    assert logged(json_log, "resumed_by") == []
+
+
+@pytest.mark.parametrize("sandbox_error", [None, ApiError(409, "Docker does not answer")])
+def test_a_resume_when_nothing_is_paused_changes_nothing(client, db, json_log: Path, sandbox_error: ApiError | None):
+    """Catches a click that came late asking Docker, waking the queue or writing a line for nothing."""
+    db.stubs.e1.sandbox_error = sandbox_error
+    reply = client.post("/api/admin/resume", headers=bearer(_user("administrator")[1]))
+    assert (reply.status_code, reply.json()) == (200, {"paused": False})
+    assert _resuming(db) == [] and db.stubs.hub.events == []
+    assert logged(json_log, "resumed_by") == []
+
+
+def test_one_resume_at_a_time_asks_docker(client, db, monkeypatch: pytest.MonkeyPatch):
+    """Catches a click repeated while Docker hangs: each would hold a request thread and a docker process for up to 20 s.
+    After an error the next one asks again."""
+    token = _user("administrator")[1]
+    db.stubs.e2.admission = PAUSED
+    entered, release = threading.Event(), threading.Event()
+
+    def hanging() -> None:
+        entered.set()
+        assert release.wait(30)
+        raise ApiError(409, "Docker does not answer")
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(db.stubs.e1, "check_sandboxes", hanging)
+        first = pool.submit(client.post, "/api/admin/resume", headers=bearer(token))
+        assert entered.wait(10)
+        try:
+            again = client.post("/api/admin/resume", headers=bearer(token))
+        finally:
+            release.set()
+        assert (again.status_code, again.json()) == (503, {"error": "another Resume is still asking Docker: try again in 20 s"})
+        assert again.headers["retry-after"] == "20"
+        assert first.result(30).status_code == 409
+    assert client.post("/api/admin/resume", headers=bearer(token)).status_code == 200
 
 
 def _worker(status: str, silent_s: float) -> tuple[int, int]:

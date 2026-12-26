@@ -26,6 +26,7 @@ from app.config import Config
 from app.e1_execution import supervisor
 from app.e1_execution.files import Files, RunFolder
 from app.e1_execution.launcher import Eof, SubprocessLauncher, ThreadLauncher
+from app.e1_execution.sandbox import SandboxError
 from app.e1_execution.supervisor import Supervisor
 from app.e1_execution.worker import Line
 from app.e2_scheduling import E2Service
@@ -235,8 +236,10 @@ def test_a_stop_that_cannot_be_confirmed_releases_nothing(rig: Rig, clock: FakeC
     clock.advance(rig.config.stop_confirm_timeout_s)
     rig.settle(job)
     assert rig.state(job) == "running" and rig.holds(job) and rig.calls("e3.release") == []
-    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id} in rig.db.stubs.hub.events
-    assert logged(json_log, "stop_not_confirmed")[0]["level"] == "ERROR"
+    [line] = logged(json_log, "stop_not_confirmed")
+    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id,
+            "detail": f"StopNotConfirmed: {line['error']}"} in rig.db.stubs.hub.events
+    assert line["level"] == "ERROR"
 
 
 # ---- before the sandbox runs ----------------------------------------------------------------------------
@@ -267,7 +270,8 @@ def test_a_bug_before_running_ends_the_job_as_the_servers_failure(rig: Rig, monk
     assert rig.reasons(job)[-2:] == [("cancelled", "E1", "the server failed to run the job"),
                                      ("released", "E3", "release committed")]
     assert rig.attempts(job)[0][3] == "crash" and sandboxes(rig, job) == []
-    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id} in rig.db.stubs.hub.events
+    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id,
+            "detail": "RuntimeError: a bug in the running transaction"} in rig.db.stubs.hub.events
     assert logged(json_log, "supervisor_failed")[0]["level"] == "ERROR"
     assert_invariants(settled=True)
 
@@ -341,7 +345,8 @@ def test_a_dropped_connection_in_a_registered_job_ends_in_a_requeue(db: TempDb, 
     rig.settle(job)
     assert rig.state(job) == "running" and rig.holds(job) and sandboxes(rig, job)  # left to E4 as it was
     assert rig.reasons(job)[-1] == ("running", "E1", "sandbox started") and rig.calls("e4.close_worker") == []
-    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id} in db.stubs.hub.events
+    assert {"type": "alert", "kind": "supervisor_failed", "job_id": job.job_id,
+            "detail": "OperationalError: server closed the connection unexpectedly"} in db.stubs.hub.events
     assert [line["job_id"] for line in logged(json_log, "attempt_left_to_e4")] == [job.job_id]
     assert rig.recover(job)  # E4's sweep: no beat came, so the worker is lost
     assert rig.one("SELECT state::text, retry_count FROM jobs WHERE job_id = %s", (job.job_id,)) == ("queued", 1)
@@ -580,6 +585,26 @@ def test_a_supervisor_that_cannot_start_ends_its_attempt_at_dispatch(rig: Rig, m
     assert_invariants(settled=True)
 
 
+@pytest.mark.parametrize(("how", "kind"), [("the database is down", "attempt_left_for_recovery"),
+                                           ("the job was moved", "attempt_end_refused")])
+def test_a_job_whose_supervisor_and_whose_cancel_fail_is_not_called_cancelled(rig: Rig, monkeypatch: pytest.MonkeyPatch,
+                                                                             how: str, kind: str):
+    """The silent failure review, pass 2, finding 6. Catches staff told that a job has to be sent again before it is
+    cancelled: when it cannot be, Recovery runs it again by itself."""
+    def start(self: Supervisor) -> None:
+        raise RuntimeError("can't start new thread")
+
+    def cancel(self: Supervisor, _reason: str, _end_reason: str) -> None:
+        if kind == "attempt_left_for_recovery":
+            raise psycopg.OperationalError(how)
+
+    monkeypatch.setattr(Supervisor, "start", start)
+    monkeypatch.setattr(Supervisor, "_cancel", cancel)
+    job = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    rig.start(job)
+    assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [kind]
+
+
 def test_a_runner_that_cannot_tell_never_confirms_a_stop(rig: Rig, json_log: Path):
     """Whatever a runner raises while listing its sandboxes is no confirmation (invariant 4): stop_not_confirmed,
     alerted, nothing released."""
@@ -587,8 +612,10 @@ def test_a_runner_that_cannot_tell_never_confirms_a_stop(rig: Rig, json_log: Pat
     rig.runner.list_error = OSError("docker did not answer")
     rig.run(job)
     assert rig.state(job) == "running" and rig.holds(job)
-    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id} in rig.db.stubs.hub.events
-    assert "OSError" in logged(json_log, "stop_not_confirmed")[0]["error"]
+    [line] = logged(json_log, "stop_not_confirmed")
+    assert {"type": "alert", "kind": "stop_not_confirmed", "job_id": job.job_id,
+            "detail": f"StopNotConfirmed: {line['error']}"} in rig.db.stubs.hub.events
+    assert "OSError" in line["error"]
 
 
 DYING_CHILD = "import sys\nprint('{\"t\": \"beat\"}', flush=True)\nsys.exit(3)\n"
@@ -648,3 +675,72 @@ def test_a_python_ml_job_on_a_runner_without_ml_ends_before_any_sandbox(rig: Rig
     assert rig.attempts(job) == [(1, None, False, "not_started", None)]
     assert rig.runner.specs == [] and not (rig.payload(job) / "prog.py").exists()
     assert_invariants(settled=True)
+
+
+# ---- the ends that count as the server's fault (C-1c, jobs_failing) -----------------------------------------------------
+
+def test_the_ends_by_the_servers_fault_are_counted_and_a_good_end_starts_again(rig: Rig,
+                                                                              monkeypatch: pytest.MonkeyPatch):
+    """Catches an end of the server's left out of the count: a sandbox that does not start, one that breaks, a bug in the
+    supervisor and a supervisor that has no thread. A job's own bad files count for nothing and end no row; a program that
+    ran is a good end, a memory kill too."""
+    def one(*markers: str) -> tuple[int, int]:
+        rig.run(rig.job("cpu_bound", "prog.c", text("prog.c", *markers)))
+        return rig.e1.faults()
+
+    def broken(self: Supervisor) -> None:
+        raise RuntimeError("test: a bug")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.runner, "start_error", SandboxError("test: Docker does not answer"))
+        assert one("print 1") == (1, 1)
+    assert one("no-such-marker") == (2, 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(Supervisor, "_running_once", broken)
+        assert one("print 1") == (3, 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(Supervisor, "start", broken)
+        rig.start(rig.job("cpu_bound", "prog.c", text("prog.c", "print 1")))
+    assert rig.e1.faults() == (4, 4)
+    missing = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    (rig.payload(missing) / "prog.c").unlink()
+    rig.run(missing)
+    assert rig.e1.faults() == (4, 4) and rig.reasons(missing)[-2][0] == "cancelled"
+    assert one("oom") == (0, 0)
+    assert one("no-such-marker") == (1, 1)
+    assert one("print 1") == (0, 0)
+    assert_invariants(settled=True)
+
+
+def test_a_time_limit_is_a_good_end(rig: Rig, clock: FakeClock):
+    """Catches a class whose programs all loop taken for a server that fails (jobs_failing's closest normal event)."""
+    rig.run(rig.job("cpu_bound", "prog.c", text("prog.c", "no-such-marker")))
+    assert rig.e1.faults() == (1, 1)
+    job = rig.job("code_run", "prog.c", text("prog.c", "sleep 100"), time_limit_s=2)
+    rig.start(job)
+    clock.wait_for_waiters(3)
+    clock.advance(2.0)
+    rig.settle(job)
+    assert rig.attempts(job)[0][3:] == ("timeout", None) and rig.e1.faults() == (0, 0)
+
+
+def test_a_lost_worker_counts_and_the_last_servers_attempts_do_not(db: TempDb, tmp_path: Path, clock: FakeClock):
+    """Catches programs that all die with their worker seen by nobody, and a restart in a full lab that looks like one:
+    the reconciliation stops the attempts that the last server left open before this one has dispatched any, and
+    server_restarted already tells of them."""
+    launcher = lambda runner: Scripted(Line("compiled", ok=True), Eof())  # noqa: E731 (a worker that dies at once)
+    old = Rig(db, tmp_path / "data", clock, launcher=launcher)
+    left = [old.job("cpu_bound", "prog.c", text("prog.c", "print 1")) for _ in range(3)]
+    for job in left:
+        old.run(job)
+    new = Rig(db, tmp_path / "data", clock, launcher=launcher)
+    for job in left:
+        new.e1.stop(job.job_id)
+    assert new.e1.faults() == (0, 0)
+    lost = new.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
+    new.run(lost)
+    assert new.e1.faults() == (0, 0)  # E4 has not found it yet
+    new.e1.stop(lost.job_id)
+    assert new.e1.faults() == (1, 1)
+    new.e1.stop(lost.job_id)  # nothing is open any more
+    assert new.e1.faults() == (1, 1)

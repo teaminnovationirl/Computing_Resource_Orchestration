@@ -78,6 +78,19 @@ def is_upload(scope: Scope) -> bool:
     return scope["method"] == "POST" and scope["path"] == "/api/jobs"
 
 
+class Places(threading.BoundedSemaphore):
+    """A number of places for work in progress, which says how many are free (C-1c's uploads_full)."""
+
+    def __init__(self, most: int) -> None:
+        super().__init__(most)
+        self.most = most
+
+    @property
+    def free(self) -> int:
+        """Read without the semaphore's lock: a look, not a claim. acquire() decides."""
+        return self._value
+
+
 @dataclass(frozen=True)
 class Caps:
     """What one request may upload, decided from its text fields before the first file byte: the source's cap and

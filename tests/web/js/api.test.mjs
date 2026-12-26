@@ -107,6 +107,22 @@ test('status 0 when the server did not answer', async () => {
   assert.equal(token(), 't');
 });
 
+test('a request with a longest wait is status 0 after it, and is broken off', async () => {
+  const env = install({ path: '/system.html', token: 't' });
+  const answers = [];
+  api('/api/queue', { waitS: 30 }).then((done) => answers.push(done));
+  await env.clock.advance(29000);
+  assert.deepEqual(answers, []);
+  const [sent] = env.server.pending('GET /api/queue');
+  assert.equal(sent.init.signal.aborted, false);
+  await env.clock.advance(1000);
+  assert.deepEqual(answers, [{ status: 0, data: null, retryAfterS: null }]);
+  assert.equal(sent.init.signal.aborted, true);
+  env.server.on('GET /api/queue', [200, []]);
+  assert.equal((await api('/api/queue', { waitS: 30 })).status, 200);
+  assert.equal(env.clock.pending, 0);  // no timer stays behind an answer
+});
+
 test('a body that is not JSON gives data null', async () => {
   const env = install({ path: '/playground.html', token: 't' });
   env.server.on('GET /api/me', [502, '<html><body><script>alert(1)</script></body></html>']);

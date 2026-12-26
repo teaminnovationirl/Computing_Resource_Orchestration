@@ -248,8 +248,11 @@ textarea { resize: vertical; }
   .bar-used { transition: none; }
 }
 
-.admission-state { font-size: var(--step-1); font-weight: 600; color: var(--ok); }
+.admission-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.5rem; margin-bottom: 0.75em; }
+.admission-state { margin: 0; font-size: var(--step-1); font-weight: 600; color: var(--ok); overflow-wrap: anywhere; }
 .admission-state.paused { color: var(--wait); }
+.resume { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-width: 0; }
+.resume-said { margin: 0; color: var(--bad); overflow-wrap: anywhere; }
 .policy-form fieldset { margin: 0 0 1rem; padding: 0.5rem 1rem 0.75rem; border: 2px solid var(--line); }
 .policy-form legend { padding: 0 0.4rem; font-weight: 600; }
 .choice { display: flex; align-items: center; gap: 0.6rem; margin: 0.4rem 0; }
@@ -278,10 +281,42 @@ th, td { padding: 0.45rem 1rem 0.45rem 0; text-align: left; white-space: nowrap;
 th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink); }
 .num { text-align: right; }
 
-/* The console: the monitor with its running jobs in full beside the workers, and the queue last, so that its growth
-   moves nothing (one column in the same order under 960 px) */
-.console { grid-template-areas: "capacity" "admission" "running" "workers" "queue"; }
+/* The console: the monitor with its alerts first, its running jobs in full beside the workers, and under them the queue,
+   so that its growth moves only the events, of which there are at most 50 (one column in the same order under 960 px) */
+.console { grid-template-areas: "alerts" "capacity" "admission" "running" "workers" "queue" "events"; }
+.alerts { grid-area: alerts; margin-bottom: 1.5rem; }
 .workers { grid-area: workers; }
+.events { grid-area: events; }
+.events table { width: auto; }
+.late { color: var(--bad); font-weight: 600; }
+
+/* The alerts, a control room's lamp panel: a lamp that is lit while an alert holds and out afterwards, beside the words */
+.alerts-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 1.5rem; }
+.server-check { color: var(--ink-2); }
+.server-check.silent { color: var(--bad); font-weight: 600; }
+.alerts-list { margin: 0 0 1rem; padding: 0; list-style: none; border-top: 2px solid var(--ink); }
+.alerts-list:empty { display: none; }
+.alerts > .quiet { margin-bottom: 0.75rem; }
+.alert {
+  display: grid;
+  grid-template-columns: 1.15rem minmax(0, 1fr);
+  gap: 0.1rem 0.8rem;
+  padding: 0.6rem 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+}
+.alert p { margin: 0; overflow-wrap: anywhere; }
+.heard { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.lamp { forced-color-adjust: none; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; border: 2px solid var(--ink-2); border-radius: 50%; }
+.alert-words { grid-column: 2; }
+.alert.holds { color: var(--ink); }
+.holds .lamp { border: 3px solid var(--ink); background: var(--bad); }
+.holds .alert-when, .holds .alert-what { font-weight: 600; }
+.alert-facts { color: var(--ink-2); }
+@media (min-width: 720px) {
+  .alert { grid-template-columns: 1.15rem 15rem minmax(0, 1fr); gap: 0 0.8rem; }
+  .alert-words { grid-column: 3; max-width: 46rem; }
+}
 .console .policy-form, .console .policy-form fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1.5rem; }
 .console .policy-form .primary { margin-bottom: 1rem; }
 .console th { white-space: normal; vertical-align: bottom; }
@@ -289,7 +324,7 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
 @media (min-width: 960px) {
   .console {
     grid-template-columns: minmax(0, 5fr) minmax(0, 3fr);
-    grid-template-areas: "capacity capacity" "admission admission" "running workers" "queue queue";
+    grid-template-areas: "alerts alerts" "capacity capacity" "admission admission" "running workers" "queue queue" "events events";
     grid-template-rows: none;
   }
 }

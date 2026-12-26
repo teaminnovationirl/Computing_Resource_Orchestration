@@ -16,12 +16,14 @@ from typing import Any
 import pytest
 
 from app.common.clock import FakeClock
+from app.common.db import tx
+from app.common.errors import ApiError
 from app.common.types import AdmissionState, Limits
 from app.config import Config
 from app.e1_execution import supervisor as supervisor_module
 from app.e1_execution.files import Files, RunFolder
 from app.e1_execution.sandbox import SandboxError, SandboxSpec
-from app.e1_execution.supervisor import StartBreaker
+from app.e1_execution.supervisor import ServerFaults, StartBreaker
 from app.e2_scheduling import E2Service
 from tests.e1.rig import Job, Rig, text
 from tests.helpers import TempDb, assert_invariants, logged
@@ -135,7 +137,8 @@ def test_three_start_failures_pause_admission_once_and_a_success_does_not_resume
                                          ("released", "E3", "release committed")]
         assert rig.attempts(job) == [(1, None, False, "crash", None)]
     alerts = [event for event in rig.db.stubs.hub.events if event.get("type") == "alert"]
-    assert alerts == [{"type": "alert", "kind": "sandbox_failing", "job_id": jobs[2].job_id}]
+    assert alerts == [{"type": "alert", "kind": "sandbox_failing", "job_id": jobs[2].job_id,
+                       "detail": "SandboxError: Docker does not answer"}]
     assert [line["level"] for line in logged(json_log, "sandbox_failing")] == ["ERROR"]
     rig.runner.start_error = None
     ok = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
@@ -179,6 +182,22 @@ def test_a_resume_with_a_working_sandbox_is_not_paused_by_failures_from_before_i
     assert_invariants(settled=True)
 
 
+def test_whether_programs_can_start_is_said_in_the_runners_own_words(rig: Rig, monkeypatch: pytest.MonkeyPatch):
+    """D-360: what the server's start asks, for the administrator who resumes. Catches the reason swallowed (the page
+    could only say 'no'), a runner's error that becomes a 500, and Docker asked while a transaction holds locks."""
+    rig.e1.check_sandboxes()  # FakeRunner is always ready
+    with tx("E1"), pytest.raises(RuntimeError, match="open transaction"):
+        rig.e1.check_sandboxes()
+
+    def missing() -> dict[str, Any]:
+        raise SandboxError("the image judge-c:1 is not there: build it")
+
+    monkeypatch.setattr(rig.runner, "check", missing)
+    with pytest.raises(ApiError) as refused:
+        rig.e1.check_sandboxes()
+    assert (refused.value.status, refused.value.error) == (409, "the image judge-c:1 is not there: build it")
+
+
 def test_admission_already_paused_is_not_paused_again(rig: Rig):
     """Paused by an administrator or the health guard: the breaker alerts but leaves the pause and its reason."""
     rig.db.stubs.e2.admission = AdmissionState(True, "host unhealthy", "fcfs", None, None, None)
@@ -205,6 +224,8 @@ def test_a_broken_problem_does_not_pause_admission(rig: Rig, json_log: Path):
     assert "FileNotFoundError" in refused[0]["traceback"]  # the stack reaches staff, not only the error's text
     assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
         "job_files_refused"] * 3
+    assert all(event["detail"].startswith("FileNotFoundError: ") and "02.out" in event["detail"]
+               for event in rig.db.stubs.hub.events if event.get("type") == "alert")
 
 
 def test_a_disk_that_fails_every_job_counts(rig: Rig, monkeypatch: pytest.MonkeyPatch):
@@ -275,7 +296,23 @@ def test_a_pause_that_cannot_be_made_is_alerted_as_such_and_tried_again(rig: Rig
     assert tried == ["sandbox failing", "sandbox failing"]
     assert [event["kind"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
         "admission_pause_failed", "sandbox_failing"]
+    assert [event["detail"] for event in rig.db.stubs.hub.events if event.get("type") == "alert"] == [
+        "SandboxError: Docker does not answer; RuntimeError: E2 does not answer", "SandboxError: Docker does not answer"]
     assert logged(json_log, "admission_pause_failed")[0]["level"] == "ERROR"
+
+
+def test_a_pause_by_a_full_disk_names_the_disk(real_e2: tuple[Rig, E2Service, list[str]],
+                                               monkeypatch: pytest.MonkeyPatch):
+    """C-1c's code review, pass 2, finding 1. Catches staff sent to Docker, which answers, while the disk is full."""
+    rig, e2, _ = real_e2
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(rig.e1._ctx.files, "new_run", full)
+    admit_while_open(rig, e2)
+    [alert] = [event for event in rig.db.stubs.hub.events if event.get("kind") == "sandbox_failing"]
+    assert "No space left on device" in alert["detail"]
 
 
 def test_archives_waiting_for_e1_3b_are_no_start_failures(rig: Rig):
@@ -318,3 +355,39 @@ def test_a_stop_that_cannot_be_confirmed_still_counts(rig: Rig, clock: FakeClock
 def fake_spec(rig: Rig, job: Job) -> SandboxSpec:
     return SandboxSpec(f"job-{job.job_id}-a1", Limits(1000, 256, None, 28), rig.data, rig.data,
                        {"orch.job_id": str(job.job_id)})
+
+
+# ---- ServerFaults: what C-1c's jobs_failing reads ---------------------------------------------------------------------
+
+def test_faults_in_a_row_count_attempts_and_users_and_a_good_end_ends_the_row():
+    """Catches the server's own failures seen only as each student's bad luck (the incident-thinker's first finding), and
+    one student's program that breaks its own sandbox taken for them: the row counts the users too."""
+    faults = ServerFaults()
+    assert faults.in_a_row() == (0, 0)
+    for user in ("a", "b", "c"):
+        faults.ended(user, by_server=True)
+    assert faults.in_a_row() == (3, 3)
+    faults.ended("d", by_server=False)
+    assert faults.in_a_row() == (0, 0)
+    for _ in range(10):
+        faults.ended("a", by_server=True)
+    assert faults.in_a_row() == (10, 1)
+
+
+def test_ends_at_once_are_each_counted_once():
+    """Supervisors end attempts on threads of their own: 8 at once, 100 times. It cannot show a missing lock: CPython 3.13
+    changes threads only at calls and loops, and none falls inside these steps (tried in C-1c, with short_turns too)."""
+    for _ in range(RACES):
+        faults, barrier = ServerFaults(), threading.Barrier(8)
+
+        def end(n: int, faults: ServerFaults = faults, barrier: threading.Barrier = barrier) -> None:
+            barrier.wait(timeout=10)
+            for _ in range(5):
+                faults.ended(f"u{n}", by_server=True)
+
+        threads = [threading.Thread(target=end, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert faults.in_a_row() == (40, 8)

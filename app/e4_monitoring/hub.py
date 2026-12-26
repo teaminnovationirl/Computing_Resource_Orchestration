@@ -2,7 +2,7 @@
 
 A page opens WS /ws/events and sends {"type": "auth", "token"} within AUTH_S. The hub runs the access query every route
 runs (ACCESS.load, in a worker thread) and answers {"type": "hello", "user_id", "role", "topics"}, the topics it gave
-the socket: user:<user_id> (the user's own jobs), staff (alerts) for faculty and administrators, and evaluation:<id>
+the socket: user:<user_id> (the user's own jobs), staff (the alerts) for faculty and administrators, and evaluation:<id>
 for a student with an open sitting. {"type": "subscribe", "topic", "id"} adds system (capacity and admission) or
 monitor:<id> (for the evaluation's faculty and administrators), answered {"type": "subscribed", "topic", "id"} or,
 whatever the reason, the same {"type": "refused", "topic", "id"}. A student in a lab sitting gets only the sitting's
@@ -18,6 +18,12 @@ subscribe answers) wait beside them, at most CONTROL_MAX. One sender task a sock
 topic, numbered at send, so coalescing leaves no gap) and sent_at. A socket whose queue is full is closed
 (hub_slow_client_closed), never waited for. One ticker thread on the Clock closes a socket not authenticated within
 AUTH_S, pings every PING_EVERY_S, closes a socket silent for SILENT_S and re-runs the access query every RECHECK_S.
+
+Alerts (section 20; slice C-1c, D-359) take another way: publish() gives an alert, and an alert_over, to the hub's
+AlertBoard, whether the hub runs or not, so a full inbox loses none. The topic staff carries only the board's whole list,
+{"type": "alerts"}: at most one message every ALERTS_EVERY_S, which replaces the one that still waits in a socket's
+queue, and one to each staff page right after its hello. The tick sends what a burst left, and raises watchdog_silent
+itself when the watchdog has not looked for WATCHDOG_SILENT_S.
 
 Close codes: 4401 no auth in time, a refused token, a logout, a failed re-check (the page goes to the login); 4408 a
 slow or silent socket, and every socket once the inbox overflowed (hub_inbox_full); 4409 the oldest of a user's sockets
@@ -56,8 +62,10 @@ from app.common.db import assert_outside_tx
 from app.common.errors import ApiError
 from app.common.logging import log
 from app.common.types import User
+from app.e4_monitoring.alerts import AlertBoard
 from app.e4_monitoring.auth import (ANYONE, STAFF, TOKEN, USER_ID, Access, Caller, RouteClass, address_key, declare,
                                     owns_evaluation, token_hash)
+from app.e4_monitoring.liveness import failure_key
 
 T = TypeVar("T")
 
@@ -84,6 +92,9 @@ QUERIES_AT_ONCE: Final = 4              # the hub's database queries at once: au
 CLOSE_WAIT_S: Final = 2.0               # a close frame a stuck peer never reads, waited for in real time (SLOT_WAIT_S)
 ENDS_KEPT: Final = 64                   # the last session closes, kept for the auths in flight (D-240)
 LOGGED_TYPES_MAX: Final = 64
+ALERTS_EVERY_S: Final = 1.0
+WATCHDOG_SILENT_S: Final = 15.0         # no look of the watchdog for it (docs/plans/C-1c.md, The checks)
+STALLED_S: Final = 5.0                  # a tick this late: the process stood still, and every age starts again
 
 UNAUTHORIZED: Final = 4401
 SLOW: Final = 4408
@@ -98,13 +109,13 @@ TRY_AGAIN: Final = 1013
 _MAX_ID: Final = 2**63 - 1
 _PING: Final = {"type": "ping"}
 _PING_KEY: Final = ("ping",)
+_ALERTS_KEY: Final = ("alerts",)
 _END_STATES: Final = frozenset({"completed", "failed", "cancelled"})  # a run's end: never replaced by its release
 
 # Section 19: what each audience sees of each event type, never more; a capacity event's resources have their own list
 _JOB: Final = ("type", "job_id", "state", "verdict", "sitting_id", "rejudge_of", "at")
 _RESOURCE: Final = ("resource_id", "kind", "gpu_index", "total", "reserved", "allocated")
 _ADMISSION: Final = ("type", "paused", "reason", "policy", "at")
-_ALERT: Final = ("type", "kind", "job_id", "address", "detail")
 _EVALUATION: Final = ("type", "lab_session_id", "kind", "at")
 
 
@@ -120,7 +131,6 @@ _KINDS: Final[dict[str, _Kind]] = {
     "job_state": _Kind(_JOB, (*_JOB, "user_id", "reason"), True),
     "capacity": _Kind(("type", "resources", "at"), ("type", "resources", "at"), True),
     "admission": _Kind(_ADMISSION, (*_ADMISSION, "in_doubt"), True),
-    "alert": _Kind(_ALERT, _ALERT, False),
     "evaluation": _Kind(_EVALUATION, _EVALUATION, False),
     "monitor": _Kind(_EVALUATION, _EVALUATION, False),
 }
@@ -210,6 +220,18 @@ class Hub:
         self._inflight: set[asyncio.Future[Any]] = set()     # the queries' own tasks, each until its thread returns
         self._ends: deque[Callable[[Caller], bool]] = deque(maxlen=ENDS_KEPT)  # the last session closes' tests
         self._ended = 0                                      # session closes asked (close_token, close_user)
+        # The alerts: the board has its own lock, _alerts_pending is under the inbox lock, the rest is the loop's
+        self.alerts = AlertBoard(clock)
+        self._alerts_pending = False                         # a callback that sends the list is on its way
+        self._alerts_rev = 0                                 # the list that the topic staff got last, and when
+        self._alerts_sent_at: float | None = None
+        self._last_look: Callable[[], float] | None = None   # the watchdog's, set by watch() from any thread
+        self._ticked_at = 0.0
+        self._good_tick_at = 0.0                             # the last tick whose parts all went well
+        self._awake_since = 0.0                              # the start, or the last tick that came STALLED_S late
+        self._silent = False                                 # watchdog_silent holds
+        self._unlogged: tuple[str, float] | None = None      # its line, written one tick after the message left
+        self._tick_failures: dict[str, tuple[str, str]] = {}  # part of the tick -> its last failure
         self._serving = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -222,6 +244,7 @@ class Hub:
             if self._loop is not None or self._stopping.is_set():
                 raise RuntimeError("Hub.start(): a hub starts once")
             self._loop = loop
+        self._ticked_at = self._good_tick_at = self._awake_since = self._clock.monotonic()
         self._ticker = threading.Thread(target=self._tick_loop, name="hub-ticker", daemon=True)
         self._ticker.start()
 
@@ -257,8 +280,12 @@ class Hub:
     def publish(self, event: Mapping[str, Any]) -> None:
         """Message 12: event for the pages, from any thread, outside a transaction (invariant 3). Returns at once: it
         never waits for the event loop or a socket, and E2 calls it under its lock. Dropped while the hub is not
-        running; past INBOX_MAX waiting events dropped, and then every socket closes at the next drain."""
+        running; past INBOX_MAX waiting events dropped, and then every socket closes at the next drain. An alert, or the
+        end of one, goes to the board instead, which keeps it in both cases."""
         assert_outside_tx("Hub.publish")
+        if isinstance(event, Mapping) and event.get("type") in ("alert", "alert_over"):
+            self._raise(event)
+            return
         with self._inbox_lock:
             loop = self._loop
             if loop is None:
@@ -276,6 +303,37 @@ class Hub:
             loop.call_soon_threadsafe(self._drain)  # never blocks: a full wake-up pipe is skipped, the wake still runs
         except RuntimeError:  # the loop closed after a stop: nobody is left to tell
             log.debug("hub_publish_after_stop", engine="E4")
+
+    def _raise(self, event: Mapping[str, Any]) -> None:
+        """An alert or its end to the board, and one callback a burst to the loop, which sends the list."""
+        if not self.alerts.add(event):
+            return
+        with self._inbox_lock:
+            if self._loop is None or self._alerts_pending:
+                return
+            self._alerts_pending = True
+        self._post(self._alerts_changed)
+
+    def _alerts_changed(self) -> None:
+        with self._inbox_lock:
+            self._alerts_pending = False  # before the list is read: a later change posts again
+        if self._loop is not None:
+            self._show_alerts(self._clock.monotonic())
+
+    def _show_alerts(self, now: float) -> None:
+        """On the loop: the list to the topic staff when it changed, at most every ALERTS_EVERY_S; the tick sends what
+        came sooner."""
+        if self.alerts.rev == self._alerts_rev:
+            return
+        if self._alerts_sent_at is not None and now - self._alerts_sent_at < ALERTS_EVERY_S:
+            return
+        listed = self.alerts.snapshot()
+        self._alerts_rev, self._alerts_sent_at = listed["rev"], now
+        subscribers = self._subscribers.get("staff")
+        if subscribers:
+            body = _dumps(listed)
+            for sock in list(subscribers):
+                self._enqueue(sock, "staff", body, _ALERTS_KEY, None)
 
     def _drain(self) -> None:
         """On the loop: up to DRAIN_BATCH events routed, then the loop's other work before the next batch. After an
@@ -630,7 +688,7 @@ class Hub:
     def _admit(self, sock: _Socket, caller: Caller, user: User) -> None:
         """An authenticated socket: its address's count released, the user's oldest socket closed 4409 when this is a
         fourth (that page waits for its user to come back to it, D-238), its topics given and the hello queued before
-        any event."""
+        any event; for staff the list of alerts right after it."""
         self._release(sock)
         sock.caller, sock.user = caller, user
         sock.heard_at = sock.pinged_at = sock.checked_at = self._clock.monotonic()
@@ -648,6 +706,8 @@ class Hub:
         for topic in topics:
             self._join(sock, topic)
         self._control(sock, {"type": "hello", "user_id": user.user_id, "role": user.role, "topics": topics})
+        if user.role in STAFF:
+            self._enqueue(sock, "staff", _dumps(self.alerts.snapshot()), _ALERTS_KEY, None)
 
     def _join(self, sock: _Socket, topic: str) -> None:
         sock.topics[topic] = 0
@@ -766,10 +826,49 @@ class Hub:
         self._tick_pending = False
         if self._loop is None:
             return
-        try:
-            self._timers(self._clock.monotonic())
-        except Exception:  # noqa: BLE001 (logged; the next tick runs)
-            log.exception("hub_tick_failed", engine="E4")
+        now = self._clock.monotonic()
+        if now - self._ticked_at >= STALLED_S:
+            self._awake_since = now
+        self._ticked_at = now
+        parts = (("watchdog", self._check_watchdog), ("alerts", self._show_alerts), ("timers", self._timers))
+        for part, run in parts:  # the alerts first: a broken timer never keeps them back
+            try:
+                run(now)
+            except Exception as exc:  # noqa: BLE001 (logged when its failure starts or changes; the next tick runs)
+                failure = failure_key(exc)
+                if self._tick_failures.get(part) != failure:
+                    self._tick_failures[part] = failure
+                    log.exception("hub_tick_failed", engine="E4", part=part)
+            else:
+                self._tick_failures.pop(part, None)
+        if not self._tick_failures:
+            self._good_tick_at = now
+
+    def _check_watchdog(self, now: float) -> None:
+        """Who watches the watchdog (docs/plans/C-1c.md, question a): watchdog_silent holds while it has not looked for
+        WATCHDOG_SILENT_S, counted anew from a tick that came late, since after a sleep both threads wake up in any
+        order. Its line is written one tick after the message left: a log that blocks must not keep it back."""
+        unlogged, self._unlogged = self._unlogged, None
+        if unlogged is not None:
+            event, age = unlogged
+            write = log.error if event == "watchdog_silent" else log.info
+            write(event, engine="E4", age_s=round(age, 1))
+        last_look = self._last_look
+        if last_look is None:
+            return
+        looked_at = last_look()
+        counted_from = looked_at if self._silent else max(looked_at, self._awake_since)  # only a look ends it
+        silent = now - counted_from >= WATCHDOG_SILENT_S
+        if silent == self._silent:
+            return
+        self._silent = silent
+        if silent:
+            self.alerts.add({"type": "alert", "kind": "watchdog_silent",
+                             "detail": f"the last look ended {now - looked_at:.0f} s ago"})
+            self._unlogged = ("watchdog_silent", now - looked_at)
+        else:
+            self.alerts.add({"type": "alert_over", "kind": "watchdog_silent"})
+            self._unlogged = ("watchdog_looks_again", now - looked_at)
 
     def _timers(self, now: float) -> None:
         for sock in list(self._sockets):
@@ -810,6 +909,23 @@ class Hub:
         if fresh is None or fresh.user != caller.user or fresh.scope != caller.scope:
             log.info("hub_recheck_closed", engine="E4", user_id=caller.user.user_id, address=sock.address)
             self._close(sock, UNAUTHORIZED)
+
+    # --- the watchdog: from any thread -----------------------------------------------------------------------------------
+
+    def watch(self, last_look: Callable[[], float] | None) -> None:
+        """When the watchdog's last look ended, on the hub's clock; None once it is told to stop, so that a slow stop
+        raises nothing."""
+        self._last_look = last_look
+
+    def watchdog_age(self) -> float | None:
+        """Seconds since the watchdog's last look ended; None while none runs."""
+        last_look = self._last_look
+        return None if last_look is None else max(0.0, self._clock.monotonic() - last_look())
+
+    def last_tick(self) -> float:
+        """When the hub last ticked with every part of it done, the start before the first: a hub that ticks and no longer
+        checks its pages is silent too (C-1c)."""
+        return self._good_tick_at
 
     def users(self) -> dict[str, int]:
         """The authenticated sockets of each user; read on the loop."""
@@ -858,8 +974,6 @@ def _topic(name: str, event: Mapping[str, Any]) -> str | None:
         return f"user:{user_id}" if isinstance(user_id, str) else None
     if name in ("capacity", "admission"):
         return "system"
-    if name == "alert":
-        return "staff"
     ident = event.get("lab_session_id")
     return f"{name}:{ident}" if type(ident) is int else None
 

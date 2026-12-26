@@ -12,7 +12,8 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Final, Literal, TypeVar
+from functools import partial
+from typing import Any, Final, Literal, NamedTuple, TypeVar
 
 import psycopg
 from psycopg import sql
@@ -30,9 +31,48 @@ ROLE: Final[dict[str, str]] = {"E1": "e1_role", "E2": "e2_role", "E3": "e3_role"
 RETRYABLE: Final = frozenset({"40P01", "40001"})  # deadlock, serialization failure
 MAX_TRIES: Final = 3  # CLAUDE.md and plan 5.1: 3 tries in all (D-55)
 CONNECT_TIMEOUT_S: Final = 10  # D-45
+# A database that answers reads and refuses writes (C-1c): its disk full, an I/O error, read only, files damaged.
+WRITES_REFUSED: Final = frozenset({"53100", "58030", "25006", "XX001", "XX002"})
 
 _local = threading.local()
 _pool: ConnectionPool[psycopg.Connection[TupleRow]] | None = None
+
+
+class Troubles(NamedTuple):
+    """What db.py counted since the process began, for the watchdog, which raises the alerts (C-1c): the hooks that failed
+    after a COMMIT with the last one's name, and the statements and COMMITs that WRITES_REFUSED answered with the last
+    code. db.py itself publishes nothing: an alert sent from here would meet the hub that has just failed a hook."""
+    failed_hooks: int
+    last_hook: str
+    refused_writes: int
+    sqlstate: str
+
+
+_troubles = Troubles(0, "", 0, "")
+_troubles_lock = threading.Lock()  # a leaf: held for one addition
+
+
+def troubles() -> Troubles:
+    return _troubles
+
+
+def _count_hook(fn: Callable[[], object]) -> None:
+    """The name is the function's own: the text of a partial holds its arguments, an event with a user_id among them."""
+    global _troubles
+    named: object = fn
+    while isinstance(named, partial):
+        named = named.func
+    name: str = getattr(named, "__qualname__", type(named).__qualname__)
+    with _troubles_lock:
+        _troubles = _troubles._replace(failed_hooks=_troubles.failed_hooks + 1, last_hook=name)
+
+
+def _count_refusal(exc: psycopg.Error) -> None:
+    global _troubles
+    if exc.sqlstate is None or exc.sqlstate not in WRITES_REFUSED:
+        return
+    with _troubles_lock:
+        _troubles = _troubles._replace(refused_writes=_troubles.refused_writes + 1, sqlstate=exc.sqlstate)
 
 
 def _open_flag() -> list[bool]:
@@ -60,6 +100,7 @@ class Tx:
             return self.cur.execute(query, params)
         except psycopg.Error as exc:
             self.failed = exc
+            _count_refusal(exc)
             raise
 
     def fetchone(self) -> TupleRow | None:
@@ -167,7 +208,11 @@ def tx(engine: Engine, *, pool: ConnectionPool[psycopg.Connection[TupleRow]] | N
                 t = Tx(cur)
                 yield t
             _refuse_unless_open(conn, engine, t)
-            conn.commit()
+            try:
+                conn.commit()
+            except psycopg.Error as exc:  # counted and re-raised
+                _count_refusal(exc)
+                raise
             hooks = t.hooks
     finally:
         flag[0] = False
@@ -178,6 +223,7 @@ def tx(engine: Engine, *, pool: ConnectionPool[psycopg.Connection[TupleRow]] | N
             fn()
         except Exception:  # noqa: BLE001 (D-47: a failing hook is logged and the next one still runs)
             log.exception("after_commit_failed", engine=engine, hook=getattr(fn, "__qualname__", repr(fn)))
+            _count_hook(fn)
 
 
 def _refuse_unless_open(conn: psycopg.Connection[TupleRow], engine: Engine, t: Tx) -> None:

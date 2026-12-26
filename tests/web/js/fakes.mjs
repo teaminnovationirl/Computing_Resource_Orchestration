@@ -1,7 +1,7 @@
 // The browser the pages' modules see under Node (D-303): a small DOM with focus and visibility, a scripted fetch, a
 // WebSocket with a server side, sessionStorage and localStorage, location, timers, random and the files a page saves.
 // install() puts a fresh set on globalThis and on api.js's runtime for one test; nothing is shared between tests. As in
-// a browser, an element taken out of the page, moved in it or disabled loses the focus.
+// a browser, an element taken out of the page, moved in it, hidden or disabled loses the focus.
 import { keepToken, runtime } from '../../../web/js/api.js';
 
 export const HOST = '127.0.0.1:8000';
@@ -176,7 +176,7 @@ export class FakeElement extends FakeNode {
     this.dataset = {};
     this.id = '';
     this.className = '';
-    this.hidden = false;
+    this.unseen = false;
     this.off = false;
     this.value = '';
     this.checked = false;
@@ -189,6 +189,16 @@ export class FakeElement extends FakeNode {
   set disabled(value) {
     this.off = Boolean(value);
     if (this.off && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
+
+  get hidden() {
+    return this.unseen;
+  }
+
+  set hidden(value) {
+    this.unseen = Boolean(value);
+    const { activeElement } = this.ownerDocument;
+    if (this.unseen && activeElement !== null && this.contains(activeElement)) this.ownerDocument.activeElement = null;
   }
 
   get children() {
@@ -460,6 +470,11 @@ export class FakeServer {
     this.fetch = (url, init = {}) => new Promise((resolve, reject) => {
       const sent = new Sent(url, init, resolve, reject);
       this.requests.push(sent);
+      init.signal?.addEventListener('abort', () => {  // the page broke it off: nothing to answer any more
+        if (sent.answered) return;
+        sent.answered = true;
+        reject(init.signal.reason);
+      });
       const route = this.routes.get(`${sent.method} ${sent.path}`);
       const reply = typeof route === 'function' ? route(sent) : route;
       if (reply === 'fail') queueMicrotask(() => sent.fail());
@@ -549,6 +564,8 @@ export const flush = async () => {
   for (let i = 0; i < 3; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
+const STEADY_FROM = 777_000;  // the steady clock counts from a time of its own: only differences mean anything
+
 export class FakeClock {
   constructor() {
     this.t = 0;
@@ -559,7 +576,9 @@ export class FakeClock {
     this.setInterval = (fn, ms = 0) => this.#add(fn, ms, Math.max(1, ms));
     this.clearTimeout = (id) => this.timers.delete(id);
     this.clearInterval = (id) => this.timers.delete(id);
-    this.now = () => this.t;
+    this.step = 0;  // how far somebody has set this computer's clock since the page opened; the steady one never moves
+    this.now = () => this.t + this.step;
+    this.steady = () => this.t + STEADY_FROM;
   }
 
   #add(fn, ms, every) {
@@ -625,7 +644,7 @@ export function install({ path = '/', protocol = 'http:', token = null, random =
   URL.revokeObjectURL = (url) => document.files.delete(url);
   Object.assign(runtime, {
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval,
-    clearInterval: clock.clearInterval, now: clock.now, random: () => dice(),
+    clearInterval: clock.clearInterval, now: clock.now, steady: clock.steady, random: () => dice(),
   });
   if (token !== null) keepToken(token);
   return {

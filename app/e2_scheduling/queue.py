@@ -9,7 +9,8 @@ map's) and are skipped when reached, or dropped by a compaction once more than 6
 one outnumber the live jobs. Every push draws a new version, so the stale items of a requeued job never
 count as live, and tuples are decided by the version before a QueueEntry would be compared.
 
-Every method holds E2's lock (the RLock of E2Service, D-104), and none calls the database or an engine.
+Every method holds E2's lock (the RLock of E2Service, D-104), and none calls the database or an engine. count alone is
+read without it.
 """
 from __future__ import annotations
 
@@ -56,6 +57,12 @@ class JobQueue:
     def __len__(self) -> int:
         with self._lock:
             return len(self._map)
+
+    @property
+    def count(self) -> int:
+        """How many jobs are queued, read without E2's lock: for the watchdog, which must answer while a stalled cycle
+        holds it (C-1c). len() waits for the lock, for whoever decides by the count."""
+        return len(self._map)
 
     def __contains__(self, job_id: int) -> bool:
         with self._lock:

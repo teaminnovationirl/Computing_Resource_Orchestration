@@ -1,13 +1,17 @@
 """The lifespan on the real server (plan 12.1, slice C-1b): each refusal, the startup's order with the port closed until
 it ends, a failed step undone in reverse, and the stop's order. A refused start ends uvicorn without binding (exit code 3
-when run as main()); every refusal leaves no pool, no lock and no thread behind."""
+when run as main()); every refusal leaves no pool, no lock and no thread behind. Then the instance lock, which survives
+its connection, and the watchdog on the real server (C-1c)."""
 from __future__ import annotations
 
 import dataclasses
 import socket
 import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +20,7 @@ import pytest
 from psycopg import sql
 
 import app.main as main_module
+import app.watchdog as watchdog_module
 from app.common import db as db_module
 from app.common.clock import Clock
 from app.config import Config
@@ -26,18 +31,21 @@ from app.e2_scheduling.service import E2Service
 from app.e4_monitoring import recovery as recovery_module
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.liveness import LivenessSweep
-from app.main import INSTANCE_LOCK_KEY
-from tests.helpers import logged
-from tests.system.support import (SLEEP_C, STUDENT, STUDENT_PASSWORD, Served, StartFailed, SysDb, finished, login,
-                                  pool_on, settled_invariants, state_of, submit, submitted, wait_for)
+from app.main import INSTANCE_LOCK_KEY, InstanceLock
+from app.watchdog import Watchdog
+from tests.helpers import logged, reset_logging
+from tests.system.support import (ADMIN, ADMIN_PASSWORD, SLEEP_C, STUDENT, STUDENT_PASSWORD, Relay, Served, StartFailed,
+                                  SysDb, bearer, finished, login, pool_on, settled_invariants, state_of, submit,
+                                  submitted, wait_for)
 
 pytestmark = pytest.mark.system
 SECRET = "s3cretPw"  # noqa: S105 (the password of a URL that must never be printed)
 STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool", "schema", "instance_lock", "runner", "liveness",
-           "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops"]
+           "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops", "watchdog"]
 # On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
 STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
-STOPPED = ["admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool", "data_dir_lock"]
+STOPPED = ["watchdog", "admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
+           "data_dir_lock"]
 
 Serve = Callable[..., Served]
 
@@ -46,14 +54,16 @@ def server_log(data_dir: Path) -> Path:
     return data_dir / "logs" / "server.log"
 
 
-def lock_free(url: str) -> bool:
-    """The instance lock can be taken (and is let go again at once)."""
-    with psycopg.connect(url, autocommit=True) as conn:
-        row = conn.execute("SELECT pg_try_advisory_lock(%s)", (INSTANCE_LOCK_KEY,)).fetchone()
-        taken = row is not None and bool(row[0])
-        if taken:
-            conn.execute("SELECT pg_advisory_unlock(%s)", (INSTANCE_LOCK_KEY,))
-    return taken
+def lock_free(url: str, within_s: int = 5) -> bool:
+    """The instance lock can be taken (and is let go again at once). PostgreSQL lets a closed connection's lock go a few
+    ms after the close, so the wait is for the lock itself, in the database; a lock that is still held fails it."""
+    with psycopg.connect(url, autocommit=True, options=f"-c lock_timeout={within_s}s") as conn:
+        try:
+            conn.execute("SELECT pg_advisory_lock(%s)", (INSTANCE_LOCK_KEY,))
+        except psycopg.errors.LockNotAvailable:
+            return False
+        conn.execute("SELECT pg_advisory_unlock(%s)", (INSTANCE_LOCK_KEY,))
+    return True
 
 
 def free_port() -> int:
@@ -100,6 +110,7 @@ def test_a_database_url_that_does_not_parse_is_never_printed(serve: Serve, sysdb
         serve(bad)
     [refused] = logged(server_log(data_dir), "database_url_invalid")
     assert (refused["step"], refused["reason"]) == ("pool", "DATABASE_URL does not parse")
+    reset_logging()  # the window has a writer of its own (C-1c): closing it waits for the lines
     printed = capsys.readouterr()
     assert SECRET not in server_log(data_dir).read_text(encoding="utf-8") + printed.out + printed.err + caplog.text
     assert undone(data_dir) == ["data_dir_lock"]
@@ -155,8 +166,9 @@ def test_a_second_instance_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path
     [refused] = logged(server_log(data_dir), "instance_locked")
     assert (refused["level"], refused["step"]) == ("ERROR", "instance_lock")
     assert undone(data_dir) == ["pool", "data_dir_lock"]
+    assert lock_free(sysdb.app_url)
     served = serve()  # the other server gone, this one starts
-    assert not lock_free(sysdb.app_url)
+    assert not lock_free(sysdb.app_url, within_s=1)
     served.stop()
     assert lock_free(sysdb.app_url)
     settled_invariants(sysdb.app_url)
@@ -276,7 +288,7 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     monkeypatch.setattr(main_module, "reconcile", held_reconcile)
     for name, owner, attribute in (("hub", Hub, "start"), ("sandboxes", E1Service, "remove_leftovers"),
                                    ("rebuild", E2Service, "rebuild"), ("admission", AdmissionLoop, "start"),
-                                   ("sweep", LivenessSweep, "start")):
+                                   ("sweep", LivenessSweep, "start"), ("watchdog", Watchdog, "start")):
         monkeypatch.setattr(owner, attribute, record(name, getattr(owner, attribute)))
     port = free_port()
     served = serve(start=False, port=port)
@@ -288,7 +300,7 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     wait_for(lambda: served.server.started, 60, "the end of the startup")
     socket.create_connection(("127.0.0.1", port), timeout=10).close()
     assert calls == ["pool", "schema", "instance_lock", "liveness_pool", "install", "hub", "reconcile", "sandboxes",
-                     "rebuild", "admission", "sweep"]
+                     "rebuild", "admission", "sweep", "watchdog"]
     [started] = logged(server_log(data_dir), "server_started")
     assert list(started["steps"]) == STARTED
     unchecked = logged(server_log(data_dir), "data_dir_owner_unchecked")
@@ -340,4 +352,244 @@ def test_the_stop_order(serve: Serve, sysdb: SysDb, data_dir: Path):
     again = serve()
     wait_for(lambda: finished(job_id), 60, "the job's end after the restart")
     again.stop()
+    settled_invariants(sysdb.app_url)
+
+
+# --- the instance lock and its connection (C-1c, D-363) ------------------------------------------------------------------
+
+HOLDERS = """SELECT l.pid FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+             WHERE l.locktype = 'advisory' AND l.granted AND d.datname = current_database()"""
+
+
+@pytest.fixture
+def owner(sysdb: SysDb) -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
+    """A connection of the database's owner, beside the server's."""
+    with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
+        yield conn
+
+
+@pytest.fixture
+def relay(sysdb: SysDb) -> Iterator[Relay]:
+    made = Relay(sysdb.app_url)
+    yield made
+    made.close()
+
+
+def holders(owner: psycopg.Connection[tuple[Any, ...]]) -> list[int]:
+    return [pid for (pid,) in owner.execute(HOLDERS).fetchall()]
+
+
+@pytest.mark.parametrize("how", ["ended", "silent"])
+def test_a_lock_whose_connection_is_gone_is_taken_again(relay: Relay, sysdb: SysDb, json_log: Path, how: str,
+                                                        owner: psycopg.Connection[tuple[Any, ...]],
+                                                        monkeypatch: pytest.MonkeyPatch):
+    """Catches the alert 'another server uses the database' for this server's own old connection: the database started
+    again, or the network went silent, where the database keeps the old connection and the lock with it."""
+    monkeypatch.setattr(main_module, "LOCK_ANSWER_S", 1.0)
+    lock = InstanceLock(relay.url)
+    try:
+        assert abs((lock.check() - datetime.now(UTC)).total_seconds()) < 60
+        [before] = holders(owner)
+        if how == "ended":
+            owner.execute("SELECT pg_terminate_backend(%s, 5000)", (before,))
+        else:
+            relay.mute()
+        assert abs((lock.check() - datetime.now(UTC)).total_seconds()) < 60
+        [after] = holders(owner)
+        assert after != before and not lock.lost
+        [line] = logged(json_log, "instance_lock_retaken")
+        assert (line["level"], line["ended_old"]) == ("WARNING", how == "silent")
+        lock.check()
+        assert holders(owner) == [after]
+    finally:
+        lock.close()
+    assert lock_free(sysdb.app_url)
+
+
+def test_a_lock_that_another_server_took_is_lost_until_that_one_ends(sysdb: SysDb, json_log: Path,
+                                                                     owner: psycopg.Connection[tuple[Any, ...]]):
+    """Catches a second server on the database unseen, one that this server throws out, and an alert that never ends."""
+    lock = InstanceLock(sysdb.app_url)
+    try:
+        owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
+        with psycopg.connect(sysdb.app_url, autocommit=True) as other:
+            other.execute("SELECT pg_advisory_lock(%s)", (INSTANCE_LOCK_KEY,))
+            for _ in range(2):
+                lock.check()  # the database answers all the same
+                assert lock.lost and holders(owner) == [other.info.backend_pid]
+        assert lock_free(sysdb.app_url)
+        lock.check()
+        assert not lock.lost and len(holders(owner)) == 1
+        assert len(logged(json_log, "instance_lock_retaken")) == 1
+    finally:
+        lock.close()
+    assert lock_free(sysdb.app_url)
+
+
+def test_a_connection_that_only_has_the_old_ones_number_is_left_alone(sysdb: SysDb,
+                                                                      owner: psycopg.Connection[tuple[Any, ...]]):
+    """Amendment 4: in Docker the database starts again at low process numbers, so the old connection's may be another
+    program's by then."""
+    lock = InstanceLock(sysdb.app_url)
+    try:
+        with psycopg.connect(sysdb.app_url, autocommit=True) as other:
+            owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
+            assert lock._holder is not None
+            lock._holder = (str(other.info.backend_pid).encode(), lock._holder[1])
+            lock.check()
+            assert not lock.lost and other.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        lock.close()
+    assert lock_free(sysdb.app_url)
+
+
+def test_a_database_that_is_down_is_an_error_and_the_lock_is_taken_once_it_is_back(
+        sysdb: SysDb, owner: psycopg.Connection[tuple[Any, ...]], monkeypatch: pytest.MonkeyPatch):
+    """Catches a retake tried only once, and one that says all is well while nobody answers."""
+    lock = InstanceLock(sysdb.app_url)
+    try:
+        owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
+        with monkeypatch.context() as patch:
+            patch.setattr(main_module.psycopg, "connect", _refused)
+            for _ in range(2):
+                with pytest.raises(psycopg.OperationalError):
+                    lock.check()
+            assert not lock.lost
+        lock.check()
+        assert not lock.lost and len(holders(owner)) == 1
+    finally:
+        lock.close()
+
+
+def test_a_retake_that_breaks_halfway_does_not_pass_for_the_lock(sysdb: SysDb,
+                                                                 owner: psycopg.Connection[tuple[Any, ...]],
+                                                                 monkeypatch: pytest.MonkeyPatch):
+    """Catches the new connection kept after an error that is not the database's: it answers, so every later check would
+    say that all is well while nobody holds the lock."""
+    lock = InstanceLock(sysdb.app_url)
+    try:
+        owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
+        with monkeypatch.context() as patch:
+            patch.setattr(lock, "_take", _broken)
+            with pytest.raises(ValueError, match="test: no row"):
+                lock.check()
+        lock.check()
+        assert not lock.lost and len(holders(owner)) == 1
+    finally:
+        lock.close()
+
+
+def _broken(*_args: Any) -> None:
+    raise ValueError("test: no row")
+
+
+def _refused(*_args: Any, **_kwargs: Any) -> Any:
+    raise psycopg.OperationalError("test: connection refused")
+
+
+@pytest.mark.parametrize("when", ["connecting", "taken", "answered"])
+def test_a_stop_while_the_lock_is_taken_again_leaves_nothing_held(sysdb: SysDb, json_log: Path, when: str,
+                                                                  owner: psycopg.Connection[tuple[Any, ...]],
+                                                                  monkeypatch: pytest.MonkeyPatch):
+    """Catches a close() that finds no connection and goes, after which the check under way takes the lock: the next
+    start would be refused."""
+    lock = InstanceLock(sysdb.app_url)
+    owner.execute("SELECT pg_terminate_backend(pid, 5000) FROM unnest(%s::int[]) AS pid", (holders(owner),))
+    entered, release = threading.Event(), threading.Event()
+    owned, attribute = {"connecting": (main_module.psycopg, "connect"), "taken": (lock, "_take"),
+                        "answered": (lock, "_time")}[when]
+    real = getattr(owned, attribute)
+
+    def held(*args: Any, **kwargs: Any) -> Any:
+        made = real(*args, **kwargs)
+        entered.set()
+        assert release.wait(30)
+        return made
+
+    monkeypatch.setattr(owned, attribute, held)
+    monkeypatch.setattr(main_module, "LOCK_CLOSE_S", 0.2)
+    with ThreadPoolExecutor(1) as pool:
+        checking = pool.submit(lock.check)
+        assert entered.wait(30)
+        assert lock.close() is False
+        assert len(logged(json_log, "instance_lock_stop_late")) == 1
+        release.set()
+        checking.exception(30)
+    monkeypatch.undo()
+    assert lock_free(sysdb.app_url) and holders(owner) == []
+    with pytest.raises(RuntimeError):
+        lock.check()
+
+
+# --- the watchdog on the real server (C-1c) --------------------------------------------------------------------------------
+
+def test_a_watchdog_that_cannot_start_undoes_the_start(serve: Serve, sysdb: SysDb, data_dir: Path,
+                                                       monkeypatch: pytest.MonkeyPatch):
+    """It starts last, so its failure undoes everything, and the hub does not say that it is silent."""
+    def refuse(self: Watchdog) -> None:
+        raise RuntimeError("the watchdog cannot start")
+
+    monkeypatch.setattr(Watchdog, "start", refuse)
+    served = serve(start=False)
+    with pytest.raises(StartFailed):
+        served.start()
+    [failed] = logged(server_log(data_dir), "start_failed")
+    assert failed["step"] == "watchdog"
+    assert undone(data_dir) == STOPPED
+    assert served.running.hub.watchdog_age() is None
+    assert lock_free(sysdb.app_url) and db_module._pool is None
+    settled_invariants(sysdb.app_url)
+
+
+def test_the_watchdog_finds_nothing_on_a_server_that_works(serve: Serve, sysdb: SysDb, data_dir: Path):
+    """Catches a check that raises on the real parts, or that finds something on a server where all is well."""
+    served = serve()
+    dog = served.running.watchdog
+    assert dog is not None
+    started = dog.last_look()
+    with served.client() as client:
+        token = login(client, STUDENT, STUDENT_PASSWORD)
+        job_id = submitted(submit(client, token, "code_run", "sleep.c", SLEEP_C))
+        wait_for(lambda: finished(job_id), 60, "the job's end")
+        wait_for(lambda: dog.last_look() >= started + 5, 30, "five looks")
+        status = client.get("/api/admin/status", headers=bearer(login(client, ADMIN, ADMIN_PASSWORD))).json()
+    # the start's own word about the seed's open sessions, and nothing else
+    assert {entry["kind"] for entry in status["alerts"]["alerts"]} == {"restart_during_evaluation"}
+    assert status["watchdog_s"] < 3
+    served.stop()
+    log = server_log(data_dir)
+    for event in ("watchdog_alert", "watchdog_check_failed", "watchdog_probe_failed", "watchdog_stop_late", "alert_failed",
+                  "instance_lock_retaken"):
+        assert logged(log, event) == []
+    settled_invariants(sysdb.app_url)
+
+
+def test_the_watchdog_goes_on_looking_while_e2s_lock_is_held(serve: Serve, sysdb: SysDb, data_dir: Path,
+                                                             monkeypatch: pytest.MonkeyPatch):
+    """Catches a watchdog that takes the lock whose holder it should report, and one that counts another limiter than the
+    one the requests wait for: 45 requests want the lock, so all 40 request threads are busy."""
+    monkeypatch.setattr(watchdog_module, "REQUESTS_WAITING_S", 3.0)
+    served = serve()
+    dog = served.running.watchdog
+    assert dog is not None
+    with served.client() as client:
+        admin = bearer(login(client, ADMIN, ADMIN_PASSWORD))
+        looks: set[float] = set()
+        with ThreadPoolExecutor(45) as pool:
+            with served.running.e2.lock:
+                asked = [pool.submit(client.put, "/api/admin/policy", json={"policy": "fcfs"}, headers=admin)
+                         for _ in range(45)]
+                until = time.monotonic() + 10
+                pause = threading.Event()
+                while time.monotonic() < until:
+                    looks.add(dog.last_look())
+                    pause.wait(0.05)
+            assert {one.result(30).status_code for one in asked} == {200}
+        assert len(looks) >= 9
+        shown = client.get("/api/admin/status", headers=admin).json()["alerts"]["alerts"]
+    kinds = {entry["kind"] for entry in shown} - {"restart_during_evaluation"}  # the seed's open sessions
+    # what waited is not told yet: a wait counts from 12 s after the start on (_recent_counts())
+    assert kinds == {"e2_lock_held", "requests_waiting"}
+    served.stop()
+    assert logged(server_log(data_dir), "watchdog_check_failed") == []
     settled_invariants(sysdb.app_url)

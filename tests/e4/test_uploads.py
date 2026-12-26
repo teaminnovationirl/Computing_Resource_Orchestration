@@ -228,8 +228,9 @@ def test_past_uploads_max_bodies_being_read_a_post_is_503_before_any_byte(app, d
     """Catches slow uploads holding every request thread (code review of E4-3): past UPLOADS_MAX bodies being read
     at once, a POST answers 503 with Retry-After before it reads a byte."""
     state = api.state_of(app)
+    assert state.uploads.free == api.UPLOADS_MAX
     held = [state.uploads.acquire(blocking=False) for _ in range(api.UPLOADS_MAX)]
-    assert all(held)
+    assert all(held) and state.uploads.free == 0
     try:
         busy = _post(app, student[1], [("workload_type", "code_run")], [("source", "a.py", SOURCE)])
     finally:
@@ -238,7 +239,7 @@ def test_past_uploads_max_bodies_being_read_a_post_is_503_before_any_byte(app, d
     assert (busy.status, busy.pulled, busy.headers["retry-after"]) == (503, 0, "1")
     db.stubs.e2.submit_results = [SubmitResult(1042, "queued", 3)]
     assert _post(app, student[1], [("workload_type", "code_run")], [("source", "a.py", SOURCE)]).status == 201
-    assert _spool_files(data_dir) == []
+    assert _spool_files(data_dir) == [] and state.uploads.free == api.UPLOADS_MAX
 
 
 class _Counting:

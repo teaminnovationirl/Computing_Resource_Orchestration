@@ -36,29 +36,31 @@ All on main, in merge order, each with its merge commit.
 - E1-3a (e7ee4be): DockerRunner and the judge image, real code in real containers.
 - Review pages (e708650): login, the playground and the system monitor in the browser, the demo burst.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
-- C-1a (built on slice/C-1a, waiting for the owner's merge): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
+- C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
+- C-1c (ready to merge, not yet on main): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
 
 ## Code map
 
 app/
-- `main.py`: create_app(), the lifespan's startup steps and bounded stop, web/ served, main().
+- `main.py`: create_app(), the lifespan's startup steps and bounded stop, the instance lock, the watchdog's parts and probes, web/ served, main().
+- `watchdog.py`: one look a second over memory, two probes (disk, database), a method a check; raises alerts and their ends through the hub.
 - `edge.py`: uvicorn_config(), the one way to build uvicorn; the bounds on every connection; Windows' accept loop.
 - `connections.py`: the edge's numbers, and its registry: who gets a place, whose is taken, how many bytes wait.
 - `config.py`: Config, 42 settings from environment variables (.env.example).
 - `__init__.py` of E2 exports E2Service, of E3 snapshot, allocate and release; E1's imports nothing, for the worker; E4 has none.
 
 app/common/
-- `db.py`: the pool, tx(), Tx.savepoint(), after-commit hooks, retrying().
+- `db.py`: the pool, tx(), Tx.savepoint(), after-commit hooks, retrying(); counts failed hooks and refused writes.
 - `clock.py`: Clock, RealClock, FakeClock.
 - `types.py`: the value types the engines share (Vector, Snapshot, SubmitRequest and others).
 - `ports.py`: E1Port to E4Port, install(), engines().
 - `events.py`: the Hub protocol.
 - `errors.py`: ApiError, IllegalTransition, StopNotConfirmed, NotFound.
-- `logging.py`: JSON lines to stdout and the rotating DATA_DIR/logs/server.log; a fault that repeats once a minute.
+- `logging.py`: JSON lines to the rotating DATA_DIR/logs/server.log and, through a thread of its own, to the window; a fault that repeats once a minute; counts lines it could not write.
 
 app/e1_execution/
 - `service.py`: E1Service, the E1Port: dispatch, stop, the shutdown, leftover sandboxes; cancel answers 409 until X-1.
-- `supervisor.py`: one thread per attempt, which alone writes its rows; the start-failure breaker.
+- `supervisor.py`: one thread per attempt, which alone writes its rows; the start-failure breaker; ServerFaults, the attempts that the server's fault ended.
 - `worker.py`: the worker process of one attempt and its line protocol.
 - `launcher.py`: starts a worker, as a child process or as a thread for FakeRunner.
 - `sandbox.py`: SandboxRunner, the contract of both runners, and its value types.
@@ -68,7 +70,7 @@ app/e1_execution/
 - `files.py`: payloads, cases and run folders under DATA_DIR, safe paths, zip extraction.
 
 app/e2_scheduling/
-- `service.py`: E2Service, the E2Port: submit, requeue, cancel_queued, pause, policy, rebuild, the queue view.
+- `service.py`: E2Service, the E2Port: submit, requeue, cancel_queued, pause, policy, rebuild, the queue view; TimedLock, E2's lock, which remembers long holds and waits.
 - `validation.py`: every check of a submit, the profiles and derived limits.
 - `queue.py`: JobQueue, in FIFO and need order.
 - `policy.py`: the FCFS and need policies, pure functions.
@@ -83,11 +85,12 @@ app/e3_allocation/
 app/e4_monitoring/
 - `state.py`: transition(), the only way to change a job's state.
 - `auth.py`: login, sessions, the login throttle, access() on every route.
+- `alerts.py`: WORDS, what each kind of alert says and what to do; AlertBoard, the list that staff pages get.
 - `api.py`: the REST routes, the error map, the edge middleware.
 - `uploads.py`: the streamed upload into the spool, the request rate.
 - `joblog.py`: the job log's one read, its filters and its CSV export.
 - `schemas.py`: request models and response shapes.
-- `hub.py`: WS /ws/events, topics, queues and caps.
+- `hub.py`: WS /ws/events, topics, queues and caps; the alerts to staff, and watchdog_silent.
 - `liveness.py`: heartbeats, E4Service (the E4Port), LivenessSweep.
 - `recovery.py`: recover(), the 30 s pass, reconcile() at startup.
 
@@ -98,10 +101,11 @@ web/
 - `js/page.js`: the frame of every page after login, and which roles each page is for.
 - `js/words.js`: the words, numbers and times the pages share.
 - `js/table.js`: every table, a job's number as a link, the memory gauge.
-- `js/live.js`: the live socket and its reconnects.
+- `js/live.js`: the live socket, its reconnects, its silence, and the server's time.
 - `js/login.js`: the login page.
 - `js/playground.js`: a Run with one input.
-- `js/board.js`: the live board: capacity, admission with the policy switch, the queue, the running jobs, the workers.
+- `js/board.js`: the live board: capacity, admission with the policy switch and Resume, the queue, the running jobs, the workers.
+- `js/alerts.js`: the console's alerts, how long ago the server checked itself, and the last events with their delay.
 - `js/system.js`, `js/admin.js`: the board as the system monitor and as the administrators' console.
 - `js/jobs.js`, `js/job.js`: the job log for staff, and one job.
 - `css/app.css`: the one stylesheet.
@@ -175,20 +179,18 @@ Get-Content -Raw db\invariants.sql | docker compose exec -T db psql -U postgres 
 
 The demo students, the burst and the review's walk: docs/DEMO.md. Linux: `. .venv/bin/activate` and `./scripts/reset_db.sh`; the suite has not run there yet (C-4).
 
-Last full results (2026-12-26, slice C-1a at its close, Python 3.13.5, PostgreSQL 16.16):
-- `pytest -q`: 2609 passed, 14 skipped, 86 deselected in 1202 s.
-- `pytest -q -m docker tests/system`: 7 passed in 105 s; all 86 Docker tests last ran at C-3's close. Node: 207 of 207.
-- pyright and ruff: 0. db/invariants.sql on the browser check's database of 9,107 jobs: 0 rows.
+Last full results (2026-12-26, slice C-1c at its close, Python 3.13.5, PostgreSQL 16.16):
+- `pytest -q`: 2818 passed, 14 skipped, 86 deselected in 1250 s.
+- `pytest -q -m docker tests/system`: 7 passed in 104 s; all 86 Docker tests last ran at C-3's close. Node: 267 of 267.
+- pyright and ruff: 0. db/invariants.sql on the clean checkout's database after the smoke: 0 rows.
 - A clean checkout: reset_db.ps1, the server and smoke.py, every step passed.
 
 ## Build order
 
-D-316, the owner's order of 2026-12-11, with D-345. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
+D-356, the owner's order of 2026-12-26, with the split of D-359. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. C-1c (next), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
-2. E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
-3. X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2.
-4. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything.
-
-- I-1, interactive Runs (proposal, D-336), after C-2 and before N-1.
-- After Q-3: the end-semester review, then L-1 to L-3 and B-1 to B-6.
+1. C-1d (next: the limits on requests and log lines; docs/plans/C-1c.md, parts 4 and 5), E1-3b (the ML image, python_ml's zip, the GPU; its own plan, D-345).
+2. E1-4, E4-10 (accounts), C-6 (their pages), E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2.
+3. I-1 (interactive Runs, a proposal, D-336), X-3, K-1 (the starter problems), B-5 (the copy check), N-1, N-2, X-7, X-2, X-5.
+4. O-1 (backup, restore, updates), W-1, W-2, R-1 (the release).
+5. X-4+6 and Q-3 last, so that the final measurements and the audit cover everything. Then L-1 to L-3, B-1 to B-4 and B-6.

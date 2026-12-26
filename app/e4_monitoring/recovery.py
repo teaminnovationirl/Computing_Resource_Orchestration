@@ -81,10 +81,10 @@ Leak = tuple[int, int, str]  # job_id, retry_count, state
 Stuck = tuple[int, int, str, int | None, str | None]  # job_id, retry_count, state, open attempt, its liveness status
 
 
-def recover(job_id: int, reason: str, retries: int) -> Outcome:
+def recover(job_id: int, reason: str, retries: int, stopped: Callable[[], object] = lambda: None) -> Outcome:
     """Plan 10.6, outside every transaction; returns the outcome, also logged on the recovered line with its ms.
     retries is the job's retry_count as the caller read it: if it has changed, the job was requeued since and this
-    recover does nothing (requeued_since).
+    recover does nothing (requeued_since). stopped is called once the stop is confirmed.
 
     First e1.stop(), which returns once the job's processes are stopped and confirmed and its open attempt closed;
     StopNotConfirmed raises, with nothing released or requeued (invariant 4), and Recovery logs and alerts it.
@@ -102,6 +102,7 @@ def recover(job_id: int, reason: str, retries: int) -> Outcome:
     if found != retries:
         return _done(job_id, reason, start, "requeued_since", None, retries=retries, retries_now=found)
     engines().e1.stop(job_id)
+    stopped()
     state, own_end = retrying(partial(_end, job_id, reason))
     outcome: Outcome
     if state in ("queued", "admitted"):
@@ -157,10 +158,19 @@ def _alert(kind: str, job_id: int | None, detail: str | None = None) -> None:
     event: dict[str, object] = {"type": "alert", "kind": kind, "job_id": job_id}
     if detail is not None:
         event["detail"] = detail
+    _publish(event)
+
+
+def _over(kind: str, job_id: int) -> None:
+    """The end of a job's alert (slice C-1c); without such an alert it changes nothing."""
+    _publish({"type": "alert_over", "kind": kind, "job_id": job_id})
+
+
+def _publish(event: dict[str, object]) -> None:
     try:
         engines().e4.publish(event)
     except Exception:  # noqa: BLE001 (the ERROR line stands; recovery goes on)
-        log.exception("alert_failed", engine="E4", kind=kind, job_id=job_id)
+        log.exception("alert_failed", engine="E4", type=event["type"], kind=event["kind"], job_id=event["job_id"])
 
 
 class Recovery:
@@ -180,9 +190,32 @@ class Recovery:
         self._failures: dict[int, tuple[str, str]] = {}  # job_id: the last failure of its kept recover
         self._raising_since: dict[int, float] = {}  # job_id: when its kept recover first raised, on the clock
         self._alerted: set[tuple[str, int]] = set()  # (kind, job_id) alerted since the job's recover last returned
+        self._stopped: set[int] = set()  # jobs whose stop a try since then has confirmed
         self._pass_in_flight = False
         self._pass_failure: tuple[str, str] | None = None  # touched only by the one pass in flight
+        self._pass_ran_at: float | None = None  # when the last pass ended, on the clock
+        self._failed_passes = 0
+        self._began: dict[int, float] = {}  # job_id: when its running recover began, on the clock
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """shutdown() has begun: nothing is recovered any more."""
+        return self._closed
+
+    def pass_ran_at(self) -> float | None:
+        """When a pass last ended, failed ones too; None before the first. One that hangs has not ended (C-1c)."""
+        return self._pass_ran_at
+
+    def failed_passes(self) -> int:
+        """How many passes in a row have failed (C-1c)."""
+        return self._failed_passes
+
+    def longest_recover(self) -> tuple[int, float] | None:
+        """The job whose recover has run longest and when that began; None while none runs. One that waits for a thread
+        does not run yet (C-1c)."""
+        with self._lock:
+            return min(self._began.items(), key=lambda entry: entry[1], default=None)
 
     def submit(self, job_id: int, reason: str, retries: int) -> bool:
         """recover() on the executor; never blocks. False, with nothing done, while the job's recover is in flight, or
@@ -254,8 +287,10 @@ class Recovery:
         return idle
 
     def _recover(self, job_id: int, reason: str, retries: int) -> None:
+        with self._lock:
+            self._began[job_id] = self._clock.monotonic()
         try:
-            recover(job_id, reason, retries)
+            outcome = recover(job_id, reason, retries, partial(self._stopped.add, job_id))
         except Exception as exc:  # noqa: BLE001 (decision 5: kept for the next pass, logged once per change)
             self._failed(job_id, reason, retries, exc)
         else:
@@ -263,9 +298,16 @@ class Recovery:
                 self._kept.pop(job_id, None)
                 self._failures.pop(job_id, None)
                 self._raising_since.pop(job_id, None)
+                ours = ("stop_not_confirmed", job_id) in self._alerted or job_id in self._stopped
+                self._stopped.discard(job_id)
                 self._alerted -= {(kind, job_id) for kind in ("stop_not_confirmed", "recover_failing")}
+            # E1's supervisor raises it too, so it ends with every stop, one of an earlier try of this recover included; but a
+            # recover from before the job was requeued stopped nothing, and the job's new attempt may still run.
+            if ours or outcome != "requeued_since":
+                _over("stop_not_confirmed", job_id)
+            _over("recover_failing", job_id)
         finally:
-            self._settle(lambda: self._in_flight.discard(job_id))
+            self._settle(partial(self._recover_ended, job_id))
 
     def _failed(self, job_id: int, reason: str, retries: int, exc: Exception) -> None:
         """A recover that did not finish, kept for the next pass: a released job is in no pass query, so only this
@@ -289,23 +331,31 @@ class Recovery:
             log.error("stop_not_confirmed", engine="E4", job_id=job_id, reason=reason, error=str(exc))
         elif changed:
             log.exception("recover_failed", engine="E4", job_id=job_id, reason=reason, retries=retries)
+        why = f"{type(exc).__qualname__}: {first_line(exc)}"
         if alert and not unstopped:
             log.error("recover_failing", engine="E4", job_id=job_id, reason=reason, retries=retries,
-                      failing_s=round(failing_s, 1), error=f"{type(exc).__qualname__}: {first_line(exc)}")
+                      failing_s=round(failing_s, 1), error=why)
         if alert:
-            _alert(kind, job_id)
+            _alert(kind, job_id, why)
+
+    def _recover_ended(self, job_id: int) -> None:
+        self._in_flight.discard(job_id)
+        self._began.pop(job_id, None)
 
     def _pass(self, run: Callable[[], object]) -> None:
         try:
             run()
         except Exception as exc:  # noqa: BLE001 (D-224: the next pass runs in 30 s; logged once per change)
+            self._failed_passes += 1
             failure = failure_key(exc)
             if failure != self._pass_failure:
                 self._pass_failure = failure
                 log.exception("recovery_pass_failed", engine="E4")
         else:
+            self._failed_passes = 0
             self._pass_failure = None
         finally:
+            self._pass_ran_at = self._clock.monotonic()
             self._settle(self._pass_ended)
 
     def _pass_ended(self) -> None:
@@ -356,6 +406,11 @@ class RecoveryPass:
             self._alert_once("job_stuck", job_id, state=state, attempt_id=attempt_id, status=status)
             submitted += self._recovery.submit(job_id, REASON_STUCK, retries)
         kept = self._recovery.retry_kept()
+        if self._alerted - found:  # one whose recover ended the job but has not yet released or requeued it goes on
+            unsettled = {*self._recovery.kept(), *self._recovery.in_flight_jobs()}
+            found |= {(kind, job_id) for kind, job_id in self._alerted if job_id in unsettled}
+        for kind, job_id in sorted(self._alerted - found):
+            _over(kind, job_id)
         self._alerted &= found
         if leaks or stuck or kept:
             log.info("recovery_pass", engine="E4", leaks=len(leaks), stuck=len(stuck), submitted=submitted, kept=kept)
@@ -421,9 +476,10 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
     starts and before uvicorn takes a request (a submit in progress owns a payload folder that no job names yet).
     Returns the counts that the reconcile_done line logs with its ms.
 
-    A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Every alive worker
-    row, and every closed row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction per job: an
-    admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as
+    A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Jobs that the last
+    stop cut off, or a broken rule, are one alert, server_restarted (slice C-1c). Every alive worker row, and every closed
+    row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction
+    per job: an admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as
     a lost worker's; an ended job that holds an allocation is recovered, which releases it and requeues it only if its
     end is E4's (decision 3); a released job whose end is E4's, with retries left, is recovered, which requeues it (the
     restart came between its release and its requeue). The recovers run on the executor, and reconcile() waits up to
@@ -452,13 +508,28 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
         counts["unfinished"] = len(recovery.in_flight_jobs())
         counts["kept"] = len(recovery.kept())
         counts["payloads_removed"], counts["payloads_left"] = _payload_orphans(config.data_dir)
-        counts["violations"] = _violations()
+        broken = _violations()
+        counts["violations"] = len(broken)
     except Exception:  # logged and raised: C-1 does not start (E47-SF-1)
         log.exception("reconcile_failed", engine="E4", ms=round((_CLOCK.monotonic() - start) * 1000, 1),
                       in_flight=recovery.in_flight_jobs(), **counts)
         raise
     log.info("reconcile_done", engine="E4", ms=round((_CLOCK.monotonic() - start) * 1000, 1), **counts)
+    _restarted(counts, broken)
     return counts
+
+
+def _restarted(counts: dict[str, int], broken: list[str]) -> None:
+    """server_restarted (slice C-1c), only when the last stop cut jobs off or a rule is broken: a planned restart with
+    nothing running says nothing."""
+    cut = [f"{counts[row]} {row}" for row in ("admitted", *REASON_AT_RESTART) if counts[row]]
+    left = counts["unfinished"] + counts["kept"]  # no kept one is under way again before the first pass
+    rest = f", of which {left} {'is' if left == 1 else 'are'} not settled yet" if left else ""
+    parts = [*([f"jobs cut off: {', '.join(cut)}{rest}"] if cut else []),
+             *([f"broken rules: {', '.join(sorted(set(broken)))}"] if broken else [])]
+    if parts:
+        log.warning("server_restarted", engine="E4", detail="; ".join(parts))
+        _alert("server_restarted", None, "; ".join(parts))
 
 
 def _live_sessions() -> list[tuple[int, str]]:
@@ -540,16 +611,16 @@ def _kind(found: os.stat_result) -> str:
     return "folder" if stat.S_ISDIR(found.st_mode) else "file"
 
 
-def _violations() -> int:
-    """Both queries of db/invariants.sql (plan 10.7), each row an ERROR line; returns how many rows they gave."""
+def _violations() -> list[str]:
+    """Both queries of db/invariants.sql (plan 10.7), each row an ERROR line; returns the rule each row breaks."""
     queries = _named_queries(_INVARIANTS_SQL.read_text(encoding="utf-8"))
-    rows = 0
+    broken: list[str] = []
     with tx("E4") as t:
         for name in ("invariants", "leaks"):
             for row in t.execute(queries[name]).fetchall():
-                rows += 1
+                broken.append(str(row[0]))
                 log.error("reconcile_violation", engine="E4", query=name, check=row[0], subject=row[1], detail=row[2])
-    return rows
+    return broken
 
 
 def _named_queries(text: str) -> dict[str, bytes]:

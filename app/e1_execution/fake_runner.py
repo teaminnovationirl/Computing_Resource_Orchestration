@@ -105,6 +105,10 @@ class FakeRunner:
         self._lock = threading.Lock()
         self._boxes: dict[str, _Box] = {}
 
+    def check(self) -> dict[str, Any]:
+        """Always ready."""
+        return {}
+
     def start(self, spec: SandboxSpec) -> None:
         for folder in (spec.job_dir, spec.out_dir):
             if not folder.is_dir():

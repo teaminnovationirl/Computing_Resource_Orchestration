@@ -20,6 +20,7 @@ import shutil
 import stat
 import threading
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -33,7 +34,7 @@ from app.common.db import Tx, assert_outside_tx, retrying, tx
 from app.common.errors import ApiError, IllegalTransition, NotFound
 from app.common.logging import log
 from app.common.ports import engines
-from app.common.types import (AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
+from app.common.types import (LOCK_RECENT_S, AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
                               SubmitRequest, SubmitResult, User, Vector)
 from app.config import Config
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
@@ -58,6 +59,10 @@ RETRY_AFTER_S: Final = 2
 # More submits than this already waiting for E2's lock answer 503 at once (security review of E2-7, a proposal): the
 # 3 s bound limits how long a request thread waits, this how many of the server's 40 wait at once.
 SUBMIT_WAITERS_MAX: Final = 8
+# What E2's lock remembers for the watchdog (C-1c, proposals): the holds and waits longer than this, this many of each.
+# admission_state() looks LOCK_RECENT_S back; a look comes once a second.
+LOCK_LONG_S: Final = 1.0
+LOCK_KEPT: Final = 64
 STAFF: Final = ("faculty", "administrator")  # not limited (section 15); every other role is, so a new one fails closed
 # The benchmark types, for faculty and administrators only (the KPI runs): any other role gets 403 (the owner's decision
 # of 2026-12-01, D-207, a deviation from FR-02). A tuple: membership by ==, so a workload_type that is not text is no
@@ -108,35 +113,62 @@ class _Tally:
 class TimedLock:
     """E2's one lock (D-104), a re-entrant lock that records when its outermost holder took it, so
     admission_state() and C-1's watchdog read its age without taking it (D-196). waiting counts the threads
-    blocked in acquire(), for tests that open a gate once every racer waits."""
+    blocked in acquire(), for tests that open a gate once every racer waits. The holds and waits over LOCK_LONG_S that
+    have ended are kept, LOCK_KEPT of each at most, so recent() tells of one that began and ended between two looks
+    (C-1c)."""
 
     def __init__(self, clock: Clock) -> None:
         self._lock = threading.RLock()
         self._clock = clock
         self._depth = 0  # changed only by the holder
+        # A leaf that guards the waits and both lists, held for a few steps and never while waiting for E2's lock
         self._waiting = threading.Lock()
         self.held_since: float | None = None  # monotonic() of the outermost acquire, None while free
         self.waiting = 0
+        self._asked: dict[int, float] = {}  # thread: when it asked, while it waits
+        self._holds: deque[tuple[float, float]] = deque(maxlen=LOCK_KEPT)  # (when it ended, how long it was)
+        self._waits: deque[tuple[float, float]] = deque(maxlen=LOCK_KEPT)
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me, asked = threading.get_ident(), self._clock.monotonic()
         with self._waiting:
             self.waiting += 1
+            self._asked[me] = asked
         try:
             got = self._lock.acquire(blocking, timeout)
         finally:
+            now = self._clock.monotonic()
             with self._waiting:
                 self.waiting -= 1
+                del self._asked[me]
+                if now - asked > LOCK_LONG_S:  # also when it gave up
+                    self._waits.append((now, now - asked))
         if got:
             if self._depth == 0:
-                self.held_since = self._clock.monotonic()
+                self.held_since = now
             self._depth += 1
         return got
 
     def release(self) -> None:
         self._depth -= 1
+        since = self.held_since
         if self._depth == 0:
+            now = self._clock.monotonic()
+            if since is not None and now - since > LOCK_LONG_S:
+                with self._waiting:
+                    self._holds.append((now, now - since))
             self.held_since = None
         self._lock.release()
+
+    def recent(self, within_s: float) -> tuple[float, float]:
+        """The longest that anyone held this lock and waited for it, among what goes on now and what ended within_s ago
+        or later; 0.0 for none. Never waits for the lock."""
+        now, since = self._clock.monotonic(), self.held_since
+        with self._waiting:
+            held = [long for ended, long in self._holds if now - ended <= within_s]
+            waited = [long for ended, long in self._waits if now - ended <= within_s]
+            waited += [now - asked for asked in self._asked.values()]
+        return max([*held, 0.0 if since is None else now - since]), max([*waited, 0.0])
 
     def __enter__(self) -> bool:
         return self.acquire()
@@ -277,6 +309,7 @@ class E2Service:
         except BaseException:
             if reached_commit:
                 log.exception("submit_commit_unknown", engine="E2", user_id=user.user_id, payload_path=payload_path)
+                _alert("submit_commit_unknown", f"{user.user_id}, {req.workload_type}")
             else:
                 _remove(folder)
                 log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=payload_path)
@@ -300,11 +333,14 @@ class E2Service:
         """PRODUCT_SPEC section 17 (D-196): paused, reason, policy, the job in doubt, how long E2's lock has been
         held (None while free) and how long ago the last cycle ended (None before the first). Read without E2's
         lock, each field once, so it answers while a stalled cycle or submit holds the lock; two fields may come
-        from moments apart."""
+        from moments apart. The longest hold and wait of the last LOCK_RECENT_S and the count of queued jobs are for
+        C-1c's watchdog."""
         now = self._clock.monotonic()
         since, ended, doubt = self.lock.held_since, self._last_cycle_end, self._in_doubt
+        held, waited = self.lock.recent(LOCK_RECENT_S)
         return AdmissionState(self._paused, self._pause_reason, self._policy, None if doubt is None else doubt.job_id,
-                              None if since is None else now - since, None if ended is None else now - ended)
+                              None if since is None else now - since, None if ended is None else now - ended,
+                              held, waited, self.queue.count)
 
     def capacity_changed(self) -> None:
         """Message 8. Runs in release()'s after-COMMIT hook on the releasing thread, so it only wakes the
@@ -694,7 +730,7 @@ class E2Service:
     def _resync_queue(self) -> list[int]:
         """The periodic resync of D-106, run by run_cycle() under E2's lock once RESYNC_S has passed, paused or
         not: _push_missing(). A warning names the jobs it pushed or dropped; a run that changed nothing writes
-        a DEBUG line. Returns the jobs it pushed."""
+        a DEBUG line. Staff get one alert when it pushed jobs (section 20). Returns the jobs it pushed."""
         start = self._clock.monotonic()
         pushed, dropped = self._push_missing()
         ms = _ms(self._clock.monotonic() - start)
@@ -704,6 +740,8 @@ class E2Service:
                                "or remove hook that failed (after_commit_failed)")
         else:
             log.debug("queue_resync", engine="E2", pushed=pushed, dropped=dropped, queued=len(self.queue), ms=ms)
+        if pushed:
+            _alert("queue_resync", f"{len(pushed)} job{'s' if len(pushed) > 1 else ''}: {', '.join(map(str, pushed[:20]))}")
         return pushed
 
     def _admission_state(self) -> _Admission:
@@ -958,6 +996,15 @@ def _ms(seconds: float) -> float:
 
 def _publish(event: dict[str, Any]) -> None:
     engines().e4.publish(event)
+
+
+def _alert(kind: str, detail: str) -> None:
+    """An alert for staff (section 20), outside every transaction; publish() never waits, so E2's lock may be held.
+    Never raises: the line logged before it stands, and the submit or the cycle goes on."""
+    try:
+        _publish({"type": "alert", "kind": kind, "job_id": None, "detail": detail})
+    except Exception:  # noqa: BLE001 (logged; a board that fails must not change what E2 does)
+        log.exception("alert_failed", engine="E2", kind=kind)
 
 
 def _remove(folder: Path) -> None:

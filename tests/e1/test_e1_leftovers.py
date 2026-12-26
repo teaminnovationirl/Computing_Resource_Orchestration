@@ -80,7 +80,8 @@ def test_a_sandbox_the_runner_cannot_stop_or_remove_is_named_and_the_others_stil
     assert error["errors"] == [f"docker {call} {name}: device or resource busy" for name in (names[0], names[2])]
     assert [line["names"] for line in logged(json_log, "sandboxes_removed")] == [[names[1]]]
     assert [event for event in db.stubs.hub.events if event.get("type") == "alert"] == [
-        {"type": "alert", "kind": "sandbox_not_removed", "job_id": stuck}]
+        {"type": "alert", "kind": "sandbox_not_removed", "job_id": stuck,
+         "detail": "; ".join(f"docker {call} {name}: device or resource busy" for name in (names[0], names[2]))}]
     assert_invariants()
 
 
@@ -102,3 +103,18 @@ def test_a_name_no_supervisor_makes_is_left_and_named(db: TempDb, tmp_path: Path
     assert e1.remove_leftovers() == [] and runner.list_sandboxes() == ["job-x-a1"]
     [warning] = logged(json_log, "sandbox_unknown")
     assert warning["level"] == "WARNING" and warning["names"] == ["job-x-a1"]
+
+
+def test_an_alert_names_the_containers_of_its_own_job_only(db: TempDb, tmp_path: Path, clock: FakeClock):
+    """Catches one job's leftover blamed on another: each alert carries the runner's words for its own job."""
+    data = tmp_path / "data"
+    runner = Runner(clock)
+    e1 = E1Service(Config(data_dir=data), runner, ThreadLauncher(runner, clock), clock)
+    jobs = [make_job("failed"), make_job("failed")]
+    for job_id in jobs:
+        sandbox(runner, data, f"job-{job_id}-a1", job_id)
+        runner.stop_errors[f"job-{job_id}-a1"] = SandboxError(f"job {job_id}: busy")
+    assert e1.remove_leftovers() == []
+    assert [(event["job_id"], event["detail"]) for event in db.stubs.hub.events if event.get("type") == "alert"] == [
+        (job_id, f"job {job_id}: busy") for job_id in sorted(jobs)]
+    assert_invariants()

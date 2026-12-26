@@ -15,7 +15,7 @@ import pytest
 from psycopg import errors
 
 from app.common.clock import FakeClock
-from app.common.types import QueueEntry, Snapshot, Vector
+from app.common.types import Failing, QueueEntry, Snapshot, Vector
 from app.config import Config
 from app.e2_scheduling.loop import AdmissionLoop, Admitter
 from app.e2_scheduling.service import E2Service
@@ -188,3 +188,25 @@ def test_a_stop_that_times_out_says_so(clock: FakeClock, json_log: Path):
     assert [line["timeout_s"] for line in logged(json_log, "admission_loop_stop_timeout")] == [0]
     service.gate.set()
     assert loop.stop(timeout=5) is True
+
+
+def test_a_failure_that_comes_and_goes_is_still_seen(clock: FakeClock):
+    """Catches a failure that one good cycle hides from the watchdog (C-1c): failing() keeps when a cycle last failed,
+    and says whether one has succeeded since."""
+    service = FakeService()
+    service.errors = [RuntimeError("test: a cycle failed")]
+    seen: list[Failing | None] = []
+
+    def cycle() -> None:
+        clock.advance(0.5)
+        clock.wait_for_waiters(1)
+        seen.append(loop.failing())
+
+    with running(service, clock) as loop:
+        seen.append(loop.failing())
+        cycle()  # 0.5: fails
+        cycle()  # 1.0: succeeds
+        cycle()  # 1.5: succeeds
+        service.errors = [RuntimeError("test: a cycle failed")]
+        cycle()  # 2.0: fails again
+    assert seen == [None, Failing(0.5, True), Failing(0.5, False), Failing(0.5, False), Failing(2.0, True)]

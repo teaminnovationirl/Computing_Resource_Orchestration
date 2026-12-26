@@ -101,6 +101,21 @@ def test_a_server_error_is_500_logged_with_its_traceback_and_never_echoed(client
     assert failed["level"] == "ERROR" and MARKER in failed["traceback"] and failed["path"] == "/api/jobs"
 
 
+def test_internal_errors_are_counted_with_the_last_route(client, db, student):
+    """Catches pages that get internal errors while no one learns of it but the log (C-1c's requests_failing). The route
+    is the declared one, never the path as the browser sent it; a refusal is none."""
+    state = api.state_of(client.app)
+    assert state.failed_requests == (0, "")
+    db.stubs.e2.submit_results = [RuntimeError("test: a bug"), ApiError(400, "must be UTF-8 text", "source")]
+    assert _submit(client, student[1]).status_code == 500
+    assert state.failed_requests == (1, "POST /api/jobs")
+    assert _submit(client, student[1]).status_code == 400
+    job = store_job(student[0])
+    db.stubs.e2.cancel_result = RuntimeError("test: a bug")
+    assert client.post(f"/api/jobs/{job}/cancel", headers=bearer(student[1])).status_code == 500
+    assert state.failed_requests == (2, "POST /api/jobs/{job_id}/cancel")
+
+
 def test_cancel_answers_409_with_the_job_id(client, db, student):
     """Catches the cancel refusals without their job_id: a job being admitted (D-122), an ended one, and E1's 409
     for a running job until X-1 (D-212)."""

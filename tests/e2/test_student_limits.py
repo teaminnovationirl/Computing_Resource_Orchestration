@@ -16,6 +16,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -26,10 +27,11 @@ from psycopg import errors
 import app.e2_scheduling.service as service
 from app.common.db import tx
 from app.common.errors import ApiError
-from app.common.types import AdmissionState, Committed, RunInput, Snapshot, SubmitRequest, SubmitResult, User
+from app.common.types import (AdmissionState, Committed, QueueEntry, RunInput, Snapshot, SubmitRequest, SubmitResult,
+                              User)
 from app.e2_scheduling import E2Service
 from app.e2_scheduling.service import insert_job
-from tests.helpers import (OffsetClock, TempDb, assert_invariants, assert_queue_is_the_queued_rows, job_history,
+from tests.helpers import (SMALL, OffsetClock, TempDb, assert_invariants, assert_queue_is_the_queued_rows, job_history,
                            job_state, logged, make_user, queue_entry)
 
 Spool = Callable[[bytes], Path]
@@ -358,8 +360,82 @@ def test_admission_state_answers_while_another_thread_holds_e2s_lock(e2_stubbed:
     finally:
         release.set()
         holder.join(10)
-    assert state == AdmissionState(True, "host health", "need", None, 7.0, 12.0)
+    assert state == AdmissionState(True, "host health", "need", None, 7.0, 12.0, held_recent_s=7.0,
+                                   waited_recent_s=0.0, queued=0)
     assert e2.admission_state().lock_held_s is None
+
+
+def from_another_thread(call: Callable[[], Any]) -> Any:
+    """call's result from a thread of its own, within 1 s: a call that waits for E2's lock fails the test."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(call).result(timeout=1)
+
+
+def test_the_queued_count_is_read_without_e2s_lock(e2_stubbed: E2Service):
+    """Catches the count taken with len(queue), which waits for E2's lock: the watchdog would hang with the stalled cycle
+    it is there to report (C-1c, planted bug 8)."""
+    at = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
+    for job_id in (1042, 1043, 1044):
+        e2_stubbed.queue.push(QueueEntry(job_id, "01FE24BCS901", 3, at, SMALL))
+    e2_stubbed.lock.acquire()
+    try:
+        during = from_another_thread(e2_stubbed.admission_state)
+    finally:
+        e2_stubbed.lock.release()
+    e2_stubbed.queue.remove(1043)
+    assert (during.queued, during.lock_held_s, e2_stubbed.admission_state().queued) == (3, 0.0, 2)
+
+
+def test_a_long_hold_and_a_long_wait_are_seen_for_10_s_after_they_end(e2_stubbed: E2Service, db_clock: OffsetClock):
+    """Catches a hold or a wait that begins and ends between two looks of the watchdog, or a wait that a submit gives up
+    after 3 s: read only while they last, both would be missed (C-1c). One of 1 s or less is none."""
+    e2 = e2_stubbed
+
+    def recent() -> tuple[float, float]:
+        state = e2.admission_state()
+        return state.held_recent_s, state.waited_recent_s
+
+    def held_for(seconds: float, *, waited: float | None = None) -> None:
+        """Hold E2's lock for seconds, while a submit asks for it waited seconds before the end."""
+        e2.lock.acquire()
+        db_clock.advance(seconds - (waited or 0.0))
+        waiter = threading.Thread(target=lambda: e2.lock.acquire(timeout=10) and e2.lock.release())
+        try:
+            if waited is not None:
+                waiter.start()
+                wait_for_waiters(e2, 1)
+                db_clock.advance(waited)
+            during.append(recent())
+        finally:
+            e2.lock.release()
+        if waited is not None:
+            waiter.join(10)
+            assert not waiter.is_alive()
+
+    during: list[tuple[float, float]] = []
+    held_for(1.0, waited=1.0)
+    assert (during.pop(), recent()) == ((1.0, 1.0), (0.0, 0.0))
+    held_for(6.0, waited=2.5)
+    assert (during.pop(), recent()) == ((6.0, 2.5), (6.0, 2.5))
+    db_clock.advance(9.0)
+    held_for(3.0)
+    assert during.pop() == (3.0, 0.0), "12 s after its end the first hold is still shown"
+    db_clock.advance(9.9)
+    assert recent() == (3.0, 0.0)
+    db_clock.advance(0.2)
+    assert recent() == (0.0, 0.0)
+
+
+def test_e2s_lock_keeps_64_long_holds_at_most(e2_stubbed: E2Service, db_clock: OffsetClock):
+    """Catches a list of holds that grows with every use of the lock (D-157)."""
+    for _ in range(100):
+        with e2_stubbed.lock:
+            db_clock.advance(0.5)
+    assert len(e2_stubbed.lock._holds) == 0
+    for _ in range(100):
+        with e2_stubbed.lock:
+            db_clock.advance(2.0)
+    assert len(e2_stubbed.lock._holds) == 64 and e2_stubbed.lock.recent(10.0) == (2.0, 0.0)
 
 
 def test_a_role_that_is_not_staff_is_limited(e2: E2Service, seeded: TempDb, spool: Spool):

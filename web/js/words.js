@@ -52,3 +52,6 @@ export function moment(at, after = null) {
   const year = time.getFullYear() === new Date(runtime.now()).getFullYear() ? {} : { year: 'numeric' };
   return `${time.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...year })} ${clock(at)}`;
 }
+
+// moment() without its seconds.
+export const minutes = (at, after = null) => moment(at, after).slice(0, -3);

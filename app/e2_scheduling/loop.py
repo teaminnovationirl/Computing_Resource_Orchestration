@@ -9,6 +9,7 @@ from typing import Protocol
 
 from app.common.clock import Clock
 from app.common.logging import log
+from app.common.types import Failing
 from app.config import Config
 
 
@@ -40,6 +41,11 @@ class AdmissionLoop(threading.Thread):
         self._failure: tuple[str, str] | None = None  # (type, message) of the failure last logged
         self._failed_cycles = 0
         self._failed_since = 0.0
+        self._failing: Failing | None = None  # replaced whole, so another thread reads both fields of one moment
+
+    def failing(self) -> Failing | None:
+        """When a cycle last failed, and whether none has succeeded since; None before the first failure (C-1c)."""
+        return self._failing
 
     def stop(self, timeout: float) -> bool:
         """End the loop: wake it so a wait returns at once, then wait up to timeout seconds for a cycle in
@@ -79,6 +85,7 @@ class AdmissionLoop(threading.Thread):
         error is keyed by its SQLSTATE, whose message varies (process ids, for one); others by message."""
         sqlstate: str | None = getattr(exc, "sqlstate", None)
         failure = (type(exc).__qualname__, sqlstate or str(exc))
+        self._failing = Failing(self._clock.monotonic(), True)
         if self._failure is None:
             self._failed_since = self._clock.monotonic()
         self._failed_cycles += 1
@@ -92,4 +99,6 @@ class AdmissionLoop(threading.Thread):
         log.info("admission_cycle_recovered", engine="E2", failed_cycles=self._failed_cycles,
                  failed_s=round(self._clock.monotonic() - self._failed_since, 3))
         self._failure = None
+        if self._failing is not None:
+            self._failing = self._failing._replace(still=False)
         self._failed_cycles = 0

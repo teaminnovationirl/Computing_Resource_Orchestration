@@ -2,7 +2,7 @@
 // header (the pages of the user's role, the user and role as text, Log out), the one polite live status line, and main.
 // Which pages a role sees is a convenience: the server's routes decide what it may read (PRODUCT_SPEC section 19).
 import { api, dropToken, landing, runtime, toLogin, token } from './api.js';
-import { el, setText } from './dom.js';
+import { el, put } from './dom.js';
 
 export const ADMINISTRATORS = ['administrator'];
 export const STAFF = ['faculty', 'administrator'];
@@ -18,7 +18,7 @@ export function statusLine() {
   return {
     node,
     set(text, tone = 'info') {
-      setText(node, text);
+      put(node, text);
       for (const name of TONES) node.classList.toggle(`tone-${name}`, name === tone);
     },
   };

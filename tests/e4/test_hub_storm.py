@@ -164,7 +164,7 @@ async def _flood(app: FastAPI, hub: Hub, students: list[Student]) -> tuple[dict[
 
     def flood() -> None:
         for k in range(INBOX_MAX + 1):
-            hub.publish({"type": "alert", "kind": "flood", "job_id": k})
+            hub.publish({"type": "evaluation", "lab_session_id": k, "kind": "flood", "at": None})
         flooded.set()
 
     threading.Thread(target=flood, name="flood").start()

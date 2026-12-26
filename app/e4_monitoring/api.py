@@ -17,7 +17,7 @@ import shutil
 import stat
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Final
@@ -43,8 +43,8 @@ from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
-from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, RateLimit, Spool,
-                                       disk_error, is_upload, length_of, read_upload)
+from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, Places, RateLimit,
+                                       Spool, disk_error, is_upload, length_of, read_upload)
 
 INTERNAL: Final = "internal error"
 NOT_READ: Final = "the request could not be read"
@@ -92,6 +92,9 @@ ML_RETRY_AFTER_S: Final = 2
 UPLOADS_MAX: Final = 16
 UPLOADS_BUSY: Final = "the server is busy: try again"
 UPLOADS_RETRY_AFTER_S: Final = 1
+# A second Resume while one still asks Docker, which may take that long (D-360)
+RESUME_RETRY_AFTER_S: Final = 20
+RESUME_BUSY: Final = f"another Resume is still asking Docker: try again in {RESUME_RETRY_AFTER_S} s"
 # Cancels waiting inside E2's lock at once (it has no timeout, and E2 answers every submit 503 once 8 calls wait for
 # it): past it 503 at once (security review of E4-3; proposal)
 E2_CALLS_MAX: Final = 4
@@ -184,7 +187,7 @@ class E4State:
     auth: Auth
     rate: RateLimit
     ml_slots: MlSlots
-    uploads: threading.BoundedSemaphore
+    uploads: Places
     queue: QueueView
     body_cap: int
     cancel_rate: RateLimit
@@ -192,6 +195,10 @@ class E4State:
     exports: threading.BoundedSemaphore
     hub: Hub
     upload_s: float = UPLOAD_S
+    # How many requests ended in an internal error, and the last one's method and route; changed on the event loop only,
+    # where the watchdog's callback reads it (C-1c)
+    failed_requests: tuple[int, str] = (0, "")
+    resuming: threading.Lock = field(default_factory=threading.Lock)  # held by the one resume that asks Docker (D-360)
 
 
 def caps_for(workload_type: str, config: Config) -> Caps:
@@ -216,7 +223,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     and its lifespan starts the hub on uvicorn's loop (app.state.hub.start(loop), then await stop())."""
     body_cap = max(caps_for(kind, config).body_bytes for kind in (ML, CODE_RUN, CODE_EVAL))
     state = E4State(config, clock, auth if auth is not None else Auth(config, clock), RateLimit(clock),
-                    MlSlots(ML_SLOTS), threading.BoundedSemaphore(UPLOADS_MAX), QueueView(clock), body_cap,
+                    MlSlots(ML_SLOTS), Places(UPLOADS_MAX), QueueView(clock), body_cap,
                     RateLimit(clock), threading.BoundedSemaphore(E2_CALLS_MAX),
                     threading.BoundedSemaphore(EXPORTS_MAX), Hub(clock))
     app.state.e4 = state
@@ -350,6 +357,15 @@ async def _changed(_request: Request, _exc: Exception) -> JSONResponse:
     return error_response(ApiError(409, CHANGED))
 
 
+def _route_of(request: Request) -> str:
+    """The declared path of the request's route, never the path as it was sent. FastAPI 0.164 keeps an included router's
+    routes without their prefix, and install() gives every router of the API the one prefix /api."""
+    path: str = getattr(request.scope.get("route"), "path", "")
+    if not path:
+        return "a page"
+    return path if path.startswith("/api/") or not request.url.path.startswith("/api/") else f"/api{path}"
+
+
 async def _failed(request: Request, exc: Exception) -> JSONResponse:
     """Anything an endpoint raised that no handler maps: logged with its traceback, answered without its text. It runs
     outside the edge middleware (Starlette's outermost layer), so it adds the security headers itself."""
@@ -357,6 +373,8 @@ async def _failed(request: Request, exc: Exception) -> JSONResponse:
         raise exc
     except Exception:  # noqa: BLE001 (re-raised only to log its traceback; the answer never echoes it)
         log.exception("api_failed", engine="E4", method=request.method, path=request.url.path)
+    state = state_of(request)
+    state.failed_requests = (state.failed_requests[0] + 1, f"{request.method} {_route_of(request)}")
     response = error_response(ApiError(500, INTERNAL))
     response.headers.update(dict((*SECURITY_HEADERS, NO_STORE)))
     return response
@@ -746,16 +764,43 @@ def put_policy(body: schemas.PolicyBody,
     return {"policy": body.policy}
 
 
+@router.post("/admin/resume")
+def post_resume(request: Request,
+                caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, bool]:
+    """Ends a pause of admission (D-360), once E1 says that programs can start: 409 in the runner's words until then, and
+    admission stays paused. E1 is asked before E2 and outside its lock, since Docker may hang; one request at a time asks,
+    any other gets 503. When nothing is paused, nothing is asked or changed."""
+    user, state = signed_in(caller), state_of(request)
+    if not state.resuming.acquire(blocking=False):
+        raise ApiError(503, RESUME_BUSY, retry_after_s=RESUME_RETRY_AFTER_S)
+    try:
+        admission = engines().e2.admission_state()
+        if admission.paused:
+            try:
+                engines().e1.check_sandboxes()
+            except ApiError as refused:
+                log.warning("resume_refused", engine="E4", user_id=user.user_id, reason=admission.reason,
+                            error=refused.error)
+                raise
+            engines().e2.resume_admission()
+            log.info("resumed_by", engine="E4", user_id=user.user_id, reason=admission.reason)
+    finally:
+        state.resuming.release()
+    return {"paused": False}
+
+
 @router.get("/admin/status")
-def get_status(caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+def get_status(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
     """E2's admission state (D-196: paused and its reason, the breaker's pause among them, D-216; the policy; the job
-    in doubt; the ages of E2's lock and of the last cycle) and the counts of queued and running jobs."""
+    in doubt; the ages of E2's lock and of the last cycle), the counts of queued and running jobs, the watchdog's age
+    and the whole list of alerts, which a page whose live line was taken gets here only (C-1c)."""
     signed_in(caller)
     admission = engines().e2.admission_state()
     with tx("E4") as t:
         row = t.execute(_COUNTS).fetchone()
     queued, running = (0, 0) if row is None else (row[0], row[1])
-    return schemas.admission(admission, queued, running)
+    hub = state_of(request).hub
+    return schemas.status(admission, queued, running, hub.watchdog_age(), hub.alerts.snapshot())
 
 
 @router.get("/admin/workers")

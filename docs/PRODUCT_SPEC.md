@@ -27,6 +27,18 @@ contains engine logic, and client machines never execute jobs.
 - **Fallback** if the lab PC is not available: the team laptop runs the engine in WSL2 or a Linux VM,
   CPU only (D-101).
 
+**What ships to a college** (D-358; the rules are owner decisions)
+
+- The shipped server runs on Docker Engine, on Linux or inside WSL2, and never needs Docker Desktop, whose licence
+  makes larger organisations and government bodies pay (docs.docker.com/subscription/desktop-license, read
+  2026-12-26). Docker Desktop stays for development.
+- A shipped install holds no demo account and no default database password: its setup makes its own.
+- HTTPS (X-5) comes before the first college, since sign up and login send passwords. Until then a pilot uses
+  passwords made for the pilot.
+- Everything works without the Internet, and no student's data leaves the college's server unless staff export it.
+- Statements, test cases and pictures are our own work, never copied from another site.
+- Not planned: licence keys, payments, email, several servers for one college.
+
 ## 2. Code evaluation in four languages
 
 Built by: E2-7 (the job's vector), E1-2 (the runs), E1-3 (the stack ulimit).
@@ -213,7 +225,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | 5 | E4-5+6+7 | liveness and sweep, recover() and the startup reconciliation (plan 10.5 to 10.7); the stall grace, a pool of 2 connections of their own, reconcile_done and the lost-workers alert (section 20) | E1-2 | L | full | 20 |
 | 6 | C-1 | app/main.py, stub swaps 1 to 7 (plan 12.2), the system tests on FakeRunner; the advisory lock against a second instance, the watchdog (E2's lock and cycle ages, clock steps), log rotation and the staff alerts of section 20; uvicorn with --no-proxy-headers and --ws-max-size 8192 (section 19) | 1 to 5 | M | full | 7, 12, 15, 19, 20 |
 | | **Progress demo** (after C-1, 6 slices) | | | | | |
-| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
+| 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1, E4-10 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | full | 15, 16, 17, 20 |
 | 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | full | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | light | 6, 7, 11, 13, 18, 19, 20 |
@@ -242,14 +254,26 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | X-2 | the health guard (plan 10.8), with a pause on low free disk (section 20) | C-1 | S | full | 15, 20 |
 | X-5 | TLS; log rotation moved to C-1 | C-4 | S | light | 1 |
 | W-1 | the Windows client program | C-2 | S | light | 1, 18 |
-| W-2 | the Windows server program | C-3 | M | light | 1, 18 |
+| W-2 | the Windows server program, with O-1's backup, restore and update as buttons and E4-10's setup code | C-3, O-1 | M | light | 1, 18 |
+
+**For the product** (D-356: the slices are owner decisions, every number and mechanism in them a proposal that the
+slice's own plan settles; docs/plans/product-slices.md says what was missing)
+
+| Slice | Builds | Needs | Size | Rigor | Reads |
+| --- | --- | --- | --- | --- | --- |
+| E4-10 | accounts, server side, by section 19's rules: names and classes; sign up, change of password, personal codes; the staff routes with the class list's import; the first administrator of a new install; db/seed.sql split into what every install needs and the demo data, which is loaded only when asked for | C-1c, C-1d | L | full | 16, 17, 19, 21, 23 |
+| C-6 | the pages for it: sign up, first setup, my account, people and classes; names beside the USN in the job log, the console and a job's page | E4-10 | M | full | 18, 19 |
+| K-1 | the starter problems: about 40 original ones over the usual topics, each with a statement, samples, hidden cases, limits, tags, a difficulty and a reference solution in every language, all of them run through the judge | X-3 | M | light | 6, 12 |
+| B-5 | the copy check after a lab evaluation, moved up from section 24: pairs of similar final submissions side by side for the evaluation's faculty to judge; it never marks anyone by itself | C-5b, X-3 | M | full | 13, 19, 21, 24 |
+| O-1 | backup, restore and updates: a backup every night and before each update, to a second disk or a USB drive; a restore that a test proves; numbered changes of the schema, applied at the start after a backup, so that a new version keeps the data; a server older than its database refuses to start | C-4 | L | full | 16, 20 |
+| R-1 | the release: the product's name and logo set in one place, and a version number on the pages and in the log; short guides for a student, a teacher and an administrator; our licence and the notices of the open source parts we ship; a support file with logs, version and settings and never a password, a token or a student's code; a demo mode with sample classes, problems and a finished evaluation, for a pitch | O-1, W-2 | M | light | 1, 18 |
 
 **After the demo**
 
 | Slice | Builds | Needs | Size | Rigor | Reads |
 | --- | --- | --- | --- | --- | --- |
 | L-1 to L-3 | LAN discovery and agent, per the LAN guide | W-1 | M each | light | 1 |
-| B-1 to B-6 | the bonus of section 24 | Q-3 | S or M | light | 24 |
+| B-1 to B-4, B-6 | the bonus of section 24 | Q-3 | S or M | light | 24 |
 | Q-2 | folded into each slice's reviews | | | | |
 
 ## 10. Build order and the lab PC checkpoint
@@ -269,10 +293,12 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
   picks what to defer. (owner decision)
 - The table order of plan 14.1 is not required; every Needs column holds (D-84). This replaces D-102's order.
   (owner decision)
-- Order since 2026-12-11 (D-316), which replaces the one above: C-3, C-1a, C-1c, E1-3b (since 2026-12-25, D-345),
-  E1-4, E2-8, E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2; then X-3, N-1, N-2, X-7, X-2, X-5, W-1, W-2;
-  X-4+6 and Q-3 last. (owner decision)
-- I-1 comes after C-2 and before N-1 (D-336), and E2-8 also builds the playground memory of D-335. (proposal)
+- Order since 2026-12-26 (D-356, D-359), which replaces the ones above: C-1c, C-1d, E1-3b, E1-4, E4-10, C-6, E2-8,
+  E4-8, the rest of C-5a, C-5b, E2-9, C-4, X-1, E4-9, C-2, I-1, X-3, K-1, B-5, N-1, N-2, X-7, X-2, X-5, O-1, W-1,
+  W-2, R-1, X-4+6, Q-3; then L-1 to L-3, B-1 to B-4 and B-6. (owner decision)
+- Accounts come before E2-8 because evaluations need classes and names: built after them, the exam pages, the monitor
+  and the export would all be opened again. X-4+6 and Q-3 stay last, so that they cover everything. (owner decision)
+- I-1 comes after C-2 and before X-3 (D-336, D-356), and E2-8 also builds the playground memory of D-335. (proposal)
 - The final review is in the last week of January 2027 and no date drives the build: the aim is a product that
   colleges can install and run. No slice is cut. (owner decision, 2026-12-23, D-334)
 
@@ -997,7 +1023,8 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | GET /api/problems/{id}/cases/{case_no} | section 19's practice, lab and staff rows | input and expected output, each cut at 4 KiB | 200; 404 for every refusal | E4-8 | proposal |
 | GET /api/resources, GET /api/queue | any; blocked | plan 10.2 | 200 | E4-2+3 | proposal |
 | GET /api/admin/workers | administrators; blocked | every live worker and those lost in the last hour: job, attempt, last heartbeat, status; at most 200 | 200; 403 | C-3 | proposal (D-322) |
-| PUT /api/admin/policy, GET /api/admin/status | administrators; faculty for the status; blocked | e2.set_policy, e2.admission_state() | 200; 400; 403 | E4-2+3 | proposal |
+| PUT /api/admin/policy, GET /api/admin/status | administrators; faculty for the status; blocked | e2.set_policy, e2.admission_state(); the status also carries watchdog_s, the seconds since the watchdog's last look (null while none runs), and alerts, the whole list that staff pages get (C-1c, D-359) | 200; 400; 403 | E4-2+3; C-1c | proposal; the two fields owner decisions |
+| POST /api/admin/resume | administrators; blocked | ends a pause of admission: asks what the server's start asks of Docker (e1.check_sandboxes, outside E2's lock), then e2.resume_admission(); nothing when nothing is paused (D-360) | 200 {paused: false}; 403; 409 with the reason while no program can start, and admission stays paused; 503 while another resume asks | C-1c | owner decision (D-360); the 503 proposal |
 | POST /api/jobs/{id}/cancel | owner, administrators; blocked | plan 10.2 | 202; 403; 404; 409 | X-1 | proposal |
 | GET /api/evaluations | everyone; evaluation (only the open one while a lab sitting is open) | students: published evaluations they may join or start; faculty: their own; administrators: all | 200 [{lab_session_id, title, kind, opens_at, closes_at, duration_s, status, my_sitting}] | E4-8 | proposal |
 | POST /api/evaluations/{id}/sittings | students; always | e2.join (lab) or e2.start (practice), with the token's hash and the client's address | 201 {sitting_id, deadline, server_now}; 403 roster or IP range; 409 already joined, outside the window, a lab sitting open, a draft | E4-8 | proposal |
@@ -1035,6 +1062,7 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 | E2Port.announce(lab_session_id, text, by), rejudge(lab_session_id, problem_id, by), cancel_rejudge(lab_session_id, problem_id, by), undo_end_now(lab_session_id, by), release(lab_session_id, results, cases, by), record_flags(sitting_id, counts); every control method takes request_id | section 13 | E2-8 | proposal |
 | E2Port.set_reserve(lab_session_id, on, by) | the reserve switch, in memory (section 15) | E2-9 | proposal |
 | E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases are hidden | E2-8 | proposal |
+| E1Port.check_sandboxes() | read-only: asks the runner what the server's start asks (Docker answers, on cgroup version 2, the image is there); ApiError 409 in its words while no program can start; up to 20 s, so never under a lock | C-1c | owner decision (D-360) |
 | E1Port.publish_problems(problem_ids, by) | visibility bank, idempotent; EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
 
 ## 18. Pages
@@ -1051,7 +1079,7 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 | problems.html, problem.html?id=, playground.html | everyone outside a lab sitting | section 6 | C-2 | owner decision |
 | jobs.html, job.html?id= | everyone outside a lab sitting; until C-2 faculty and administrators only | own jobs (all for faculty and administrators, with filters and the CSV export, read on demand); a job with its facts, history, attempts and verdicts; from C-2 also the students' own jobs, the compile log, the Run results and the first failing case | C-3, C-2 | owner decision (D-316, D-328) |
 | system.html | everyone, students seeing only their own jobs | capacity bars with the reserve, queue in policy order, running jobs, admission | review pages | owner decision |
-| admin.html | administrators | the monitor's parts with every running job's student, language and resources, the workers, the policy switch; alerts and event delays from C-1c (D-333), exam mode from E2-9, cancel from X-1 | C-3 | owner decision |
+| admin.html | administrators | the monitor's parts with every running job's student, language and resources, the workers, the policy switch; the alerts in words with how long ago the server checked itself, the last 50 events with their delay, and Resume while admission is paused (C-1c, D-333, D-359, D-360); exam mode from E2-9, cancel from X-1 | C-3; C-1c | owner decision |
 | authoring pages | faculty | section 13's setup and section 12's reference solution | X-3 | owner decision |
 | notebook.html | everyone outside a lab sitting | section 8 | N-1, N-2 | owner decision |
 
@@ -1071,8 +1099,8 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-1 and W-2 show them in a native
 Built by: E4-2+3 (the frame, login throttle, request limits, headers), E4-4 (the hub's checks), E4-8 (sittings,
 binding, drafts, cases), E4-9 (the bank's first failing case), E2-7 (the active-job check before the lock), E2-8
 (ownership of problems in evaluations, the Submit cap), E1-2 and E1-3 (case files never shown through a link), E1-4
-(the publication check), C-1 (uvicorn's options), X-1, X-3; pages hide what the API refuses and show text as text:
-C-5a, C-5b, C-2, C-3.
+(the publication check), C-1 (uvicorn's options), E4-10 (accounts), X-1, X-3; pages hide what the API refuses and show
+text as text: C-5a, C-5b, C-2, C-3, C-6.
 
 **Roles**
 
@@ -1088,6 +1116,28 @@ C-5a, C-5b, C-2, C-3.
   a practice evaluation also bank problems. Request models never carry faculty_id, status, cases_released_at or
   results_held, which change only through their controls (publish, release, hold). The owner of a problem may fix
   its cases during an evaluation and then rejudge it; nobody else may. (proposal)
+
+**Accounts** (D-357; the rules are owner decisions, their numbers and mechanisms proposals for E4-10's plan)
+
+- Sign in stays as it is built: a user ID, the USN for a student, and a password. There is no email, since a lab may
+  have no Internet.
+- Only students sign up. An administrator makes every teacher's and administrator's account.
+- A teacher makes a class, gives it the class list (a CSV file of USN and name) and opens its sign up, which shows a
+  class code for the projector. It ends after 2 hours, or when the teacher ends it.
+- To sign up, a student gives the USN, the class code and a password of their own, of 8 characters to 72 bytes. A USN
+  on the class list gets a working account at once, with the list's name. Any other waits until a teacher of the class
+  or an administrator accepts it, and can do nothing until then.
+- A sign up never takes over a USN that has an account. The teacher sees who signed up, when and from which address, so
+  a classmate who took someone's USN is found, and the account reset.
+- A personal code, for one student and one use, covers the rest: a forgotten password, a taken USN, and a class whose
+  teacher wants something stricter than one code for all. Staff never see or choose a student's password.
+- A change of password asks for the old one and ends the user's other login sessions. Blocking an account ends all of
+  them; its jobs and marks stay.
+- What staff do to an account is kept: who, what, to whom and when.
+- While no administrator exists, the server shows a one-time setup code in its own window only, and the setup page asks
+  for it. So nobody on the network can claim a new server first.
+- Sign up is public, so it gets its own rows in section 21 with E4-10: 300 students behind one address can sign up
+  within a few minutes; its password hashes share the login's 4 places; waiting accounts have a cap.
 
 **Login and request limits**
 
@@ -1204,12 +1254,12 @@ failure.
 | A Run near the deadline | a Submit replaces its student's own queued Run, and a Run already past queued runs beside the Submit (section 15), so no Run of the student keeps them from submitting before the deadline. | owner decision |
 | An extension after the deadline | SittingSweep (section 13) closes expired sittings every 30 s with an end event and a push; extending everyone also reopens the sittings that ended by the deadline in the last 15 min, and the answer counts the sittings extended and reopened. | proposal |
 | Nobody can join at opens_at | before publishing, faculty runs the preflight (section 13): the address the server sees for the request, the window against server_now and its time zone, the roster count, free disk, capacity and R in slots; a refused join logs join_refused with its reason and address. On WSL2 the server needs mirrored networking or a bridged VM, so that the TCP peer is the student's PC; otherwise the IP range sees every client as the gateway (C-4). | proposal |
-| The sandbox cannot start (Docker down, an image missing) | a start failure ends its job as D-06 says (cancelled, "sandbox failed to start", no requeue); after 3 start failures within 60 s E1 pauses admission (reason "sandbox failing") and alerts staff, so queued jobs wait instead of failing one by one; an administrator resumes once a test job starts, and 3 more failures after the resume pause it again (D-216, owner decision); a failure of one job's or problem's own files is alerted for that job and pauses nothing (D-219, D-221); faculty may rejudge the jobs that failed. | proposal |
-| A stall inside E2's lock | a submit waits for E2's lock at most 3 s, then answers 503 with Retry-After (section 15); C-1's watchdog alerts when E2's lock has been held over 5 s or the last cycle is over 5 s old with jobs queued, and admission_state() carries both ages for the admin status; the runbook forbids an open psql transaction during a live evaluation. A lock_timeout and a statement_timeout per transaction stay proposals for the X slices. | proposal |
-| The server restarts mid-exam | sittings, deadlines and events are in the database and drafts on disk; reconciliation settles every job before admission resumes, and a job lost to the restart is requeued and spends a retry (FR-14); pages see the server offline while it starts (uvicorn binds after the lifespan's startup, to check on the lab PC), reconnect with backoff and jitter and refetch; timers continue from the stored deadlines; reconcile_done logs its counts and ms and alerts staff when an evaluation is live; the monitor shows the downtime and faculty may extend. | proposal |
+| The sandbox cannot start (Docker down, an image missing) | a start failure ends its job as D-06 says (cancelled, "sandbox failed to start", no requeue); after 3 start failures within 60 s E1 pauses admission (reason "sandbox failing") and alerts staff, so queued jobs wait instead of failing one by one; an administrator presses Resume on the console, which asks Docker first and refuses in its words while no program can start (D-360), and 3 more failures after the resume pause it again (D-216, owner decision); a failure of one job's or problem's own files is alerted for that job and pauses nothing (D-219, D-221); faculty may rejudge the jobs that failed. | proposal |
+| A stall inside E2's lock | a submit waits for E2's lock at most 3 s, then answers 503 with Retry-After (section 15); C-1c's watchdog alerts when E2's lock has been held over 5 s, a submit waited over 2 s for it, or the last cycle is over 5 s old with jobs queued, and admission_state() carries both ages for the admin status; the runbook forbids an open psql transaction during a live evaluation. A lock_timeout and a statement_timeout per transaction stay proposals for the X slices. | proposal |
+| The server restarts mid-exam | sittings, deadlines and events are in the database and drafts on disk; reconciliation settles every job before admission resumes, and a job lost to the restart is requeued and spends a retry (FR-14); pages see the server offline while it starts (uvicorn binds after the lifespan's startup, to check on the lab PC), reconnect with backoff and jitter and refetch; timers continue from the stored deadlines; reconcile_done logs its counts and ms; staff are alerted when a lab session is open and when the start found jobs that were cut off (server_restarted), also those who connect later (C-1c); the monitor shows the downtime and faculty may extend. | proposal |
 | A second server process starts by mistake | C-1 takes a session advisory lock before reconciliation and refuses to start without it, so a second process never reconciles the first one's jobs. | proposal |
-| The disk fills | log rotation is C-1's (logging's rotating handler); E1-3 caps /out; a draft save answers 507 and the page shows "not saved"; the preflight shows free disk; PGDATA sits on its own volume; scripts/backup.sh copies the database and the drafts before a lab evaluation, every 15 min during it and after it (C-4); a pause of admission on low disk joins X-2's health guard. | proposal |
-| A database or host stall stops heartbeats | the sweep marks nobody lost for LOST_AFTER_S after its own tick ran late by more than half of it or failed, since that is a stall, not a lost worker; heartbeats and the sweep use their own pool of 2 connections; more than 3 workers lost within 10 s alerts staff (E4-5+6+7). | proposal |
+| The disk fills | log rotation is C-1's (logging's rotating handler); E1-3 caps /out; a draft save answers 507 and the page shows "not saved"; the preflight shows free disk; PGDATA sits on its own volume; scripts/backup.sh copies the database and the drafts before a lab evaluation, every 15 min during it and after it (C-4); a pause of admission on low disk joins X-2's health guard. C-1c alerts when the disk has under 15% and under 20 GiB free, when it does not answer for 30 s, when server.log cannot be written and when the database refuses writes. | proposal |
+| A database or host stall stops heartbeats | the sweep marks nobody lost for LOST_AFTER_S after its own tick ran late by more than half of it or failed, since that is a stall, not a lost worker; heartbeats and the sweep use their own pool of 2 connections; more than 3 workers lost within 10 s alerts staff (E4-5+6+7). A server that stood still for over 5 s, a laptop's sleep included, is one alert, server_stalled, and every age of the watchdog starts again (C-1c). | proposal |
 | The database drops while a job's end is saved | E1 retries the save with backoff for up to 60 s, since the results are already on disk; if it still fails, the job goes back to E4 (reopen_worker), whose sweep treats it as a lost worker and requeues it (FR-14), or, while the database stays down, it waits for the reconciliation at startup; staff are alerted either way. A database or connection error never fails or cancels a job by itself (CLAUDE.md invariant 10, D-222, D-223). | owner decision; the 60 s a proposal |
 | A faculty mistake | end now can be undone for 10 min; an extension takes a negative n, never below now plus 60 s; every control carries a request_id, so a repeat applies once; the confirmation names the new deadline and the sittings it touches; end now and an extension over 30 min alert the evaluation's staff (section 13). | proposal |
 | A rejudge storm or a rejudge during the window | its jobs are class 3, outside the reserve, so live class-1 work is not slowed; they are inserted 100 a transaction, releasing E2's lock between batches, at most 2,000 a rejudge, the count shown before it starts; cancel rejudge cancels its queued jobs; their events carry rejudge_of, and a page waits only for the job it sent, so a rejudge never disables a Run or a Submit; results take the newest rejudge. | proposal |
@@ -1219,16 +1269,24 @@ failure.
 | An extension during a pending submit | the submit holds the sitting row FOR SHARE; the extension waits for it, or the submit waits for the extension; a submit refused at the old deadline passes when sent again after the extension. | proposal |
 | The reserve is mis-sized | R follows the roster and a lower-class job may use the reserve before opens_at only if it ends by then (section 15); an administrator can switch the reserve off for an evaluation; exam_reserve logs every change of the live set and of R. | proposal |
 | The monitor goes stale | the feed never dies: it logs a failing row or tick once per change and goes on; every push carries a sequence number and sent_at, so the page shows its age; reloads get the board cached in the last second, not a fresh query; hub_slow_client_closed logs a dropped slow client; after a restart, last activity reads "unknown since the restart". | proposal |
-| The server clock steps | every close writes ended_at = greatest(started_at, least(clock_timestamp(), deadline)), so a backward step cannot fail an end now (section 16); C-1's watchdog compares time.time() with time.monotonic() every second and alerts on a step over 2 s; the preflight shows the time sync; faculty extends by a forward step. | proposal |
+| The server clock steps | every close writes ended_at = greatest(started_at, least(clock_timestamp(), deadline)), so a backward step cannot fail an end now (section 16); C-1c's watchdog compares time.time() with time.monotonic() every second and alerts on a step over 2 s, and when the database's clock has been over 2 s from the server's for 60 s; the preflight shows the time sync; faculty extends by a forward step. | proposal |
 | Client clock skew | deadlines are compared in the database with clock_timestamp(); the page counts with the offset from server_now; client clocks never decide. | owner decision |
 | A closed tab, or a shared lab PC | the token in localStorage reopens the sitting in the same browser on the same PC; the bound session expires 2 minutes after the deadline and ends with the sitting, and "leave this PC" clears the page's storage (section 19). | proposal |
 
-- Alerts, each an ERROR line and an alert event on the staff topic: admission_loop_died; admission_cycle_failed
-  while it repeats, again every 60 s; admission_in_doubt older than 30 s; submit_commit_unknown; after_commit_failed;
-  stop_not_confirmed; 3 sandbox start failures within 60 s; E2's lock held over 5 s or a submit waiting over 2 s; a
-  queue_resync that pushed jobs; more than 3 workers lost within 10 s; the oldest class-1 wait over 20 s; free disk
-  under 15%; a clock step; a server started while an evaluation is live; end now; an extension over 30 min. C-1
-  builds the watchdog and the staff topic's alert; each owning slice emits its own. (proposal)
+- Alerts (C-1c, D-359; docs/plans/C-1c.md has each kind's limit, its closest normal event and its words): one watchdog
+  thread looks at the server once a second and reads only memory; the disk and the database are asked on threads of
+  their own. An alert is raised at once and again every 60 s while it holds, and is over after 10 s clear; after
+  a sleep of the PC only once its cause was seen to end, though every other age starts again, and never while its check
+  cannot look. Staff pages
+  get the whole list as one message, right after the hello and at most once a second: those that hold, and the last 32
+  others of 24 hours, at most 8 of a kind. The hub raises watchdog_silent when no look came for 15 s. Each alert is a
+  line in server.log too.
+- The kinds: the loops and threads of E2 and E4 (died, failing, silent), E2's lock and a job in doubt, a pause of
+  admission, a queue that stands, programs that end by the server's fault, uploads and request threads all taken,
+  recovery, the clocks, a server that stood still, the disk, server.log, the database, the instance lock, the event loop
+  and the hub, internal errors, refused connections, and those that E1, E2, recovery and the login raise where they
+  happen. Still to come with their slices: the oldest class-1 wait over 20 s (E2-9); end now, and an extension over
+  30 min (E2-8, E4-8; D-361); the limit on requests (C-1d).
 - Runbooks in the README (C-4): a stuck lock holder (pg_stat_activity, pg_blocking_pids, pg_terminate_backend); an
   accidental end now or extension; a Docker or image outage; a full disk; a restart or a double start during a
   live evaluation; a clock step; restoring the database and the drafts from the last backup, rehearsed once on the
@@ -1253,9 +1311,9 @@ failure.
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
 | Run and Submit requests | 1 per 2 s a student (staff exempt), a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits and for students only (D-226); the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
-| Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351); proposal (D-353) |
+| Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351, D-353) |
 | A request's head and body | a head of 16 KiB in 10 s; a JSON body in 10 s, an upload's in 130 s; one request at a time, no trailers | one parse of 16 KiB | deadlines and caps before more is parsed | C-1a | owner decision (D-346) |
-| Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB and one answer | the longest paused is cut | C-1a | owner decision (D-346); proposal (what counts, D-352) |
+| Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB and one answer | the longest paused is cut | C-1a | owner decision (D-346; what counts, D-352) |
 | A live socket's frames | 100 a second, 16 messages waiting, 256 KiB unread | 128 KiB queued a socket | slices of 4 KiB; 1008 or a cut past a limit | C-1a | owner decision (D-346, D-350) |
 | Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
 | Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |
@@ -1278,7 +1336,7 @@ failure.
 | A rejudge | one job per original submission | its jobs end | E2-8 | proposal |
 | An open sitting | one row; two fields in E4's memory; one hub subscription per connection; drafts on disk | memory when the sitting ends; the subscription when the connection closes; drafts once results are released | E2-8, E4-4, E4-8 | proposal |
 | SittingSweep | one indexed UPDATE every 30 s while an evaluation is live, one push per sitting it ends | the cycle ends | E2-8 | proposal |
-| C-1's watchdog | one thread, one check a second (E2's lock age, the last cycle's age, the clock) | holds nothing per job | C-1 | proposal |
+| The watchdog (C-1c) | one thread that looks once a second and reads only memory, one probe thread for the disk and one for the database with one SELECT every 10 s, one writer for the server's window; no writes | two clock reads each time E2's lock is used; one entry while a job's recover runs, gone when it ends; nothing for a queued job | C-1c | D-359 |
 
 ## 22. Conflicts with the code and their resolutions
 
@@ -1327,5 +1385,6 @@ failure.
 - B-3: memory per case, if it can be measured per case; test_results would gain peak_ram_mib, a schema change.
   (owner decision; the column proposal)
 - B-4: a growth curve of time against an optional input size per case. (owner decision)
-- B-5: a similarity report of the final submissions after a lab evaluation. (owner decision)
+- B-5: moved up to section 9, For the product (D-356): the copy check of the final submissions after a lab evaluation.
+  (owner decision)
 - B-6: student-made mock tests from bank topics. (owner decision)

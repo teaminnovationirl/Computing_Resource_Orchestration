@@ -31,6 +31,7 @@ from app.common.clock import Clock, RealClock
 from app.common.db import Tx, open_pool, tx
 from app.common.logging import log
 from app.common.ports import engines
+from app.common.types import Failing
 from app.config import Config
 
 POOL_SIZE: Final = 2  # decision 7
@@ -312,6 +313,21 @@ class LivenessSweep(threading.Thread):
         self._failed_since = 0.0
         self._pass_failure: tuple[str, str] | None = None
         self._hand_failure: tuple[str, str] | None = None
+        self._failing: Failing | None = None  # replaced whole, so another thread reads both fields of one moment
+        self._looked_at = 0.0
+
+    def failing(self) -> Failing | None:
+        """When a sweep last failed, and whether none has succeeded since; None before the first failure (C-1c)."""
+        return self._failing
+
+    def last_look(self) -> float:
+        """When a sweep last looked at the workers and came to an end, the thread's start before the first. A tick that is
+        late, fails or finds the database's clock jumped looks at nobody, however regularly it comes (C-1c)."""
+        return self._looked_at
+
+    def calm_since(self) -> float:
+        """The last stall, or the thread's start: the recovery pass waits its grace from there (D-224)."""
+        return self._calm_since
 
     def stop(self, timeout: float) -> bool:
         """End the sweep: wake its wait, then wait up to timeout seconds for a tick in progress. True once the
@@ -334,7 +350,7 @@ class LivenessSweep(threading.Thread):
         log.info("liveness_sweep_stopped", engine="E4")
 
     def _ticks(self) -> None:
-        self._calm_since = self._clock.monotonic()
+        self._calm_since = self._looked_at = self._clock.monotonic()
         due = self._first_tick if self._first_tick is not None else self._calm_since + self._period
         while True:
             if self._clock.wait(self._stopping, max(0.0, due - self._clock.monotonic())):
@@ -369,6 +385,7 @@ class LivenessSweep(threading.Thread):
         except Exception as exc:  # noqa: BLE001 (section 20: a failed tick never ends the sweep; logged once per change)
             self._stall(now, "failed", self._tick_failed(exc))
             return
+        self._looked_at = self._clock.monotonic()
         self._tick_recovered()
         for worker in lost:
             log.warning("worker_lost", engine="E4", attempt_id=worker.attempt_id, job_id=worker.job_id,
@@ -380,6 +397,7 @@ class LivenessSweep(threading.Thread):
     def _tick_failed(self, exc: Exception) -> bool:
         """Count a failed tick; log it with its traceback when the failure starts or changes. True when logged."""
         failure = failure_key(exc)
+        self._failing = Failing(self._clock.monotonic(), True)
         if self._tick_failure is None:
             self._failed_since = self._clock.monotonic()
         self._failed_ticks += 1
@@ -395,6 +413,8 @@ class LivenessSweep(threading.Thread):
         log.info("sweep_tick_recovered", engine="E4", failed_ticks=self._failed_ticks,
                  failed_s=round(self._clock.monotonic() - self._failed_since, 3))
         self._tick_failure = None
+        if self._failing is not None:
+            self._failing = self._failing._replace(still=False)
         self._failed_ticks = 0
 
     def _hand(self, worker: Lost) -> None:

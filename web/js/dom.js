@@ -18,6 +18,13 @@ export function setText(node, value) {
   return node;
 }
 
+// setText() for a text that is written again and again: one that stays is left alone, so that a selection in it stays and a
+// screen reader does not say it once more.
+export function put(node, value) {
+  if (node.textContent !== String(value ?? '')) setText(node, value);
+  return node;
+}
+
 export function setHref(node, value) {
   if (!SITE_PATH.test(value)) throw new Error(`refused link ${value}`);
   node.href = value;

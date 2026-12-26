@@ -35,13 +35,14 @@ class _Recorder:
 class StubE1(_Recorder):
     """Records dispatch, stop and cancel; dispatch returns attempt ids 1, 2, ...; set stop_error
     (for example StopNotConfirmed()) to make stop() fail, and cancel_error (for example E1's ApiError 409 until
-    X-1, D-212) to make cancel() fail."""
+    X-1, D-212) to make cancel() fail, and sandbox_error (E1's ApiError 409) for sandboxes that cannot start."""
 
     def __init__(self) -> None:
         super().__init__()
         self._attempt_ids = itertools.count(1)
         self.stop_error: Exception | None = None
         self.cancel_error: Exception | None = None
+        self.sandbox_error: Exception | None = None
 
     def dispatch(self, job_id: int, allocation_id: int, limits: Limits, file_ref: str) -> int:
         self._record("dispatch", job_id, allocation_id, limits, file_ref)
@@ -57,6 +58,11 @@ class StubE1(_Recorder):
         self._record("cancel", job_id, by)
         if self.cancel_error is not None:
             raise self.cancel_error
+
+    def check_sandboxes(self) -> None:
+        self._record("check_sandboxes")
+        if self.sandbox_error is not None:
+            raise self.sandbox_error
 
 
 class StubE2(_Recorder):

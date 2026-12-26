@@ -1,6 +1,6 @@
 """Fixtures of the E4 API tests (plan 10.9): the API on a fresh database with the stubs behind the ports, a
 DATA_DIR with its five folders, a FakeClock for the throttle and the hub, bcrypt counted by Checks, and the app's hub
-started on a loop of its own (live)."""
+started on a loop of its own (live); or a hub alone, without a database (hubs, fake)."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
@@ -20,7 +20,7 @@ from app.e2_scheduling import E2Service
 from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import Auth
 from app.e4_monitoring.hub import Hub
-from tests.e4.sockets import Driver
+from tests.e4.sockets import Driver, Tokens, hub_app, no_owner
 from tests.e4.support import CHEAP_DUMMY, Checks
 from tests.helpers import ROOT, TempDb
 
@@ -86,6 +86,33 @@ def live(app: FastAPI, clock: FakeClock) -> Iterator[Callable[..., Driver]]:
     yield start
     for driver in started:
         driver.close()
+
+
+@pytest.fixture
+def tokens() -> Tokens:
+    return Tokens()
+
+
+@pytest.fixture
+def hubs(clock: FakeClock, tokens: Tokens) -> Iterator[Callable[..., Driver]]:
+    """Starts hubs on the FakeClock with the Tokens' access query, no owner and close_wait_s 0.2 unless given; all
+    stopped after."""
+    started: list[Driver] = []
+
+    def start(**kwargs: Any) -> Driver:
+        hub = Hub(clock, **{"load": tokens.load, "owns": no_owner, "close_wait_s": 0.2, **kwargs})
+        driver = Driver(hub_app(hub), hub)
+        started.append(driver)
+        return driver
+
+    yield start
+    for driver in started:
+        driver.close()
+
+
+@pytest.fixture
+def fake(hubs: Callable[..., Driver]) -> Driver:
+    return hubs()
 
 
 @dataclass

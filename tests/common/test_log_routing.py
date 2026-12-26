@@ -2,11 +2,14 @@
 lines, as a failed startup's traceback must, and the file rotates."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import stat
 import sys
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +17,7 @@ import pytest
 
 import app.common.logging as logging_module
 from app.common.clock import FakeClock
-from app.common.logging import PEER_WARNING_S, configure, log
+from app.common.logging import PEER_WARNING_S, WINDOW_LINES, configure, log, not_rotated, unwritten, wait_written
 from tests.helpers import logged, reset_logging
 
 
@@ -198,3 +201,275 @@ def test_a_peers_uvicorn_lines_cannot_flood_server_log(tmp_path: Path):
     assert [line["event"] for line in lines if line["event"] != "Invalid HTTP request received."] == [
         "Unsupported upgrade request.", "Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)",
         "Exception in ASGI application\n", "Exception in ASGI application\n"]
+
+
+def in_time(call: Callable[[], object]) -> None:
+    """call on a thread of its own; real seconds bound only a failing test, whose call hangs."""
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive(), "the call hangs"
+
+
+@contextlib.contextmanager
+def paused_window(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
+    """sys.stdout as a window that takes no output: a pipe, and the descriptor of its other end, which nobody reads yet.
+    No fixture: pytest puts its own stdout back between a fixture's set-up and the test. The end is closed before anything
+    else is undone, so a write that still hangs fails instead of holding the tests."""
+    reader, writer = os.pipe()
+    window = open(writer, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", window)
+    try:
+        yield reader
+    finally:
+        monkeypatch.undo()
+        os.close(reader)
+        in_time(reset_logging)
+        with contextlib.suppress(OSError):
+            window.close()
+
+
+def test_a_window_that_takes_no_output_stops_no_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Catches a paused window (text selected in the old Windows console, or Ctrl+S) that stops every thread that logs,
+    and with them the whole server (the incident-thinker's third finding): 5,000 lines return at once and server.log has
+    them all. Once the window takes output again it shows the newest lines and says how many it missed."""
+    shown = bytearray()
+    with paused_window(monkeypatch) as other_end:
+        def read() -> None:
+            while b'"n": 4999}' not in shown:
+                shown.extend(os.read(other_end, 65536))
+
+        configure(tmp_path)
+        in_time(lambda: [log.info("filler", n=n) for n in range(5000)])
+        assert len(logged(tmp_path / "logs" / "server.log", "filler")) == 5000
+        in_time(read)
+    seen = [json.loads(line) for line in shown.decode().splitlines()]
+    numbers = [line["n"] for line in seen if line["event"] == "filler"]
+    missed = sum(line["lines"] for line in seen if line["event"] == "window_lines_missed")
+    assert numbers == sorted(numbers) and numbers[-WINDOW_LINES:] == list(range(3000, 5000))
+    assert missed == 5000 - len(numbers) > 0
+
+
+def test_a_window_that_never_takes_output_again_costs_a_stop_one_second(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch):
+    """Catches a stop that waits for a paused window for ever: the writer gets WINDOW_STOP_S, once, although its handler
+    hangs on four loggers and each of them closes it."""
+    waits: list[float | None] = []
+    real_join = threading.Thread.join
+
+    def join(self: threading.Thread, timeout: float | None = None) -> None:
+        if self.name == "log-window":
+            waits.append(timeout)
+            timeout = 0.05
+        real_join(self, timeout)
+
+    with paused_window(monkeypatch):
+        configure(tmp_path)
+        in_time(lambda: [log.info("filler", n=n, pad="x" * 100) for n in range(WINDOW_LINES)])
+        monkeypatch.setattr(threading.Thread, "join", join)
+        in_time(reset_logging)
+    assert waits == [logging_module.WINDOW_STOP_S]
+
+
+def test_a_library_without_a_logger_of_its_own_here_never_writes_to_stderr(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]):
+    """The code review's finding 2. Catches logging's last resort, a write to stderr on the calling thread: a malformed
+    upload makes python_multipart warn, a paused window blocks its request thread, and 16 of them hold every place for
+    uploads. The line goes to server.log, each kind once a minute."""
+    clock = FakeClock(1000.0)
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])  # pytest's own
+    configure(tmp_path, clock=clock)
+    try:
+        parser = logging.getLogger("python_multipart.multipart")
+        for n in range(500):
+            parser.warning("Expected boundary character 45, got %d at index 2" % n)
+        parser.info("not this one")
+        clock.advance(PEER_WARNING_S)
+        parser.warning("Expected boundary character 45, got 1 at index 2")
+        log.info("ours")
+    finally:
+        reset_logging()
+    assert logging.getLogger().handlers == []
+    lines = [json.loads(line) for line in (tmp_path / "logs" / "server.log").read_text(encoding="utf-8").splitlines()]
+    assert [(line["event"], line.get("held_back")) for line in lines] == [
+        ("Expected boundary character 45, got 0 at index 2", None),
+        ("Expected boundary character 45, got 1 at index 2", 499), ("ours", None)]
+    assert "boundary" not in capfd.readouterr().err
+
+
+def test_a_thread_that_dies_is_in_the_log_and_waits_for_no_window(json_log: Path, monkeypatch: pytest.MonkeyPatch):
+    """The code review's findings 3 and 8. Catches Python's own answer, a traceback on stderr: a paused window blocks it,
+    so a loop that died counts as alive, and the cause is in no file."""
+    blocked = threading.Event()
+
+    class Paused:
+        def write(self, _text: str) -> int:
+            assert blocked.wait(30)
+            return 0
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stderr", Paused())
+
+    def loop() -> None:
+        raise RuntimeError("the loop broke")
+
+    before = threading.excepthook
+    with logging_module.dead_threads_logged():
+        thread = threading.Thread(target=loop, name="admission", daemon=True)
+        thread.start()
+        thread.join(10)
+        died = not thread.is_alive()
+        blocked.set()
+        thread.join(10)
+    assert died and threading.excepthook is before
+    [line] = logged(json_log, "thread_died")
+    assert (line["thread"], line["error"]) == ("admission", "RuntimeError: the loop broke")
+    assert "in loop" in line["traceback"]
+
+
+def _filled(clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """server.log about to rotate, with two old files."""
+    monkeypatch.setattr(logging_module, "LOG_MAX_BYTES", 2000)
+    monkeypatch.setattr(logging_module, "LOG_BACKUPS", 2)
+    configure(tmp_path, clock=clock)
+    folder = tmp_path / "logs"
+    n = 0
+    while not (folder / "server.log.2").exists():
+        log.info("filler", n=n, pad="x" * 50)
+        n += 1
+    return folder
+
+
+def _numbers(file: Path) -> list[int]:
+    return [json.loads(line)["n"] for line in file.read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_server_log_that_somebody_holds_open_loses_no_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The code review's finding 9. Catches a rotation that shifts the old files before it knows that it can rename the
+    live one: with an editor on it, each line cost one old file and was lost itself. The lines go on into the live file,
+    and the rotation is tried again a minute later."""
+    clock = FakeClock(1000.0)
+    real, tries = os.replace, 0
+    held = True
+
+    def rename(source: Any, target: Any, **_kwargs: Any) -> None:
+        nonlocal tries
+        if held and Path(source).name == "server.log":
+            tries += 1
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        real(source, target)
+
+    try:
+        folder = _filled(clock, tmp_path, monkeypatch)
+        old = {name: _numbers(folder / name) for name in ("server.log.1", "server.log.2")}
+        monkeypatch.setattr(os, "rename", rename)
+        monkeypatch.setattr(os, "replace", rename)
+        for n in range(1000, 1100):
+            log.info("filler", n=n, pad="x" * 50)
+        assert {name: _numbers(folder / name) for name in old} == old
+        assert _numbers(folder / "server.log")[-100:] == list(range(1000, 1100))
+        assert (unwritten(), tries) == ((0, ""), 1)
+        assert not_rotated().startswith("PermissionError: [Errno 13] The process cannot access")
+        held = False
+        log.info("filler", n=1100)
+        assert _numbers(folder / "server.log.1") == old["server.log.1"]
+        clock.advance(60.0)
+        log.info("filler", n=1101)
+        assert not_rotated() == ""
+    finally:
+        reset_logging()
+    assert _numbers(folder / "server.log") == [1101]
+    assert _numbers(folder / "server.log.1")[-101:] == list(range(1000, 1101))
+    assert _numbers(folder / "server.log.2") == old["server.log.1"]
+
+
+def test_an_old_file_that_somebody_holds_open_stays_and_no_line_is_lost(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """Catches the renamed live file overwritten by the next one while an editor holds server.log.1."""
+    clock = FakeClock(1000.0)
+    real = os.replace
+    held = True
+
+    def replace(source: Any, target: Any, **_kwargs: Any) -> None:
+        if held and Path(source).name == "server.log.1":
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        real(source, target)
+
+    try:
+        folder = _filled(clock, tmp_path, monkeypatch)
+        first = _numbers(folder / "server.log.1")
+        monkeypatch.setattr(os, "rename", replace)
+        monkeypatch.setattr(os, "replace", replace)
+        for n in range(1000, 1100):
+            log.info("filler", n=n, pad="x" * 50)
+            clock.advance(10.0)
+        assert _numbers(folder / "server.log.1") == first
+        held = False
+        clock.advance(60.0)
+        for n in range(1100, 1102):
+            log.info("filler", n=n)
+    finally:
+        reset_logging()
+    kept = [n for file in folder.iterdir() for n in _numbers(file)]
+    assert sorted(n for n in kept if n >= 1000) == list(range(1000, 1102))
+    assert unwritten() == (0, "")
+
+
+def test_a_line_that_cannot_be_written_is_counted_with_its_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                  capsys: pytest.CaptureFixture[str]):
+    """Catches a full disk, or an editor that holds server.log open at its rotation, seen by nobody: logging's own answer
+    is a traceback on stderr, which a paused window blocks as well. The lines are counted with the last reason, and the
+    count stands when lines can be written again."""
+    configure(tmp_path)
+    try:
+        assert unwritten() == (0, "")
+        log.info("before")
+        [file] = [handler for handler in logging_module.LOGGER.handlers if isinstance(handler, logging.FileHandler)]
+
+        def full(_record: logging.LogRecord) -> bool:
+            raise OSError(28, "No space left on device")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(file, "shouldRollover", full)
+            log.info("lost")
+            log.info("lost")
+        log.info("after")
+        assert unwritten() == (2, "OSError: [Errno 28] No space left on device")
+    finally:
+        reset_logging()
+    assert "Traceback" not in capsys.readouterr().err
+    lines = (tmp_path / "logs" / "server.log").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["event"] for line in lines] == ["before", "after"]
+
+
+def test_wait_written_waits_while_another_thread_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Catches a disk that hangs in the middle of a write to server.log unseen (disk_silent): wait_written(), which the
+    disk's probe calls after it has read the free space, returns only once no write is in progress."""
+    configure(tmp_path)
+    writing, let_go = threading.Event(), threading.Event()
+    [file] = [handler for handler in logging_module.LOGGER.handlers if isinstance(handler, logging.FileHandler)]
+
+    def slow(_record: logging.LogRecord) -> bool:
+        writing.set()
+        assert let_go.wait(10)
+        return False
+
+    monkeypatch.setattr(file, "shouldRollover", slow)
+    writer = threading.Thread(target=log.info, args=("slow",))
+    waiter = threading.Thread(target=wait_written, daemon=True)
+    try:
+        wait_written()  # nothing is written: at once
+        writer.start()
+        assert writing.wait(10)
+        waiter.start()
+        waiter.join(0.2)
+        assert waiter.is_alive()
+        let_go.set()
+        waiter.join(10)
+        assert not waiter.is_alive()
+    finally:
+        let_go.set()
+        writer.join(10)
+        reset_logging()

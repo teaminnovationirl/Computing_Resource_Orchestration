@@ -55,6 +55,10 @@ def admission_events(stubs: Stubs) -> list[dict[str, Any]]:
     return [e for e in stubs.hub.events if e["type"] == "admission"]
 
 
+def resync_alerts(stubs: Stubs) -> list[dict[str, Any]]:
+    return [e for e in stubs.hub.events if e["type"] == "alert"]
+
+
 def job_events(stubs: Stubs, job_id: int) -> list[tuple[str, str]]:
     return [(e["state"], e["reason"]) for e in stubs.hub.events if e.get("job_id") == job_id]
 
@@ -445,6 +449,48 @@ def test_the_resync_pushes_a_job_missing_from_the_queue_once_every_30_s(
     assert ids(e2_stubbed.queue.in_fifo_order()) == [second]
     lines = [line for line in logged(json_log, "queue_resync") if line["level"] == "WARNING"]
     assert [(line["pushed"], line["dropped"]) for line in lines] == [([orphan], []), ([second], [])]
+
+
+def test_a_resync_that_pushed_jobs_is_alerted_once_and_one_that_pushed_none_is_not(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock):
+    """Section 20 (slice C-1c). Catches jobs that were missing from the queue and nobody who learns of it, an alert at
+    every resync, and one for a resync that only dropped a cancelled job."""
+    seeded.stubs.e3.snapshot_value = free(cpu=50)  # nothing fits, so what is pushed stays queued
+    db_clock.advance(30)
+    e2_stubbed.run_cycle()
+    assert resync_alerts(seeded.stubs) == []
+    orphans = [make_job("queued", SMALL) for _ in range(2)]
+    db_clock.advance(30)
+    e2_stubbed.run_cycle()
+    raised = [{"type": "alert", "kind": "queue_resync", "job_id": None,
+               "detail": f"2 jobs: {orphans[0]}, {orphans[1]}"}]
+    assert resync_alerts(seeded.stubs) == raised
+    with tx("E2") as t:
+        transition(t, orphans[1], "cancelled", "E2", "test: its removal from the queue was lost")
+    db_clock.advance(30)
+    e2_stubbed.run_cycle()
+    assert ids(e2_stubbed.queue.in_fifo_order()) == [orphans[0]]
+    assert resync_alerts(seeded.stubs) == raised
+
+
+def test_a_resync_whose_alert_the_hub_refuses_still_starts_the_job(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, json_log: Path, monkeypatch: pytest.MonkeyPatch):
+    """Catches the alert published unguarded under E2's lock: a board that raises would end the cycle before the job it
+    has just put back is tried, and count as a failed cycle."""
+    recorded = seeded.stubs.hub.publish
+
+    def refuse(event: dict[str, Any]) -> None:
+        if event["type"] == "alert":
+            raise RuntimeError("test: the board raised")
+        recorded(event)
+
+    monkeypatch.setattr(seeded.stubs.hub, "publish", refuse)
+    orphan = make_job("queued", SMALL)
+    seeded.stubs.e3.allocate_results = [Committed(1, None)]
+    db_clock.advance(30)
+    e2_stubbed.run_cycle()
+    assert allocate_calls(seeded.stubs) == [orphan]
+    assert [line["kind"] for line in logged(json_log, "alert_failed")] == ["queue_resync"]
 
 
 def test_the_resync_runs_while_admission_is_paused_so_the_view_shows_an_orphan(

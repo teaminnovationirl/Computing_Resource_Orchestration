@@ -652,14 +652,16 @@ def test_a_failed_insert_leaves_no_job_and_removes_the_payload_folder(e2: E2Serv
     assert_invariants(settled=True)
 
 
+@pytest.mark.parametrize("board", ["works", "raises"])
 def test_a_failure_at_commit_keeps_the_payload_of_the_job_that_may_exist(
         e2: E2Service, seeded: TempDb, tmp_path: Path, json_log: Path, monkeypatch: pytest.MonkeyPatch,
-        spool: Spool):
+        spool: Spool, board: str):
     """Catches the payload removed when COMMIT may have succeeded: here COMMIT succeeds and its
     acknowledgement is lost, so tx() raises before any hook runs, as after a real failed COMMIT.
     Deleting the folder would leave a queued job with no source: it stays, submit_commit_unknown names
     it, and neither a job_state event nor a queue push goes out: the job waits for rebuild() at the next
-    start (E2-4)."""
+    start (E2-4). Staff get one alert (slice C-1c), and a board that raises changes nothing of all this, the
+    error that the page gets among it."""
     real_tx, real_commit = service.tx, psycopg.Connection.commit
     armed: list[bool] = []
 
@@ -678,6 +680,11 @@ def test_a_failure_at_commit_keeps_the_payload_of_the_job_that_may_exist(
 
     source = spool(C_SOURCE)
     monkeypatch.setattr(service, "tx", watch)
+    def refuse(_event: dict[str, Any]) -> None:
+        raise RuntimeError("test: the board raised")
+
+    if board == "raises":
+        monkeypatch.setattr(seeded.stubs.hub, "publish", refuse)
     monkeypatch.setattr(psycopg.Connection, "commit", commit_then_lose_the_acknowledgement)
     with pytest.raises(psycopg.OperationalError):
         e2.submit(STUDENT, SAMPLE, source)
@@ -687,7 +694,11 @@ def test_a_failure_at_commit_keeps_the_payload_of_the_job_that_may_exist(
     assert [(line["level"], line["payload_path"], "traceback" in line)
             for line in logged(json_log, "submit_commit_unknown")] == [("ERROR", payload_path, True)]
     assert logged(json_log, "submit_failed") == []  # the job may exist: not a failure
-    assert seeded.stubs.hub.events == [] and logged(json_log, "submit") == [] and len(e2.queue) == 0
+    assert seeded.stubs.hub.events == ([] if board == "raises" else [
+        {"type": "alert", "kind": "submit_commit_unknown", "job_id": None, "detail": f"{STUDENT.user_id}, {SAMPLE.workload_type}"}])
+    assert [line["kind"] for line in logged(json_log, "alert_failed")] == (
+        ["submit_commit_unknown"] if board == "raises" else [])
+    assert logged(json_log, "submit") == [] and len(e2.queue) == 0
     assert_invariants(settled=True)
 
 
