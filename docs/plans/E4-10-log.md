@@ -160,3 +160,13 @@ Finding 6 was checked: with FOR NO KEY UPDATE taken from both of the staff route
 - One race more, a block of a teacher beside their request to open a sign up, 100 turns, the sign up first in 59 of them. Each of its two bugs was planted once and put back: without the look at the teacher under the class's lock a sign up stays open (turn 8), without the classes' lock before the teacher's row it deadlocks (turn 7).
 - The import's statement count is now measured with students who wait with the class's own code, so that every statement of an import runs: 8, and 9 with the route's own check, for 1 row as for 500.
 - Assertions that changed with the behaviour, none weakened: lists of events name `joined` too; a student of another class is refused, not left waiting; the page of an account is compared whole as an administrator reads it, and a test of its own says what a teacher reads.
+
+## Part 2, the pages (C-6)
+
+### Steps 10 to 12
+
+- Tests first for each page: the pages before login and the account (Node 267 to 296 passed), the class pages (329), the people pages (350, 0 failed). tests/web/test_pages.py: 47 passed; it now also compares the words of every event kind and the copied limits with the server's. ruff 0.
+- Shared parts: form.js (a form that sends itself, with the 429 retry the login page had), ask.js (the question before what ends something, and the one box that shows a personal code). Every personal code is asked for in the same words on the class page and on a person's page.
+- The log's notes for C-6 are on the pages: at 100 waiting the class page says that the class list needs no place there; a student who waits with another class's code is told apart, with the way back; the account page says that a new password ends the other logins and not this one.
+- Seen in Edge at 1280 and 360 px on a server of its own (orch_e410, 562 accounts): no page scrolls sideways, no console error. Found by looking and put right: the buttons of a student's row broke into single letters on a phone, the button of the sign up form was under the fold.
+- Changed while writing the tests: the history's times carry their day, since a history spans weeks; the ids of the people filters have a prefix, since `status` is the page's status line.

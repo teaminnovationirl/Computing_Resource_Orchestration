@@ -1,13 +1,14 @@
 // The frame of every page after login (D-293): GET /api/me first (no token, no request: the login, D-294), then the
-// header (the pages of the user's role, the user and role as text, Log out), the one polite live status line, and main.
-// Which pages a role sees is a convenience: the server's routes decide what it may read (PRODUCT_SPEC section 19).
+// header (the pages of the user's role, the user's name, which leads to the account, and role as text, Log out), the one
+// polite live status line, and main. frame() is what the pages before a login have of it. Which pages a role sees is a convenience: the server's routes decide what it may read (PRODUCT_SPEC section 19).
 import { api, dropToken, landing, runtime, toLogin, token } from './api.js';
 import { el, put } from './dom.js';
 
 export const ADMINISTRATORS = ['administrator'];
 export const STAFF = ['faculty', 'administrator'];
 const PAGES = [  // name, path, label, and the roles that have it in their menu: null is everyone (D-328)
-  ['admin', '/admin.html', 'Console', ADMINISTRATORS], ['jobs', '/jobs.html', 'Job log', STAFF],
+  ['admin', '/admin.html', 'Console', ADMINISTRATORS], ['people', '/people.html', 'People', ADMINISTRATORS],
+  ['classes', '/classes.html', 'Classes', STAFF], ['jobs', '/jobs.html', 'Job log', STAFF],
   ['playground', '/playground.html', 'Playground', null], ['system', '/system.html', 'System monitor', null]];
 const TONES = ['live', 'wait', 'error', 'info'];
 const LOGOUT_WAIT_S = 5;  // Log out's longest wait for its answer (a proposal); the login opens after it all the same
@@ -50,6 +51,20 @@ export function reloadWhenRestored(stale) {
     document.body.replaceChildren();
     location.reload();
   });
+}
+
+// leave() when the page is left, before the browser may keep it in its memory: for what no page may hold there, a password
+// or a code (D-310).
+export function whenLeft(leave) {
+  window.addEventListener('pagehide', leave);
+}
+
+// {main, status} of a page before any login: the header has the system's name alone.
+export function frame(current) {
+  const status = statusLine();
+  const main = el('main', { id: 'main', class: `page page-${current}` });
+  document.body.replaceChildren(el('header', { class: 'site' }, el('p', { class: 'wordmark' }, 'CROsystem')), status.node, main);
+  return { main, status };
 }
 
 // {me, main, status} once GET /api/me answered, else null: no token or a 401 opened the login; any other answer is
@@ -99,7 +114,7 @@ function header(current, me) {
   return el('header', { class: 'site' },
     el('p', { class: 'wordmark' }, 'CROsystem'),
     el('nav', { aria: { label: 'Pages' } }, ...links),
-    el('p', { class: 'who' }, el('span', { class: 'who-user', text: me.user_id }), ' ',
-      el('span', { class: 'who-role', text: me.role })),
+    el('p', { class: 'who' }, el('a', { class: 'who-user', href: '/account.html', text: me.name ?? me.user_id,
+      aria: current === 'account' ? { current: 'page' } : {} }), ' ', el('span', { class: 'who-role', text: me.role })),
     logout);
 }

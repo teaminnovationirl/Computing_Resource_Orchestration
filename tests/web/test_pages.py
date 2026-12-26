@@ -10,7 +10,7 @@ import errno
 import re
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Final
+from typing import Final, get_args
 
 import httpx
 import pytest
@@ -22,8 +22,10 @@ from starlette.routing import Match, Mount
 from app.config import Config
 from app.e1_execution.docker_runner import DOCKER_CALL_S
 from app.e1_execution.judge import _NAMES as VERDICT_WORDS
+from app.e4_monitoring.accounts import CLASS_CODE, PERSONAL_CODE, WAITING_MAX, Kind
 from app.e4_monitoring.alerts import KEPT_S
 from app.e4_monitoring.api import CSP, JOBS_PAGE, WORKERS_MAX
+from app.e4_monitoring.classlist import LIST_MAX_BYTES
 from app.e4_monitoring.hub import PING_EVERY_S, WATCHDOG_SILENT_S
 from app.e4_monitoring.joblog import KINDS, LANGUAGES
 from app.main import WEB, create_app
@@ -33,9 +35,14 @@ PINNED: Final = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
 # The slice's files, part by part (D-225): A's base and login, B's playground, C's monitor
 SLICE: Final = ("index.html", "css/app.css", "js/api.js", "js/live.js", "js/dom.js", "js/page.js", "js/login.js",
                  "playground.html", "js/playground.js", "system.html", "js/system.js", "js/words.js", "js/table.js",
-                 "jobs.html", "js/jobs.js", "job.html", "js/job.js", "admin.html", "js/admin.js", "js/board.js", "js/alerts.js")
-# Section 18's names (D-293, D-328)
-PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html", "jobs.html", "job.html", "admin.html"})
+                 "jobs.html", "js/jobs.js", "job.html", "js/job.js", "admin.html", "js/admin.js", "js/board.js", "js/alerts.js",
+                 "signup.html", "js/signup.js", "setup.html", "js/setup.js", "account.html", "js/account.js", "js/form.js",
+                 "classes.html", "js/classes.js", "class.html", "js/class.js", "people.html", "js/people.js", "person.html",
+                 "js/person.js", "js/ask.js")
+# Section 18's names (D-293, D-328; C-6)
+PAGE_NAMES: Final = frozenset({"index.html", "playground.html", "system.html", "jobs.html", "job.html", "admin.html",
+                               "signup.html", "setup.html", "account.html", "classes.html", "class.html", "people.html",
+                               "person.html"})
 # Sinks that parse markup or run text as code (C-5a's innerHTML check, D-292); a comment naming one fails too
 FORBIDDEN_JS: Final = {
     "innerHTML": re.compile(r"\binnerHTML\b"),
@@ -57,6 +64,8 @@ PAGE_LITERAL: Final = re.compile(r"['\"`]/?([A-Za-z0-9_-]+\.html)\b")
 COPIED: Final = {("board.js", "JOBS_PAGE"): JOBS_PAGE, ("jobs.js", "JOBS_PAGE"): JOBS_PAGE,
                  ("board.js", "WORKERS_MAX"): WORKERS_MAX,
                  ("alerts.js", "SILENT_S"): int(WATCHDOG_SILENT_S), ("alerts.js", "KEPT_S"): int(KEPT_S),
+                 ("signup.js", "CLASS_CODE"): CLASS_CODE, ("signup.js", "PERSONAL_CODE"): PERSONAL_CODE,
+                 ("class.js", "WAITING_MAX"): WAITING_MAX, ("class.js", "LIST_MAX_BYTES"): LIST_MAX_BYTES,
                  ("playground.js", "SOURCE_MAX_BYTES"): Config.source_max_bytes,
                  ("playground.js", "STDIN_MAX_BYTES"): Config.stdin_max_bytes}
 
@@ -388,6 +397,14 @@ def test_the_consoles_waits_fit_what_they_wait_for():
     assert _number("alerts.js", "FRESH_S") > _number("board.js", "POLL_S")
     assert _number("live.js", "SILENT_S") > 2 * PING_EVERY_S
     assert PING_EVERY_S < _number("alerts.js", "HEARD_S") < _number("live.js", "SILENT_S")
+
+
+def test_every_kind_of_account_event_has_its_words():
+    """Catches a kind added to account_events that a student's page would show by its database name (C-6)."""
+    text = (WEB / "js" / "words.js").read_text(encoding="utf-8")
+    table = re.search(r"^export const EVENTS = \{(.*?)\};", text, re.M | re.S)
+    assert table is not None
+    assert {kind for kind, _ in re.findall(r"(\w+): '([^']+)'", table.group(1))} == set(get_args(Kind))
 
 
 @pytest.mark.parametrize(("name", "words"), [("KINDS", KINDS), ("LANGUAGES", LANGUAGES)])

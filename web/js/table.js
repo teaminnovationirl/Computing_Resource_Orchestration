@@ -14,7 +14,8 @@ export function table(id, label, heads) {
 }
 
 // One row an item, in the items' order. cellsOf(item) gives a text for each cell, or {text, class, label, href} (label
-// is the cell's heading where the row is shown as a block), or {node} for an element made anew each time.
+// is the cell's heading where the row is shown as a block), or {node} for an element; one that stays is left in its place,
+// with the focus of what it holds.
 export function drawRows(body, items, keyOf, cellsOf) {
   const held = body.contains(document.activeElement) ? document.activeElement : null;
   const kept = new Map([...body.children].map((row) => [row.getAttribute('data-key'), row]));
@@ -45,10 +46,11 @@ function fill(row, n, { text = '', class: name = '', label, href, node }) {
   cell.className = name;
   if (label !== undefined) attr(cell, 'data-label', label);
   if (node !== undefined) {
-    cell.replaceChildren(node);
+    if (cell.childNodes.length !== 1 || cell.firstChild !== node) cell.replaceChildren(node);
     return;
   }
   let place = cell;
+  if (href === undefined && cell.children[0] !== undefined) cell.replaceChildren();  // it held an element until now
   if (href !== undefined) {
     place = cell.children[0];
     if (place === undefined) {

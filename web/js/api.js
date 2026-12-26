@@ -95,7 +95,7 @@ export async function download(path, name) {
   return { status: done.status, data: null, retryAfterS: done.retryAfterS };
 }
 
-async function request(path, { method = 'GET', json, form, auth = true, file = false, signal }) {
+async function request(path, { method = 'GET', json, form, raw, type, auth = true, file = false, signal }) {
   const headers = { Accept: 'application/json' };
   const held = auth ? token() : null;
   if (held !== null) headers.Authorization = `Bearer ${held}`;
@@ -105,6 +105,9 @@ async function request(path, { method = 'GET', json, form, auth = true, file = f
     body = JSON.stringify(json);
   } else if (form !== undefined) {
     body = form;  // the browser writes the multipart type and its boundary
+  } else if (raw !== undefined) {
+    headers['Content-Type'] = type;
+    body = raw;  // a chosen file, sent as it is
   }
   let reply;
   try {
