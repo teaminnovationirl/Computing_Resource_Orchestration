@@ -69,9 +69,11 @@ def test_a_server_that_started_with_an_administrator_has_no_code(client, db, has
     assert administrators(db) == [] and hashes.calls == 0
 
 
-def test_a_wrong_code_costs_no_hash_and_counts_as_a_failed_login(client, db, clock, hashes: Hashes, unclaimed):
-    for _ in range(FAILURES_PER_KEY):
-        reply = set_up(client, "222222222222")
+def test_five_wrong_codes_start_a_delay_whatever_the_id(client, db, clock, hashes: Hashes, unclaimed):
+    """Without a hash. Catches a delay counted by the ID typed, which is free to choose here: a new one each time would be
+    a guess, and a line of server.log, as fast as the network allows."""
+    for n in range(FAILURES_PER_KEY):
+        reply = set_up(client, "222222222222", f"ADM00{n}")
         assert (reply.status_code, reply.json()) == (401, {"error": WRONG_CODE})
     refused = set_up(client)
     assert (refused.status_code, refused.json()) == (429, {"error": THROTTLED}) and hashes.calls == 0

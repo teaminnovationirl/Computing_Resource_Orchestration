@@ -129,6 +129,7 @@ Finding 6 was checked: with FOR NO KEY UPDATE taken from both of the staff route
 
 - Tests first: 19 failed. Security finding 1 is real, not only traced: the teacher's request got the new administrator's personal code. The race for the 500th student passed at once, as the lock was there; without it both ways fail (2 failed).
 - The first run of the touched files: 1 failed, 527 passed, 1 skipped. The fix of security finding 4 had taken the wrong setup codes out of the log too, and test_setup.py asks for them; only wrong personal codes for nobody's ID are DEBUG now. 1fa69ba was committed before that result was read, so that commit alone is red.
+- The automatic security review of 249dc2d, one finding (medium), adopted: wrong setup codes were counted by the ID typed, so a new ID each time went past the delay, with a line of server.log each. They are counted for the address now, whatever the ID; seen red first. The full suite had begun: stopped at 9 % and started again on the final code.
 - reach() is asked again under the account's lock, in a statement of its own. An account whose role changed while an administrator waited is a 409 to look at again, since the administrators' lock must come before the row's.
 - Assertions changed with the behaviour, none weakened: five wrong codes now delay the next code, not the login (D-379); a refusal of a list without headings ends with what to do.
 

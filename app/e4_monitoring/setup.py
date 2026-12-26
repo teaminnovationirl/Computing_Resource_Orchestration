@@ -25,6 +25,7 @@ from app.e4_monitoring.classlist import typed_name
 DONE: Final = "this server is set up already: log in, or ask its administrator for an account"
 WRONG_CODE: Final = "the setup code is wrong: it is in the server's window, and new at each start"
 ID_TAKEN: Final = "somebody has this ID already: choose another one"
+ANY_ID: Final = "the setup code"  # what a wrong code is counted by, with its address: no user ID, which its sender chooses
 
 _ADMINISTRATOR: Final = "SELECT 1 FROM users WHERE role = 'administrator' AND status = 'active' LIMIT 1"
 _MAKE: Final = ("INSERT INTO users (user_id, role, name, status, password_hash) VALUES (%s, 'administrator', %s, 'active', %s) "
@@ -55,14 +56,14 @@ class Setup:
 
     def set_up(self, auth: Auth, code: str, user_id: str, name: str, password: str, address: str) -> Login:
         """The first administrator, active and logged in. ApiError: 400 for a field that cannot be; 401 for a wrong code,
-        which counts as a wrong personal code; 409 when there is an administrator, or somebody has this ID; 429 while the
-        throttle refuses, or without a place for the hash."""
+        which counts for its address, whatever the ID; 409 when there is an administrator, or somebody has this ID; 429
+        while the throttle refuses, or without a place for the hash."""
         expected = self._code
         if expected is None:
             raise ApiError(409, DONE)
         typed, given = typed_id(user_id), typed_code(code, PERSONAL_CODE, "code")
         named, secret = typed_name(name), new_password(password, typed)
-        with auth.trial(auth.codes, typed, address) as seen:
+        with auth.trial(auth.codes, ANY_ID, address) as seen:
             seen.outcome = secrets.compare_digest(given, expected)
         if not seen.outcome:
             auth.report(seen, None, address, "setup_failed")
