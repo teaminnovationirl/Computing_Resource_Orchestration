@@ -370,8 +370,9 @@ def test_faults_in_a_row_count_attempts_and_users_and_a_good_end_ends_the_row():
     assert faults.in_a_row() == (10, 1)
 
 
-def test_ends_at_once_are_each_counted_once(short_turns: None):
-    """Supervisors end attempts on threads of their own: 8 at once, 100 times."""
+def test_ends_at_once_are_each_counted_once():
+    """Supervisors end attempts on threads of their own: 8 at once, 100 times. It cannot show a missing lock: CPython 3.13
+    changes threads only at calls and loops, and none falls inside these steps (tried in C-1c, with short_turns too)."""
     for _ in range(RACES):
         faults, barrier = ServerFaults(), threading.Barrier(8)
 

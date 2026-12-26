@@ -129,6 +129,7 @@ Read also: "The reset scripts rebuild DB_NAME" and "Hooks" under This machine an
 ## X-1
 
 - For X-1, from C-1c's plan: a cancel's stop is no fault of the server, so it must not count in E1's ServerFaults (the alert jobs_failing).
+- For X-1, from C-1c's code review (pass 2, finding 9): the alert stop_not_confirmed that E1 raises ends only with a recover of that job. A cancel whose stop is not confirmed must either leave the job for Recovery or send the alert's end itself, or the alert holds until a restart.
 
 - For X-1 (D-122), from E4-3: POST /api/jobs/{id}/cancel is built: an ended job 409 at once, a queued or admitted one through e2.cancel_queued() (True: 202 cancelled; IllegalTransition: 409 'the job is being admitted: try again' with job_id; at most E2_CALLS_MAX 4 inside E2's lock, else 503), allocated, running and released through e1.cancel(), which answers 409 with job_id until X-1 replaces it (202 cancelling after); the owner or an administrator only, another student's job 404; a student's cancels at the rate of their POSTs. queue_view() gives QueueEntry only: position is the index + 1, the wait clock.time() - submitted_at (D-126), served from a view shared for 1 s. The admission state (paused, reason, policy, in_doubt) reaches pages through admission events (D-123); GET /api/admin/status adds E2Port.admission_state()'s lock and cycle ages and the counts of queued and running jobs.
 - For X-1: cancel (FR-10) replaces E1Service.cancel's 409 (D-212): the supervisor gets plan 9.5's cancel flag (step 1 and the finish table's cancel row) and plan 9.9's two cancel tests; a job cancelled while running loses its Run inputs or python_ml archive after the COMMIT that cancels it (D-199, Files.drop_ended_job_files) and its folder is cut down as an ended one's (prune, D-215); check that the caller owns the job, or is staff, before e1.cancel or e2.cancel_queued. For E2-8: a sitting's queued Runs cancelled at its end go through E2's `_cancel_in()`, which removes them the same way.
@@ -181,6 +182,7 @@ No note of its own. Read: "For E1-4 (D-201)" under E1-4; "For E1-3b (D-262" unde
 ## X-2
 
 - For X-2, from C-1c's plan (D-360, the owner's amendment 1): its plan says which pauses its guard may end, since docs/IMPLEMENTATION_PLAN.md section 10.8 would end any, an administrator's own and "sandbox failing" included.
+- For X-2, from C-1c's code review (pass 2, finding 3): POST /api/admin/resume reads the pause, asks Docker for up to 20 s and then ends whatever pause is in force. With a second thing that pauses, it must end only the one it read: compare the reason under E2's lock and answer 409 when it changed.
 - For X-2, from C-1c's plan (the incident-thinker): right programs get "time limit exceeded" because the PC is slow, and nobody notices. X-2 watches the PC's load; a check on verdicts alone would only guess, and 14 starts at once come close to it.
 
 ## X-5
