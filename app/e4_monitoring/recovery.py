@@ -288,7 +288,7 @@ class Recovery:
         with self._lock:
             self._began[job_id] = self._clock.monotonic()
         try:
-            recover(job_id, reason, retries)
+            outcome = recover(job_id, reason, retries)
         except Exception as exc:  # noqa: BLE001 (decision 5: kept for the next pass, logged once per change)
             self._failed(job_id, reason, retries, exc)
         else:
@@ -296,8 +296,10 @@ class Recovery:
                 self._kept.pop(job_id, None)
                 self._failures.pop(job_id, None)
                 self._raising_since.pop(job_id, None)
+                ours = ("stop_not_confirmed", job_id) in self._alerted
                 self._alerted -= {(kind, job_id) for kind in ("stop_not_confirmed", "recover_failing")}
-            _over("stop_not_confirmed", job_id)  # E1's supervisor may have raised it, so it is said every time
+            if ours or outcome != "requeued_since":  # E1's supervisor raises it too, so it ends with every stop; but this
+                _over("stop_not_confirmed", job_id)  # outcome stopped nothing, and the job's new attempt may still run
             _over("recover_failing", job_id)
         finally:
             self._settle(partial(self._recover_ended, job_id))
@@ -515,6 +517,7 @@ def _restarted(counts: dict[str, int], broken: list[str]) -> None:
     parts = [*([f"jobs cut off: {', '.join(cut)}"] if cut else []),
              *([f"broken rules: {', '.join(sorted(set(broken)))}"] if broken else [])]
     if parts:
+        log.warning("server_restarted", engine="E4", detail="; ".join(parts))
         _alert("server_restarted", None, "; ".join(parts))
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import secrets
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -202,6 +203,16 @@ def docker_ready(tmp_path_factory: pytest.TempPathFactory) -> None:
         DockerRunner(Config(data_dir=tmp_path_factory.mktemp("docker-check"))).check()
     except SandboxError as error:
         pytest.fail(f"the docker tests need Docker and the judge image: {error}", pytrace=False)
+
+
+@pytest.fixture
+def short_turns() -> Iterator[None]:
+    """Threads change every microsecond instead of every 5 ms: a few additions fit into one turn, so without this a race
+    over a missing lock never shows (C-1c's code review, pass 2, finding 2)."""
+    before = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    yield
+    sys.setswitchinterval(before)
 
 
 @pytest.fixture

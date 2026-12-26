@@ -1034,7 +1034,7 @@ class Supervisor:
             self._remove_run()
         finally:
             if trip:
-                self._pause_admission()
+                self._pause_admission(error)
 
     def _cancel(self, reason: str, end_reason: str) -> tuple[str, str] | None:
         """The attempt's end and allocated to cancelled, in one tx("E1"); the job's type and user, or None when the job
@@ -1065,9 +1065,9 @@ class Supervisor:
             log.exception("admission_state_failed", engine="E1", job_id=self.job_id)
             return None
 
-    def _pause_admission(self) -> None:
-        """The breaker tripped (section 20): admission is paused, unless it is paused already, and staff alerted;
-        then the breaker reads admission's state at each failure. A pause that cannot be made is alerted as such
+    def _pause_admission(self, error: BaseException | None) -> None:
+        """The breaker tripped (section 20): admission is paused, unless it is paused already, and staff alerted, with the
+        last failure's words: Docker and a full disk both pause as SANDBOX_FAILING (C-1c's code review); then the breaker reads admission's state at each failure. A pause that cannot be made is alerted as such
         (admission_pause_failed, not sandbox_failing), and the next failure tries it again (the silent-failure review
         of E1-2)."""
         log.error("sandbox_failing", engine="E1", job_id=self.job_id, failures=BREAKER_FAILURES,
@@ -1085,7 +1085,7 @@ class Supervisor:
                 self._ctx.breaker.paused()
             else:
                 self._ctx.breaker.pause_failed()
-        self._alert("sandbox_failing" if paused else "admission_pause_failed")
+        self._alert("sandbox_failing" if paused else "admission_pause_failed", error)
 
     # ---- shared ----------------------------------------------------------------------------------------------
 
@@ -1101,10 +1101,13 @@ class Supervisor:
             return False
         return True
 
-    def _alert(self, kind: str) -> None:
+    def _alert(self, kind: str, error: BaseException | None = None) -> None:
         """An alert event for staff (section 20), shaped as plan 10.6's; outside every transaction. Never raises."""
+        event: dict[str, object] = {"type": "alert", "kind": kind, "job_id": self.job_id}
+        if error is not None:
+            event["detail"] = f"{type(error).__name__}: {(str(error).strip().splitlines() or [''])[0]}"
         try:
-            engines().e4.publish({"type": "alert", "kind": kind, "job_id": self.job_id})
+            engines().e4.publish(event)
         except Exception:  # noqa: BLE001 (a hub that is down must not stop the attempt's end)
             log.exception("alert_failed", engine="E1", job_id=self.job_id, kind=kind)
 

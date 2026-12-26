@@ -452,7 +452,7 @@ def test_a_released_job_whose_last_end_is_e1s_is_left_alone_and_not_counted(
 # ---- what staff learn of a restart (slice C-1c) ---------------------------------------------------------------------
 
 def test_a_start_that_finds_cut_off_jobs_says_so_and_one_that_finds_none_says_nothing(
-        db: TempDb, data: Path, restart: Callable[[], Restarted]):
+        db: TempDb, data: Path, restart: Callable[[], Restarted], json_log: Path):
     """Catches a crash that nobody learns of (a colleague starts the server again, and the running programs were lost),
     and an alert after every planned restart with nothing running: the second start finds only queued jobs."""
     make_job("queued")
@@ -463,6 +463,8 @@ def test_a_start_that_finds_cut_off_jobs_says_so_and_one_that_finds_none_says_no
     assert (counts["running"], counts["allocated"], counts["violations"]) == (2, 1, 0)
     assert alerts(db, "server_restarted") == [
         {"type": "alert", "kind": "server_restarted", "job_id": None, "detail": "jobs cut off: 1 allocated, 2 running"}]
+    [line] = logged(json_log, "server_restarted")  # PRODUCT_SPEC section 20: every alert is a line in server.log too
+    assert (line["level"], line["detail"]) == ("WARNING", "jobs cut off: 1 allocated, 2 running")
     db.stubs.hub.events.clear()
     counts = reconcile(restart().recovery, Config(data_dir=data))
     assert counts == dict.fromkeys(counts, 0) and alerts(db, "server_restarted") == []

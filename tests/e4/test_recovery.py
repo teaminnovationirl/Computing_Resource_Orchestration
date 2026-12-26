@@ -992,6 +992,19 @@ def test_a_recover_that_returns_ends_the_alerts_of_its_job(db: TempDb, ports: Po
     assert_invariants(settled=True)
 
 
+def test_a_recover_that_does_nothing_ends_only_recoverys_own_alert(db: TempDb, ports: Ports, recovery: Recovery):
+    """C-1c's code review, pass 2, finding 8. Catches "over" said of a program that may still run: the job was requeued
+    since, its new attempt could not be stopped, and E1 said so; a recover from before stops nothing."""
+    job = make_job("running")
+    assert recover(job, REASON_LOST, 0) == "requeued"
+    advance(job, "running")
+    ports.calls.clear()
+    assert recovery.submit(job, REASON_LOST, 0) and recovery.wait_idle(10)
+    assert ports.ordered() == []
+    assert alerts_and_ends(db, "stop_not_confirmed") == []
+    assert_invariants()
+
+
 def test_a_pass_that_no_longer_finds_a_job_ends_its_alert(db: TempDb, ports: Ports, recovery: Recovery,
                                                           liveness: Liveness):
     """Catches allocation_leak and job_stuck that hold for ever once the pass has settled the job, one that ends while

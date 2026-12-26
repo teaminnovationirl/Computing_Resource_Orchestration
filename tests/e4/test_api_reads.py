@@ -302,8 +302,8 @@ def test_one_resume_at_a_time_asks_docker(client, db, monkeypatch: pytest.Monkey
             again = client.post("/api/admin/resume", headers=bearer(token))
         finally:
             release.set()
-        assert (again.status_code, again.json()) == (503, {"error": api.UPLOADS_BUSY})
-        assert int(again.headers["retry-after"]) > 0
+        assert (again.status_code, again.json()) == (503, {"error": "another Resume is still asking Docker: try again in 20 s"})
+        assert again.headers["retry-after"] == "20"
         assert first.result(30).status_code == 409
     assert client.post("/api/admin/resume", headers=bearer(token)).status_code == 200
 

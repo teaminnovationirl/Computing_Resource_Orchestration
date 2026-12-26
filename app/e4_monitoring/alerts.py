@@ -62,13 +62,15 @@ WORDS: Final[dict[str, Words]] = {
     "e2_lock_held": Words(
         "One step of the queue took far too long.",
         "If this comes often, close other programs and check the disk and the database.", True),
-    "submit_waiting": Words("A Run or a Submit had to wait for the queue.", "Nothing, once it is over.", True),
+    "submit_waiting": Words(
+        "A Run, a Submit or another step had to wait for the queue.", "Nothing, once it is over.", True),
     "admission_in_doubt": Words(
         "A job got its place, but the server could not confirm it. No other job starts until then.",
         "Check the database. After 2 minutes restart the server program.", True),
     "admission_paused": Words(
         "Starting jobs is paused, and jobs wait.",
-        'If the reason is "sandbox failing": start Docker, then press Resume.', True),
+        'If the reason is "sandbox failing": start Docker, or free the disk if its alert is here too. Then press Resume.',
+        True),
     "queue_standing": Words(
         "Jobs wait, none runs, and nothing is paused.", "Wait 4 minutes, then restart the server program.", True),
     "jobs_failing": Words(
@@ -140,13 +142,13 @@ WORDS: Final[dict[str, Words]] = {
     # the start's
     "server_restarted": Words(
         "The server program started again and found jobs that were cut off.",
-        "They start again by themselves, up to 2 times. If the line below names a broken rule, keep server.log."),
+        "Jobs that had not ended start again by themselves, up to 2 times. If the line below names a broken rule, keep server.log."),
     "restart_during_evaluation": Words(
         "The server program restarted while a lab session was open.", "Ask whether students lost time."),
     # E1's
     "sandbox_failing": Words(
         "3 programs in a row could not start, so starting jobs is paused.",
-        "Start Docker or build the missing image, then press Resume."),
+        "The line below says why: start Docker, build the missing image or free the disk. Then press Resume."),
     "admission_pause_failed": Words(
         "Programs cannot start, and the pause failed too.", "Start Docker, then check the database."),
     "dispatch_failed": Words("A job could not start and was cancelled.", "It has to be sent again."),
@@ -158,7 +160,7 @@ WORDS: Final[dict[str, Words]] = {
         "A job's end could not be saved.",
         "Check the database. The job is settled later, at the latest at the next start."),
     "attempt_given_back": Words(
-        "A job's end could not be saved.", "Check the database. The job runs again by itself."),
+        "A job's end could not be saved.", "Check the database. The job runs again by itself, up to 2 times."),
     "release_failed": Words(
         "A job has ended, but its CPU and memory are still booked.",
         "Nothing: they are freed by themselves within about 4 minutes."),
@@ -169,7 +171,7 @@ WORDS: Final[dict[str, Words]] = {
     # E1's and Recovery's, ended by Recovery
     "stop_not_confirmed": Words(
         "The server could not make sure that a job's program has stopped.",
-        "Check Docker. The server tries again every 30 s.", True),
+        "Check Docker. The server tries again by itself, the first time within about 4 minutes.", True),
     "recover_failing": Words(
         "A lost job cannot be put back in the queue.", "Check the database, then restart the server program.", True),
     "allocation_leak": Words(
@@ -180,7 +182,7 @@ WORDS: Final[dict[str, Words]] = {
         "Nothing: the server settles it. After 5 minutes restart the server program.", True),
     "workers_lost": Words(
         "Several running programs lost contact at once.",
-        "The PC may be overloaded. The jobs run again by themselves."),
+        "The PC may be overloaded. The jobs run again by themselves, up to 2 times."),
     "login_failures": Words("Many wrong passwords came from one address.", "Look at who sits there."),
 }
 
@@ -209,7 +211,8 @@ class _Entry:
 
 class AlertBoard:
     """The list, one per process; every method may be called from any thread. Its memory is bounded: one entry a
-    watchdog's check, at most four a job that holds an allocation, OTHERS_KEPT others and a count an hour."""
+    watchdog's check, at most four a job that holds an allocation, one a job that Recovery keeps because it cannot be put back
+    in the queue, OTHERS_KEPT others and a count an hour."""
 
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
@@ -239,7 +242,7 @@ class AlertBoard:
                 entry = self._holding.pop((kind, job_id), None)
                 if entry is None:
                     return False
-                entry.state, entry.until, entry.last = "over", at, now
+                entry.state, entry.until, entry.last = "over", max(at, entry.since), now  # a clock set back
                 self._keep(("over", entry.id), entry)
             else:
                 address, detail = _text(event.get("address")), _text(event.get("detail"))
@@ -257,7 +260,7 @@ class AlertBoard:
                     entry.times += 1
                     entry.address, entry.detail, entry.last = address, detail, now
                     if not holds:
-                        entry.until = at
+                        entry.until = max(at, entry.since)
                         self._others.move_to_end(key)
             self._rev += 1
             return True

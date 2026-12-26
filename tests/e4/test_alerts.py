@@ -188,7 +188,7 @@ def test_an_event_of_an_unknown_shape_gets_general_words_and_never_raises(board:
     assert isinstance(entry["kind"], str)
 
 
-def test_alerts_from_several_threads_are_each_counted(clock: FakeClock):
+def test_alerts_from_several_threads_are_each_counted(clock: FakeClock, short_turns: None):
     """Catches a board without a lock: engines raise from their own threads while a status read copies the list."""
     for _ in range(100):
         board = AlertBoard(clock)
@@ -210,6 +210,17 @@ def test_alerts_from_several_threads_are_each_counted(clock: FakeClock):
             thread.join(10)
         listed = board.snapshot()
         assert (listed["rev"], sorted(entry["times"] for entry in listed["alerts"])) == (40, [4, 4, 4, 4, 4, 20])
+
+
+def test_an_alert_never_ends_before_it_began(board: AlertBoard, clock: FakeClock, monkeypatch: pytest.MonkeyPatch):
+    """Catches "Over: 10:20 to 09:50" after the PC's clock was set back."""
+    board.add(alert("clocks_apart"))
+    board.add(alert("login_failures", address="10.0.0.9"))
+    real = clock.time
+    monkeypatch.setattr(clock, "time", lambda: real() - 1800.0)
+    board.add(over("clocks_apart"))
+    board.add(alert("login_failures", address="10.0.0.9"))
+    assert [(entry["since"], entry["until"]) for entry in board.snapshot()["alerts"]] == [(stamp(1000), stamp(1000))] * 2
 
 
 # --- the words --------------------------------------------------------------------------------------------------------
@@ -266,6 +277,12 @@ def test_every_kind_that_the_server_raises_has_words_without_dashes():
     for kind, words in {**WORDS, "": GENERAL}.items():
         for text in (words.what, words.do):
             assert text.endswith(".") and text.isascii() and " - " not in text and "--" not in text, (kind, text)
+
+
+@pytest.mark.parametrize("kind", ["admission_paused", "sandbox_failing"])
+def test_a_failing_start_may_be_the_disks_fault_too(kind: str):
+    """C-1c's code review, pass 2, finding 1: a disk that is full pauses under the same reason."""
+    assert "disk" in WORDS[kind].do
 
 
 @pytest.mark.parametrize("kind", ["admission_paused", "sandbox_failing"])

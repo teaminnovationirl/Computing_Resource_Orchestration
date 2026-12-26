@@ -137,7 +137,8 @@ def test_three_start_failures_pause_admission_once_and_a_success_does_not_resume
                                          ("released", "E3", "release committed")]
         assert rig.attempts(job) == [(1, None, False, "crash", None)]
     alerts = [event for event in rig.db.stubs.hub.events if event.get("type") == "alert"]
-    assert alerts == [{"type": "alert", "kind": "sandbox_failing", "job_id": jobs[2].job_id}]
+    assert alerts == [{"type": "alert", "kind": "sandbox_failing", "job_id": jobs[2].job_id,
+                       "detail": "SandboxError: Docker does not answer"}]
     assert [line["level"] for line in logged(json_log, "sandbox_failing")] == ["ERROR"]
     rig.runner.start_error = None
     ok = rig.job("cpu_bound", "prog.c", text("prog.c", "print 1"))
@@ -296,6 +297,20 @@ def test_a_pause_that_cannot_be_made_is_alerted_as_such_and_tried_again(rig: Rig
     assert logged(json_log, "admission_pause_failed")[0]["level"] == "ERROR"
 
 
+def test_a_pause_by_a_full_disk_names_the_disk(real_e2: tuple[Rig, E2Service, list[str]],
+                                               monkeypatch: pytest.MonkeyPatch):
+    """C-1c's code review, pass 2, finding 1. Catches staff sent to Docker, which answers, while the disk is full."""
+    rig, e2, _ = real_e2
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(rig.e1._ctx.files, "new_run", full)
+    admit_while_open(rig, e2)
+    [alert] = [event for event in rig.db.stubs.hub.events if event.get("kind") == "sandbox_failing"]
+    assert "No space left on device" in alert["detail"]
+
+
 def test_archives_waiting_for_e1_3b_are_no_start_failures(rig: Rig):
     """The payload.zip move: three such jobs end before start, and admission stays open."""
     for _ in range(3):
@@ -355,7 +370,7 @@ def test_faults_in_a_row_count_attempts_and_users_and_a_good_end_ends_the_row():
     assert faults.in_a_row() == (10, 1)
 
 
-def test_ends_at_once_are_each_counted_once():
+def test_ends_at_once_are_each_counted_once(short_turns: None):
     """Supervisors end attempts on threads of their own: 8 at once, 100 times."""
     for _ in range(RACES):
         faults, barrier = ServerFaults(), threading.Barrier(8)

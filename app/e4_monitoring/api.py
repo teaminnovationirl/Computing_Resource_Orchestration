@@ -92,6 +92,9 @@ ML_RETRY_AFTER_S: Final = 2
 UPLOADS_MAX: Final = 16
 UPLOADS_BUSY: Final = "the server is busy: try again"
 UPLOADS_RETRY_AFTER_S: Final = 1
+# A second Resume while one still asks Docker, which may take that long (D-360)
+RESUME_RETRY_AFTER_S: Final = 20
+RESUME_BUSY: Final = f"another Resume is still asking Docker: try again in {RESUME_RETRY_AFTER_S} s"
 # Cancels waiting inside E2's lock at once (it has no timeout, and E2 answers every submit 503 once 8 calls wait for
 # it): past it 503 at once (security review of E4-3; proposal)
 E2_CALLS_MAX: Final = 4
@@ -769,7 +772,7 @@ def post_resume(request: Request,
     any other gets 503. When nothing is paused, nothing is asked or changed."""
     user, state = signed_in(caller), state_of(request)
     if not state.resuming.acquire(blocking=False):
-        raise ApiError(503, UPLOADS_BUSY, retry_after_s=UPLOADS_RETRY_AFTER_S)
+        raise ApiError(503, RESUME_BUSY, retry_after_s=RESUME_RETRY_AFTER_S)
     try:
         admission = engines().e2.admission_state()
         if admission.paused:
