@@ -228,7 +228,8 @@ test('an answer older than the last applied one is dropped', async () => {
   await env.clock.advance(1100);
   env.admission(T(3));
   await env.clock.advance(1100);
-  env.admission(T(4));
+  env.socket.receive({ topic: 'system', seq: 9, sent_at: T(4), type: 'admission', paused: false, reason: null,
+    policy: 'fcfs', at: T(4) });  // after a gap in seq: the one read still under way may be from before it
   await flush();
   const [older, newer] = env.server.pending('GET /api/queue');
   newer.answer(200, [ENTRY(1, 5, null, 2)]);

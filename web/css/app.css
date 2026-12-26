@@ -306,7 +306,8 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
   color: var(--ink-2);
 }
 .alert p { margin: 0; overflow-wrap: anywhere; }
-.lamp { width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; border: 2px solid var(--ink-2); border-radius: 50%; }
+.heard { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.lamp { forced-color-adjust: none; width: 1.15rem; height: 1.15rem; margin-top: 0.2rem; border: 2px solid var(--ink-2); border-radius: 50%; }
 .alert-words { grid-column: 2; }
 .alert.holds { color: var(--ink); }
 .holds .lamp { border: 3px solid var(--ink); background: var(--bad); }

@@ -2,25 +2,22 @@
 // a control room: a solid lamp while one holds, a hollow one afterwards, always with the words, which are the server's
 // (app/e4_monitoring/alerts.py), so every page shows the same ones. The whole list comes over the live line and with the
 // status read; the newer one wins. Above it stands how long ago the server checked itself: when the reads fail or get no
-// answer, the page's own steady clock lets that age grow. The events are the last ones of the live line with their delay.
+// answer, the page's own steady clock lets that age grow; the words then say whether the live line still brings what is
+// new. A screen reader hears of a new alert that holds, and of nothing else here. The events are the last ones of the live line with their delay.
 // Every server text is text. The numbers here are proposals.
 import { runtime } from './api.js';
-import { append, attr, el, setHref, setText } from './dom.js';
+import { append, attr, el, put, setHref } from './dom.js';
 import { drawRows, table } from './table.js';
 import { clock, minutes, number, waited } from './words.js';
 
 const SILENT_S = 15;  // past it the age is red, as watchdog_silent is raised (hub.py's WATCHDOG_SILENT_S)
 const LATE_S = 2;  // an event that took longer is marked
-const FRESH_S = 7;  // a read each 5 s has answered by then, or the age it brought is old
+const FRESH_S = 7;  // a read each 5 s (board.js's POLL_S) has answered by then, or the age it brought is old
 const EARLIER = 5;  // of those that no longer hold, shown before the button is pressed
 const KEPT_S = 86400;  // how long the server's list goes back (alerts.py's KEPT_S)
 const EVENTS = 50;
 
 const textOf = (value) => (typeof value === 'string' ? value : '');
-
-function put(node, words) {  // a text that stays is left alone, with what is selected in it
-  if (node.textContent !== words) setText(node, words);
-}
 
 function whenOf(alert, today) {
   const from = minutes(alert.since, today);
@@ -58,8 +55,9 @@ function fill({ node, parts }, alert, today) {
 }
 
 // Appends the section to main; title is the page's, for the tab. show(list): the server's list, from either way;
-// age(seconds): the watchdog's, null while none runs; failed(): the status read failed; live(kind): connectLive's status.
-export function alertsPart(main, title) {
+// age(seconds, asked): the watchdog's, null while none runs, and when it was asked for on runtime.steady(); failed(): the
+// status read failed; live(kind): connectLive's status. say(words) tells a screen reader.
+export function alertsPart(main, title, say) {
   const heading = el('h2', { id: 'alerts-title', tabIndex: -1 }, 'Alerts');
   const check = el('p', { id: 'server-check', class: 'server-check' });
   const quiet = el('p', { id: 'alerts-quiet', class: 'summary', hidden: true });
@@ -73,13 +71,15 @@ export function alertsPart(main, title) {
   let rows = new Map();  // an entry's id: its elements
   let all = false;
   let up = false;  // the live line
-  let read = null;  // the last good status read: {age, at}
+  let frozen = false;  // by the browser, to save power: no timer and no message runs
+  let read = null;  // the last good status read: {age, at}, at: when it was asked for
   let failing = false;
+  let asking = false;  // back in view, and nothing answered yet
   let freshFrom = runtime.steady();  // the last good read, or the page's return into view
   let timer = null;
 
   function titled() {
-    const rests = !up && document.visibilityState !== 'visible';
+    const rests = (!up || frozen) && document.visibilityState !== 'visible';
     const holding = shown === null ? 0 : shown.alerts.filter((alert) => alert.state === 'holds').length;
     const mark = rests ? '(paused) ' : holding > 0 ? `(${holding}) ` : '';
     document.title = `${mark}${title}`;
@@ -103,15 +103,17 @@ export function alertsPart(main, title) {
       list.replaceChildren(...nodes);
     }
     if (inside && document.activeElement !== held) (list.contains(held) ? held : heading).focus({ preventScroll: true });
-    quiet.hidden = shown.alerts.length > 0;
+    quiet.hidden = shown.alerts.length > 0 || shown.more > 0;
     const old = Date.parse(shown.at) - Date.parse(shown.started_at) >= KEPT_S * 1000;
     put(quiet, old ? 'No alerts in the last 24 hours.'
       : `No alerts since the server started at ${minutes(shown.started_at, shown.at)}.`);
+    if (hidden === 0 && document.activeElement === earlier) heading.focus({ preventScroll: true });
     earlier.hidden = hidden === 0;
     put(earlier, all ? 'Show fewer' : `Show ${hidden} earlier ${hidden === 1 ? 'alert' : 'alerts'}`);
     attr(earlier, 'aria-expanded', all);
     more.hidden = !(shown.more > 0);
-    put(more, more.hidden ? '' : `${number(shown.more)} more came in the last 24 hours. They stand in server.log only.`);
+    put(more, more.hidden ? '' : shown.more === 1 ? '1 more is not shown. It stands in server.log.'
+      : `${number(shown.more)} more are not shown. They stand in server.log.`);
     titled();
   }
 
@@ -120,18 +122,25 @@ export function alertsPart(main, title) {
   function tell() {
     const now = runtime.steady();
     const stale = failing || now - freshFrom > FRESH_S * 1000;
+    const unanswered = 'The server does not answer this page. New alerts still come over the live line.';
     let words = '';
     let silent = true;
-    if (read === null) {
+    if (asking && !stale) {
+      words = 'Asking the server again.';
+      silent = false;
+    } else if (read === null) {
       silent = stale;
-      if (stale) words = 'The server has not answered. Whether it has alerts is not known.';
+      if (stale && shown === null) words = 'The server has not answered. Whether it has alerts is not known.';
+      else if (stale) words = up ? unanswered : 'The server does not answer this page. New problems may not show here.';
     } else if (read.age === null) {
       words = "The server's own checks do not run. New problems may not show here.";
     } else {
       const age = read.age + (stale ? (now - read.at) / 1000 : 0);
       silent = age > SILENT_S;
-      words = silent ? `The server last checked itself ${waited(age)} ago. New problems may not show here.`
-        : `The server checked itself ${waited(age)} ago.`;
+      if (!silent) words = `The server checked itself ${waited(age)} ago.`;
+      else if (!stale) words = `The server last checked itself ${waited(age)} ago. New problems may not show here.`;
+      else if (up) words = unanswered;
+      else words = `This page last heard ${waited(age)} ago that the server checks itself. New problems may not show here.`;
     }
     put(check, words);
     check.classList.toggle('silent', silent);
@@ -143,7 +152,23 @@ export function alertsPart(main, title) {
     timer = null;
     if (document.visibilityState !== 'visible') return;  // no reads either
     freshFrom = runtime.steady();
+    failing = false;
+    asking = shown !== null || read !== null;
     timer = runtime.setInterval(tell, 1000);
+    tell();
+  }
+
+  function freeze(now) {
+    frozen = now;
+    titled();
+  }
+
+  // Not the first list's: those were there before.
+  function announce(next) {
+    const same = next.started_at === shown.started_at;
+    const known = new Set(same ? shown.alerts.filter((alert) => alert.state === 'holds').map((alert) => alert.id) : []);
+    const fresh = next.alerts.filter((alert) => alert.state === 'holds' && !known.has(alert.id));
+    if (fresh.length > 0) say(fresh.length === 1 ? `New alert: ${textOf(fresh[0].what)}` : `${fresh.length} new alerts.`);
   }
 
   earlier.addEventListener('click', () => {
@@ -151,6 +176,8 @@ export function alertsPart(main, title) {
     draw();
   });
   document.addEventListener('visibilitychange', seen);
+  document.addEventListener('freeze', () => freeze(true));
+  document.addEventListener('resume', () => freeze(false));
   seen();
 
   return {
@@ -159,17 +186,21 @@ export function alertsPart(main, title) {
       if (next === null || typeof next !== 'object' || !Array.isArray(next.alerts)) return;
       if (shown !== null && next.started_at === shown.started_at && !(next.rev >= shown.rev)) return;
       if (shown !== null && next.started_at !== shown.started_at) rows = new Map();  // its ids count from 1 again
-      shown = { ...next, alerts: next.alerts.filter((alert) => alert !== null && typeof alert === 'object') };
+      const list = { ...next, alerts: next.alerts.filter((alert) => alert !== null && typeof alert === 'object') };
+      if (shown !== null) announce(list);
+      shown = list;
       draw();
     },
-    age(seconds) {
+    age(seconds, asked) {
       failing = false;
-      freshFrom = runtime.steady();
-      read = { age: Number.isFinite(seconds) ? seconds : null, at: freshFrom };
+      asking = false;
+      freshFrom = asked;
+      read = { age: Number.isFinite(seconds) ? seconds : null, at: asked };
       tell();
     },
     failed() {
       failing = true;
+      asking = false;
       tell();
     },
     live(kind) {
@@ -189,7 +220,7 @@ function nameOf(event) {
 const seconds = (delay) => (delay === null ? 'not known' : `${delay.toFixed(1)} s`);
 
 // Appends the section to main. add(event, delay): an event of the live line and how many seconds it took from its `at`
-// to this page, null when the page cannot tell.
+// to this page, null when the page cannot tell. live(kind): connectLive's status; without the line none come.
 export function eventsPart(main) {
   const summary = el('p', { id: 'event-summary', class: 'summary' }, 'No event since this page opened.');
   append(main, el('section', { class: 'events', aria: { labelledby: 'events-title' } },
@@ -197,20 +228,43 @@ export function eventsPart(main) {
     table('event-rows', 'Events table', [['Time'], ['Event'], ['Delay', 'num']])));
   let events = [];
   let count = 0;
+  let body = null;
+  let said = 'No event since this page opened.';
+  let up = null;  // the live line; null before it was up for the first time
+  let missed = false;
+
+  function tell() {
+    const line = up === false ? ' The live line is down, so none come now.'
+      : missed ? ' Those of the time without the live line are missing.' : '';
+    put(summary, `${said}${line}`);
+  }
+
   return {
+    live(kind) {
+      if (kind === 'refused') return;
+      if (kind === 'live') up = true;
+      else if (up !== null) {
+        up = false;
+        missed = true;
+      }
+      tell();
+    },
     add(event, delay) {
+      body ??= document.getElementById('event-rows');
+      if (body === null) return;  // the page was left for the login
       count += 1;
       events = [{ n: count, at: event.at, name: nameOf(event), delay }, ...events].slice(0, EVENTS);
       const late = (one) => one.delay !== null && one.delay > LATE_S;
-      drawRows(document.getElementById('event-rows'), events, (one) => one.n, (one) => [clock(one.at), one.name,
+      drawRows(body, events, (one) => one.n, (one) => [clock(one.at), one.name,
         { class: late(one) ? 'num late' : 'num', text: `${seconds(one.delay)}${late(one) ? ', late' : ''}` }]);
       const known = events.filter((one) => one.delay !== null);
       const slowest = known.reduce((most, one) => (most === null || one.delay > most.delay ? one : most), null);
       const many = events.filter(late).length;
-      setText(summary, `${count > EVENTS ? `The last ${EVENTS} events`
+      said = `${count > EVENTS ? `The last ${EVENTS} events`
         : `${count} ${count === 1 ? 'event' : 'events'} since this page opened`}.${
         slowest === null ? '' : ` The slowest: ${slowest.name}, ${seconds(slowest.delay)}.`}${
-        many === 0 ? '' : ` ${many} came late, after more than ${LATE_S} s.`}`);
+        many === 0 ? '' : ` ${many} came late, after more than ${LATE_S} s.`}`;
+      tell();
     },
   };
 }

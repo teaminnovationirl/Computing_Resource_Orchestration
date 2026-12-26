@@ -9,13 +9,18 @@
 // that falls behind and stays there hides a delay. A sent_at behind the one before it is a step of the server's clock:
 // the count starts anew. An answer over HTTP, which does not wait behind the live line's messages, sets a bound
 // (notAfter): it takes back a smaller step and the slow drift between the two clocks.
+// A server whose PC loses its power or its network sends no close, and the browser may take minutes to notice: SILENT_S
+// without a message, while the hub pings every 20 s, is a close too.
 import { runtime, toLogin, token } from './api.js';
 
 export const BACKOFF_BASE_S = 0.5;
 export const BACKOFF_CAP_S = 8;
 const UNAUTHORIZED = 4401;
 const REPLACED = 4409;
+const SILENT = 0;  // no code of the hub's: closed() for a socket that says nothing
 const CLOSING = 2;
+const SILENT_S = 45;  // a proposal: two pings missed
+const LOOK_S = 5;  // how often that is looked at
 const STEP_MS = 500;  // a proposal: a smaller step back is left to notAfter()
 const BACK = ['focus', 'pointerdown', 'keydown'];  // the window's events that bring a replaced page's user back
 
@@ -41,6 +46,8 @@ export function atMicros(at) {
 export function connectLive({ topics = [], onEvent = () => {}, onResync = () => {}, onStatus = () => {} } = {}) {
   let socket = null;
   let timer = null;
+  let watch = null;  // while there is a socket: looks for its silence
+  let heardAt = 0;  // its last message, or its beginning, on runtime.steady()
   let retries = 0;
   let waiting = false;  // after 4409, until the user comes back
   let stopped = false;
@@ -58,11 +65,17 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
     stopped = true;
     if (timer !== null) runtime.clearTimeout(timer);
     timer = null;
+    unwatch();
     for (const type of BACK) window.removeEventListener(type, back);
     document.removeEventListener('visibilitychange', back);
     const ws = socket;
     socket = null;
     if (ws !== null && ws.readyState < CLOSING) ws.close(1000);
+  }
+
+  function unwatch() {
+    if (watch !== null) runtime.clearInterval(watch);
+    watch = null;
   }
 
   function connect() {
@@ -78,12 +91,20 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
     socket = ws;
     ahead = null;
     sentAt = null;
+    heardAt = runtime.steady();
+    watch = runtime.setInterval(() => {
+      if (runtime.steady() - heardAt < SILENT_S * 1000) return;
+      closed(SILENT);  // at once: the browser tells of a close() only once the other side has answered, or much later
+      ws.close();
+    }, LOOK_S * 1000);
     onStatus('connecting');
     ws.addEventListener('open', () => {
       if (socket === ws) ws.send(JSON.stringify({ type: 'auth', token: held }));
     });
     ws.addEventListener('message', (event) => {
-      if (socket === ws) receive(ws, event.data);
+      if (socket !== ws) return;
+      heardAt = runtime.steady();
+      receive(ws, event.data);
     });
     ws.addEventListener('close', (event) => {
       if (socket === ws) closed(event.code);
@@ -135,6 +156,7 @@ export function connectLive({ topics = [], onEvent = () => {}, onResync = () => 
 
   function closed(code) {
     socket = null;
+    unwatch();
     if (stopped) return;
     if (code === UNAUTHORIZED) {
       stop();

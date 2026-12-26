@@ -10,7 +10,7 @@
 // each time, for the alerts and the watchdog's age. Every server text is text.
 import { alertsPart, eventsPart } from './alerts.js';
 import { api, runtime } from './api.js';
-import { append, attr, el, setText } from './dom.js';
+import { append, attr, el, put, setText } from './dom.js';
 import { atMicros, connectLive } from './live.js';
 import { liveText } from './page.js';
 import { drawRows, jobCell, table } from './table.js';
@@ -26,6 +26,7 @@ const TICK_MIN_PCT = 2;  // at most 50 ticks a bar
 const POLICIES = { fcfs: 'first come, first served', need: 'by need class' };
 const RESUME = 'Resume';
 const CHECKING = 'Checking Docker, up to 20 s';
+const ANSWER_S = 30;  // the longest wait for a read or for Resume (a proposal): a database that restarts takes 20 s
 const STAFF = new Set(['faculty', 'administrator']);
 
 const pct = (part, whole) => `${Math.min(100, Math.max(0, (part * 100) / whole))}%`;
@@ -65,7 +66,8 @@ export function board(page, { title, console: full = false }) {
     applyButton) : null;
   const admission = el('section', { id: 'admission', class: 'admission', hidden: !staff,
     aria: { labelledby: 'admission-title' } },
-  el('h2', { id: 'admission-title' }, 'Admission'), el('div', { class: 'admission-line' }, admState, resumeRow), admPolicy, admDoubt, form);
+  el('h2', { id: 'admission-title' }, 'Admission'),
+  el('div', { class: 'admission-line' }, admState, resumeRow), admPolicy, admDoubt, form);
   const queueSummary = el('p', { id: 'queue-summary', class: 'summary' });
   const runningSummary = el('p', { id: 'running-summary', class: 'summary' });
   const workerSummary = el('p', { id: 'worker-summary', class: 'summary' });
@@ -82,7 +84,8 @@ export function board(page, { title, console: full = false }) {
     el('h2', { id: 'workers-title' }, 'Workers'), workerSummary,
     table('worker-rows', 'Workers table', [['Job', 'num'], ['Attempt', 'num'], ['Status'], ['Last heartbeat']]));
   const grid = el('div', { class: full ? 'monitor console' : 'monitor' });
-  const alerts = full ? alertsPart(grid, title) : null;
+  const heard = el('p', { id: 'heard', class: 'heard', role: 'status' });  // for a screen reader alone
+  const alerts = full ? alertsPart(grid, title, (words) => put(heard, words)) : null;
   append(grid, el('section', { class: 'capacity', aria: { labelledby: 'capacity-title' } },
     el('h2', { id: 'capacity-title' }, 'Capacity'),
     el('p', { class: 'key' }, swatch('used'), 'in use', swatch('reserve'), 'reserved, never allocated',
@@ -90,7 +93,7 @@ export function board(page, { title, console: full = false }) {
     meters),
   admission, ...(full ? [running, workers, queue] : [queue, running]));
   const events = full ? eventsPart(grid) : null;
-  append(main, el('h1', {}, title), grid);
+  append(main, el('h1', {}, title), grid, heard);
   const queueRows = document.getElementById('queue-rows');
   const runningRows = document.getElementById('running-rows');
   const workerRows = document.getElementById('worker-rows');
@@ -101,12 +104,14 @@ export function board(page, { title, console: full = false }) {
   let applying = false;
   let resuming = false;
   let told = null;  // Apply's words in the status line: {policy, set}, until an event shows they no longer hold
+  const reading = new Map();  // the kinds with a read under way: how many, and whether to read again after them
   const asked = {};
   const applied = {};
   let capAt = null;
   let capVersion = 0;  // capacity events applied, so a resources answer in flight is dropped
   let admAt = null;
   let admVersion = 0;
+  let admShown = null;  // the state drawn last
   let policyShown = null;
   let shape = '';
   const parts = new Map();  // resource_id: the meter's elements, updated in place so a width change shows (D-305)
@@ -117,6 +122,24 @@ export function board(page, { title, console: full = false }) {
   // The connection's words again, unless a failed read is still to be repeated.
   function restore() {
     if (failed.size === 0) status.set(...live);
+  }
+
+  // One read of a kind at a time: a server that gives no answer gets no pile of them, and Resume does not wait behind it.
+  // What is asked for meanwhile is read once the answer is there. anew: beside the one under way, whose answer may be from
+  // before a gap in the events.
+  async function once(name, read, anew = false) {
+    const now = reading.get(name) ?? { count: 0, again: false };
+    if (now.count > 0 && !anew) {
+      now.again = true;
+      return;
+    }
+    now.count += 1;
+    reading.set(name, now);
+    await read();
+    now.count -= 1;
+    if (now.count > 0 || !now.again) return;
+    now.again = false;
+    once(name, read);
   }
 
   // The answer of the newest request of its kind, else null: the answer or the failure of an older one is dropped.
@@ -189,15 +212,16 @@ export function board(page, { title, console: full = false }) {
   }
 
   function drawAdmission(state) {
+    admShown = state;
     admission.hidden = false;
     const paused = state.paused === true;
-    setText(admState, paused ? `Paused: ${state.reason ?? 'no reason given'}` : 'Admitting jobs');
+    put(admState, paused ? `Paused: ${state.reason ?? 'no reason given'}` : 'Admitting jobs');
     admState.className = paused ? 'admission-state paused' : 'admission-state';
     if (resumeRow !== null) showResume(paused);
     if (admDoubt !== null) {
       const doubt = Number.isInteger(state.in_doubt) ? state.in_doubt : null;
       admDoubt.hidden = doubt === null;
-      setText(admDoubt, doubt === null ? '' : `Job ${doubt} is in doubt: its allocation is checked again next cycle.`);
+      put(admDoubt, doubt === null ? '' : `Job ${doubt} is in doubt: its allocation is checked again next cycle.`);
     }
     showPolicy(state.policy);
   }
@@ -211,7 +235,7 @@ export function board(page, { title, console: full = false }) {
   }
 
   function showPolicy(policy) {
-    setText(admPolicy, `Policy: ${named(POLICIES, policy)}`);
+    put(admPolicy, `Policy: ${named(POLICIES, policy)}`);
     if (told !== null && (policy === told.policy) !== told.set) {  // no longer set, or set though no answer came
       told = null;
       restore();
@@ -268,14 +292,14 @@ export function board(page, { title, console: full = false }) {
 
   async function readResources() {
     const version = capVersion;
-    const data = await newest('resources', () => api('/api/resources'));
+    const data = await newest('resources', () => api('/api/resources', { waitS: ANSWER_S }));
     if (Array.isArray(data) && version === capVersion) drawBars(data);
   }
 
   async function readStatus() {
     const version = admVersion;
     const from = runtime.steady();
-    const data = await newest('status', () => api('/api/admin/status'));
+    const data = await newest('status', () => api('/api/admin/status', { waitS: ANSWER_S }));
     if (data === null || Array.isArray(data)) {
       if (full && failed.has('status')) alerts.failed();
       return;
@@ -283,35 +307,37 @@ export function board(page, { title, console: full = false }) {
     if (version === admVersion) drawAdmission(data);
     if (!full) return;
     alerts.show(data.alerts);
-    alerts.age(data.watchdog_s);
+    alerts.age(data.watchdog_s, from);
     line?.notAfter(data.alerts?.at, from);
   }
 
   async function readQueue() {
-    const data = await newest('queue', () => api('/api/queue'));
+    const data = await newest('queue', () => api('/api/queue', { waitS: ANSWER_S }));
     if (Array.isArray(data)) drawQueue(data);
   }
 
   async function readJobs() {
-    const data = await newest('jobs', () => api(`/api/jobs?owner=${staff ? 'all' : 'me'}&state=running`));
+    const path = `/api/jobs?owner=${staff ? 'all' : 'me'}&state=running`;
+    const data = await newest('jobs', () => api(path, { waitS: ANSWER_S }));
     if (Array.isArray(data)) drawRunning(data);
   }
 
   async function readWorkers() {
-    const data = await newest('workers', () => api('/api/admin/workers'));
+    const data = await newest('workers', () => api('/api/admin/workers', { waitS: ANSWER_S }));
     if (Array.isArray(data?.workers)) drawWorkers(objects(data.workers), data.lost_after_s);
   }
 
   // The lists, and with them what failed to be read. The admission state is read again while it names a job in doubt:
   // each job is in doubt while it is being allocated, and no event follows when the allocation went well. The console
-  // reads it each time, so that a page whose live line was taken still gets the alerts.
+  // reads it each time, so that a page whose live line was taken still gets the alerts (all but the database's own, since
+  // the read needs the database: the words beside the alerts then say that something is wrong).
   function refresh(everything = false) {
     lastRefresh = runtime.now();
-    if (everything || failed.has('resources')) readResources();
-    if (staff && (everything || full || failed.has('status') || !admDoubt.hidden)) readStatus();
-    readQueue();
-    readJobs();
-    if (full) readWorkers();
+    if (everything || failed.has('resources')) once('resources', readResources, everything);
+    if (staff && (everything || full || failed.has('status') || !admDoubt.hidden)) once('status', readStatus, everything);
+    once('queue', readQueue, everything);
+    once('jobs', readJobs, everything);
+    if (full) once('workers', readWorkers, everything);
   }
 
   // At most one refresh per REFRESH_S; a request inside the window is served once, at its end.
@@ -416,12 +442,18 @@ export function board(page, { title, console: full = false }) {
       attr(resumeButton, 'aria-disabled', 'true');  // not disabled: the pressed button keeps the focus
       setText(resumeButton, CHECKING);
       setText(resumeSaid, '');
-      const done = await api('/api/admin/resume', { method: 'POST' });
+      put(heard, 'Checking Docker.');
+      const version = admVersion;
+      const done = await api('/api/admin/resume', { method: 'POST', waitS: ANSWER_S });
       resuming = false;
       attr(resumeButton, 'aria-disabled', 'false');
       setText(resumeButton, RESUME);
-      if (done.status === 200) readStatus();
-      else if (done.status !== 401 && !resumeRow.hidden) {
+      if (done.status === 200) {
+        if (version === admVersion) drawAdmission({ ...admShown, paused: false, reason: null });
+        admVersion += 1;  // a status asked for before this answer is older than it
+        put(heard, 'Admission goes on.');
+        once('status', readStatus, true);
+      } else if (done.status !== 401 && !resumeRow.hidden) {
         setText(resumeSaid, done.status === 0 ? 'The server did not answer. Press Resume again.'
           : typeof done.data?.error === 'string' ? done.data.error : `The server answered ${done.status}.`);
       }
@@ -446,6 +478,7 @@ export function board(page, { title, console: full = false }) {
       live = liveText(kind, detail);
       status.set(...live);
       alerts?.live(kind);
+      events?.live(kind);
     },
   });
 }

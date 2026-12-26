@@ -66,8 +66,21 @@ export function retryWaitMs(seconds) {
 // One request: {status, data, retryAfterS}. status 0 when the server did not answer; data null for a body that is
 // not JSON, never shown as markup. A 401 clears the token and opens the login when the tab still holds what the request
 // carried (D-310): no token at all included, but never a newer one than the answer is about.
-export function api(path, options = {}) {
-  return request(path, options);
+// waitS: the longest wait for the whole answer; after it the request is broken off and is status 0. Without it a server
+// whose PC is gone leaves a request open for as long as the browser likes.
+export function api(path, { waitS = null, ...options } = {}) {
+  if (waitS === null) return request(path, options);
+  const end = new AbortController();
+  return new Promise((resolve) => {
+    const timer = runtime.setTimeout(() => {
+      end.abort();
+      resolve({ status: 0, data: null, retryAfterS: null });
+    }, waitS * 1000);
+    request(path, { ...options, signal: end.signal }).then((done) => {
+      runtime.clearTimeout(timer);
+      resolve(done);
+    });
+  });
 }
 
 // One file: the answer to GET path saved whole as name, data null; any other answer, and one that broke off, saves
@@ -82,7 +95,7 @@ export async function download(path, name) {
   return { status: done.status, data: null, retryAfterS: done.retryAfterS };
 }
 
-async function request(path, { method = 'GET', json, form, auth = true, file = false }) {
+async function request(path, { method = 'GET', json, form, auth = true, file = false, signal }) {
   const headers = { Accept: 'application/json' };
   const held = auth ? token() : null;
   if (held !== null) headers.Authorization = `Bearer ${held}`;
@@ -95,7 +108,7 @@ async function request(path, { method = 'GET', json, form, auth = true, file = f
   }
   let reply;
   try {
-    reply = await fetch(path, { method, headers, body, cache: 'no-store', redirect: 'error' });
+    reply = await fetch(path, { method, headers, body, cache: 'no-store', redirect: 'error', signal });
   } catch {
     return { status: 0, data: null, retryAfterS: null };
   }

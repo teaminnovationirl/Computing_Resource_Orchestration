@@ -20,10 +20,11 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match, Mount
 
 from app.config import Config
+from app.e1_execution.docker_runner import DOCKER_CALL_S
 from app.e1_execution.judge import _NAMES as VERDICT_WORDS
 from app.e4_monitoring.alerts import KEPT_S
 from app.e4_monitoring.api import CSP, JOBS_PAGE, WORKERS_MAX
-from app.e4_monitoring.hub import WATCHDOG_SILENT_S
+from app.e4_monitoring.hub import PING_EVERY_S, WATCHDOG_SILENT_S
 from app.e4_monitoring.joblog import KINDS, LANGUAGES
 from app.main import WEB, create_app
 
@@ -369,6 +370,23 @@ def test_the_numbers_a_script_copies_are_the_servers(script: str, name: str):
     takes, or send what it refuses."""
     copies = re.findall(rf"^const {name} = (\d+);", (WEB / "js" / script).read_text(encoding="utf-8"), re.M)
     assert copies == [str(COPIED[script, name])]
+
+
+def _number(script: str, name: str) -> float:
+    text = (WEB / "js" / script).read_text(encoding="utf-8")
+    [value] = re.findall(rf"^(?:export )?const {name} = ([\d.]+);", text, re.M)
+    return float(value)
+
+
+def test_the_consoles_waits_fit_what_they_wait_for():
+    """Catches a number that another one has outgrown (C-1c's code review, pass 3, finding 13): the button names Docker's
+    two calls and gives up only after them; the age of the last look goes stale only after a missed read; the live line is
+    given up only after two missed pings."""
+    asks = int(2 * DOCKER_CALL_S)  # docker info and docker image inspect
+    assert f"'Checking Docker, up to {asks} s'" in (WEB / "js" / "board.js").read_text(encoding="utf-8")
+    assert _number("board.js", "ANSWER_S") > asks
+    assert _number("alerts.js", "FRESH_S") > _number("board.js", "POLL_S")
+    assert _number("live.js", "SILENT_S") > 2 * PING_EVERY_S
 
 
 @pytest.mark.parametrize(("name", "words"), [("KINDS", KINDS), ("LANGUAGES", LANGUAGES)])

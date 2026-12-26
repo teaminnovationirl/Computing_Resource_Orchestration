@@ -133,3 +133,82 @@ Rulings:
 - Each against only the file that should catch it, then restored (git status clean after each run): 1 to 20 of the plan (8, 12 and 19 in both places the plan names), the two of amendment 1, S1 to S3 for the system tests, 21 to 26 and seven more for the pages (no bound from the status read, an older list that wins, no "paused" in the title, Resume silent while it checks, a refusal swallowed, two presses that ask twice, Resume for faculty). 41 runs, all caught in the end.
 - 7 (the lock check reads the cycle's age) was not caught at first: the row of the table sets the lock's age and what the lock remembers together. New test test_e2s_lock_is_judged_by_its_own_age catches it.
 - 13 (the hub's check not switched off at a stop) ran first against the wrong file; test_alerts.py catches it.
+
+## Step 8: the code reviewer (2026-12-26, Opus 5.6 at high effort, on 99de525)
+
+The fixes wait until its three passes are done, so that each pass reads the same commit. Confidence in brackets.
+
+### Pass 1, the watchdog: 13 findings, no critical one
+
+1. [85] Important. An alert that still holds is shown as over after a late look: ages start again at the wake-up, a check with a limit over 10 s finds nothing, and CLEAR_S ends the alert while its cause stays (watchdog.py:272, 91-93, 305-310). Status: adapted, fixed: an alert from before a late look holds until its cause was seen to end after it (a new answer, a condition that is false), with no new alert before the full limit.
+2. [85] Important. python_multipart's own logger is not routed, so a malformed upload writes to stderr on its request thread (logging.lastResort), which a paused window blocks (logging.py:38, 284-315). Status: adopted, fixed: the root logger gets a handler that passes WARNING and above on to the two of configure(), each kind at most once a minute.
+3. [75] Minor. A loop that dies while the window is paused counts as alive, since threading's excepthook writes its traceback to stderr on the dying thread (watchdog.py:482, 542). Status: adopted, fixed: main() sets threading.excepthook to write the line thread_died through the log.
+4. [80] Minor. The watchdog's thread reads source files for a traceback before its alerts go out (watchdog.py:284, 316). Status: adopted, fixed: the traceback is formatted when its line is written.
+5. [70] Minor. clocks_apart uses the last answer of the database, however old (watchdog.py:608-611). Status: adopted, fixed: only an answer of the last question that is under three questions old counts.
+6. [70] Minor. Hook failures and unwritten lines counted before the first look are never an alert (watchdog.py:123-129, 594, 605, 620). Status: adopted, fixed: the counts are read when the start begins and handed to the checks.
+7. [65] Minor. A second, different event of a kind that happens once, within 10 s, reaches neither the board nor the log (watchdog.py:294-304). Status: adapted, fixed: for the three kinds that only happen, another detail goes out 5 s after the last one at the earliest; the newest waits, so none that lasts is lost.
+8. [75] Minor. The death of the watchdog or of a probe leaves no line in server.log (watchdog.py:218-222, 149-162). Status: adopted, fixed: by finding 3's hook, and _failure() that no exception can break.
+9. [75] Important, older than this slice. A server.log held open at its rotation loses the older log files too, one a line (logging.py:98-116). Status: adopted, fixed: the live file is renamed first; when that fails the lines go on into it and the rotation is tried again a minute later.
+10. [70] Minor. The adapters in main._watchdog() (ahead, disk, seen) are tested on a healthy server only (main.py:688-704). Status: adopted, fixed: tests of the three adapters.
+11. [45] Minor. jobs_failing may come in a database restart, from the attempts that Recovery closes (e1 service.py:94-96, watchdog.py:530-533). Status: rejected: the words are true (the server's fault ended them), the next good program ends the alert, and the measured restart with 40 jobs raised none.
+12. [30] Minor. A log that hangs can make the database look unreachable, since the probe logs before good_at is set (main.py:375, watchdog.py:157). Status: rejected: a log that hangs is a disk that hangs, and disk_silent comes 15 s before, so the cause is named first.
+13. [15] Minor. A sleep that falls inside a look can raise clock_step or admission_stalled beside server_stalled (watchdog.py:242-246, 266, 493). Status: rejected: a window of a few milliseconds a second, and what it adds stands beside a true server_stalled and ends by itself.
+
+Weak, by the way: test_ends_at_once_are_each_counted_once would rarely show a missing lock (pass 2, finding 2).
+
+Fixed: 34 tests failed on the old code and pass (152 in the three files); 7 more planted bugs, all caught.
+
+### Pass 2, the alerts: 16 findings, no critical one
+
+It found no way for a student to get an alert, and none published inside a transaction or under row locks.
+
+1. [80] Important. A full or read-only disk makes E1's breaker pause as "sandbox failing": the words name Docker alone, and Resume, which asks only Docker, opens admission for up to 3 more cancelled jobs (supervisor.py:483, 1008-1088, api.py:776, alerts.py:147). Status: adapted, fixed: the alert carries the last failure's words and what to do names the disk; whether Resume also tries the disk changes the owner's amendment 1, so it is a proposal for the owner.
+2. [95] Important, a test. test_alerts_from_several_threads_are_each_counted passes without the board's lock: 20 of 20 runs, measured; with a short switch interval it fails (test_alerts.py:191). Status: adopted, fixed: a switch interval of 1 microsecond; the planted bug is caught now. The test of E1's faults cannot show a missing lock on CPython 3.13 and says so.
+3. [60] Minor. Resume ends the pause in force when Docker has answered, not the one it asked about (api.py:774, e2 service.py:385). Status: adapted, fixed: a note for X-2, since E1's breaker is the only one that pauses today.
+4. [55] Minor. Resume waits for E2's lock without a limit while it holds its own place (api.py:782). Status: rejected: one request thread, for as long as an alert of its own (e2_lock_held) says why, and PUT policy waits the same way.
+5. [75] Minor. stop_not_confirmed says "every 30 s", but the first new try after E1's own takes 3 to 4 minutes (alerts.py:170). Status: adopted, fixed: within about 4 minutes.
+6. [45] Minor. "They start again by themselves" is not true of every job that server_restarted, attempt_given_back and workers_lost count (alerts.py:141, 160, 181). Status: adopted, fixed: only jobs that had not ended, up to 2 times.
+7. [55] Minor. server_restarted has no line of its own in server.log, against section 20 (recovery.py:507). Status: adopted, fixed: a WARNING line.
+8. [40] Minor. A stale recover ("requeued_since") can end a stop_not_confirmed that is still true (recovery.py:300). Status: adopted, fixed: a recover that did nothing ends only what Recovery itself raised.
+9. [30] Minor. stop_not_confirmed can hold until a restart after a double fault (supervisor.py:415, 596, 1092). Status: adapted, fixed: a note for X-1.
+10. [35] Minor. allocation_leak and job_stuck end only at a later pass, which each stall delays by 180 s (recovery.py:401). Status: rejected: it needs two stalls within minutes, which server_stalled names, and the next pass ends it.
+11. [45] Minor. submit_waiting says that a Run or a Submit waited, but any thread that waited counts (e2 service.py:132). Status: adopted, fixed: the words say another step may have waited.
+12. [30] Minor. With the hub's ticker dead, a change that came within the 1 s limit waits for the next change (hub.py:323). Status: rejected: it needs a hub whose ticker is dead, which has its own alert, and the console's read brings the list within 5 s.
+13. [50] Minor. The board's docstring bounds its memory wrongly: a job without an allocation can hold recover_failing (alerts.py:211). Status: adopted, fixed: the docstring.
+14. [30] Minor. After a step of the clock an alert may show "Over: 10:20 to 09:50" (alerts.py:237). Status: adopted, fixed: never before since.
+15. [10] Minor. A lone surrogate in an alert would break the status route; no source for one was found (alerts.py:305). Status: rejected: no source for one exists, as the reviewer found too.
+16. [30] Minor. post_resume uses the uploads' busy text and Retry-After of 1 s against a check of up to 20 s (api.py:772). Status: adopted, fixed: its own words, and 20 s.
+
+Fixed: 8 tests failed first; 118 passed in the five files.
+
+### Pass 3, the console: 27 findings, no critical one
+
+1. [75] Important. A hidden tab keeps its title and "Live" after the server's PC is gone: no close frame comes, and the page has no silence limit of its own (alerts.js:81, live.js:136). Status: adopted, fixed: 45 s without a message closes the socket.
+2. [70] Important. Reads have no timeout and pile up while the server gives no answer: 48 after 60 s; Apply and Resume wait behind them (board.js:308, api.js:98). Status: adopted, fixed: one read of a kind at a time, 30 s at most.
+3. [65] Important. In a database outage the reads fail, and the page says that the server has not checked itself, though the live line brings its alerts (alerts.js:128). Status: adopted, fixed: other words while the reads fail, and "may not show here" only without the live line.
+4. [85] Minor. An answer that comes late counts as fresh from its arrival (alerts.js:165). Status: adopted, fixed: from when it was asked for.
+5. [60] Minor. After a return into view the old age stands for up to 7 s (alerts.js:140). Status: adopted, fixed: "Asking the server again."
+6. [80] Minor. "No alerts in the last 24 hours" above "3 more came in the last 24 hours" (alerts.js:106). Status: adopted, fixed.
+7. [80] Minor. The focus is lost when the button for the earlier alerts leaves (alerts.js:110). Status: adopted, fixed.
+8. [70] Minor. Resume without an answer says "Checking Docker, up to 20 s" for ever (board.js:413). Status: adopted, fixed: 30 s, then it says so.
+9. [60] Minor. The events do not say that they stopped with the live line (alerts.js:194). Status: adopted, fixed.
+10. [55] Minor. A delay compares the database's clock with the server's (board.js:369). Status: rejected: both run on one PC, and clocks_apart names a difference over 2 s.
+11. [50] Minor. "Whether it has alerts is not known" can stand above a list (alerts.js:125). Status: adopted, fixed.
+12. [55] Minor. After a successful Resume whose next read fails the page still says Paused (board.js:419). Status: adopted, fixed: drawn from the answer.
+13. [60] Minor. "up to 20 s" and FRESH_S are tied to their sources by no test (board.js:28, alerts.js:14). Status: adopted, fixed.
+14. [50] Minor. The admission texts are written anew at every read, so a selection in them is lost (board.js:194). Status: adopted, fixed: put() moves to dom.js.
+15. [45] Minor. The status line speaks again at every failed read (board.js:128). Status: adopted, fixed.
+16. [45] Minor. A screen reader learns of no new alert (alerts.js:62). Status: adopted, fixed: one hidden polite line for a new one that holds.
+17. [45] Minor. Past 64 that hold, the rest are called past (alerts.js:113). Status: adapted, fixed: "more are not shown".
+18. [40] Minor. A screen reader hears neither "checking" nor the success of Resume for certain (board.js:416). Status: adopted, fixed: the same line.
+19. [30] Minor. The words of a refusal stay as long as the pause, without a time (board.js:424). Status: rejected: they answer the last press, and the next press replaces them.
+20. [20] Minor. A late answer of the old server process can replace the new one's list (alerts.js:160). Status: rejected: the next read corrects it within 5 s, and a rule by the time would fail when the clock is set back.
+21. [35] Minor. "Paused" and "resume" mean the live line and admission on one screen (page.js:35, alerts.js:84). Status: rejected: the line's words are D-238's; each stands beside what it is about.
+22. [25] Minor. In Windows' high contrast mode both lamps look hollow (app.css). Status: adopted, fixed.
+23. [20] Minor. Entries without an id share a row, and a list without rev blocks later ones (alerts.js:93). Status: rejected: the server never sends either.
+24. [30] Minor. A new alert moves Resume and Apply down (app.css). Status: rejected: the alerts stand first by the plan.
+25. [20] Minor. An event after a 401 throws, since the table's body is gone (alerts.js:205). Status: adopted, fixed.
+26. [60] Tests. No test for a silent socket, a late answer, a Resume without an answer, one whose next read fails, 401 on Resume; :177 checks less than its name. Status: adopted, fixed, with the fixes above.
+27. [15] Style. board.js:68 is too long. Status: adopted, fixed.
+
+Fixed: 21 tests failed first (20 on Node, 1 in pytest), then 258 Node tests (240 before) and 43 in tests/web passed. Planted page bugs: 10 of 10 caught. Three older tests got new requests, their assertions kept: the hub's pings during a wait of 60 s, the live line's own timer counted out, and a gap in seq to have two reads under way. The fake fetch now ends a request that the page breaks off, as a browser does.

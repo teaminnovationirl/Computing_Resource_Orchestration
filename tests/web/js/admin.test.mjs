@@ -247,6 +247,88 @@ test('a refusal that comes once the pause is over says nothing, not at the next 
   assert.equal(byId('resume-said').textContent, '');
 });
 
+test('Resume gives up after 30 s without an answer, says so and can be pressed again', async () => {
+  const env = await paused();
+  await press(env);
+  await env.clock.advance(29000);
+  assert.match(byId('resume').textContent, /^Checking Docker/);
+  await env.clock.advance(1000);
+  assert.equal(byId('resume').textContent, 'Resume');
+  assert.match(byId('resume-said').textContent, /did not answer\. Press Resume again/);
+  assert.equal((await press(env)).length, 1);
+});
+
+test('a Resume that worked shows although the next status read fails, and an older status changes nothing', async () => {
+  const env = await paused();
+  env.server.on('GET /api/admin/status', undefined);
+  await env.clock.advance(5000);
+  const [old] = env.server.pending('GET /api/admin/status');
+  const [asked] = await press(env);
+  env.server.on('GET /api/admin/status', DOWN);
+  asked.answer(200, { paused: false });
+  await flush();
+  assert.equal(byId('admission-state').textContent, 'Admitting jobs');
+  assert.equal(byId('resume-row').hidden, true);
+  assert.match(byId('admission-policy').textContent, /first come/);
+  old.answer(200, PAUSED);
+  await flush();
+  assert.equal(byId('admission-state').textContent, 'Admitting jobs');
+});
+
+test('a 401 to Resume opens the login', async () => {
+  const env = await paused();
+  (await press(env))[0].answer(401, { error: 'log in again' });
+  await flush();
+  assert.deepEqual(env.location.visits, ['/']);
+});
+
+test('a screen reader hears that Docker is asked, and that admission goes on', async () => {
+  const env = await paused();
+  const heard = find(env.document.body, (node) => node.id === 'heard');
+  assert.equal(heard.getAttribute('role'), 'status');
+  const [asked] = await press(env);
+  assert.equal(heard.textContent, 'Checking Docker.');
+  asked.answer(200, { paused: false });
+  await flush();
+  assert.equal(heard.textContent, 'Admission goes on.');
+});
+
+test('reads without an answer never pile up, and each is asked again', async () => {
+  const env = await page();
+  const kinds = ['/api/admin/status', '/api/queue', '/api/jobs', '/api/admin/workers'];
+  for (const path of kinds) env.server.on(`GET ${path}`, undefined);
+  let most = 0;
+  for (let s = 0; s < 600; s += 1) {
+    await env.clock.advance(1000);
+    const open = env.server.pending().filter((sent) => !sent.init.signal?.aborted);
+    most = Math.max(most, open.length);
+  }
+  assert.equal(most, 4);
+  for (const path of kinds) assert.equal(env.server.sent(`GET ${path}`).length >= 600 / 35, true, path);
+});
+
+test('what changed while a read was under way is read again once it is answered', async () => {
+  const env = await page();
+  env.server.on('GET /api/queue', undefined);
+  await env.clock.advance(5000);
+  const [first] = env.server.pending('GET /api/queue');
+  await env.clock.advance(5000);
+  assert.equal(env.server.pending('GET /api/queue').length, 1);
+  env.server.on('GET /api/queue', [200, []]);
+  first.answer(200, QUEUE);
+  await flush();
+  assert.equal(rows('queue-rows').length, 0);
+});
+
+test('a text that stays is left alone: a selection in the reason, and the status line for a screen reader', async () => {
+  const env = await paused();
+  env.server.on('GET /api/queue', DOWN);
+  await env.clock.advance(5000);
+  const kept = ['admission-state', 'admission-policy', 'status'].map((id) => [id, byId(id).childNodes[0]]);
+  await env.clock.advance(5000);
+  for (const [id, node] of kept) assert.equal(byId(id).childNodes[0] === node, true, id);
+});
+
 test("a status asked for before Apply's answer never brings the old policy back", async () => {
   const env = await page();
   env.server.on('GET /api/admin/status', undefined);

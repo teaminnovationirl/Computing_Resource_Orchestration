@@ -1,7 +1,7 @@
 // The browser the pages' modules see under Node (D-303): a small DOM with focus and visibility, a scripted fetch, a
 // WebSocket with a server side, sessionStorage and localStorage, location, timers, random and the files a page saves.
 // install() puts a fresh set on globalThis and on api.js's runtime for one test; nothing is shared between tests. As in
-// a browser, an element taken out of the page, moved in it or disabled loses the focus.
+// a browser, an element taken out of the page, moved in it, hidden or disabled loses the focus.
 import { keepToken, runtime } from '../../../web/js/api.js';
 
 export const HOST = '127.0.0.1:8000';
@@ -176,7 +176,7 @@ export class FakeElement extends FakeNode {
     this.dataset = {};
     this.id = '';
     this.className = '';
-    this.hidden = false;
+    this.unseen = false;
     this.off = false;
     this.value = '';
     this.checked = false;
@@ -189,6 +189,16 @@ export class FakeElement extends FakeNode {
   set disabled(value) {
     this.off = Boolean(value);
     if (this.off && this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+  }
+
+  get hidden() {
+    return this.unseen;
+  }
+
+  set hidden(value) {
+    this.unseen = Boolean(value);
+    const { activeElement } = this.ownerDocument;
+    if (this.unseen && activeElement !== null && this.contains(activeElement)) this.ownerDocument.activeElement = null;
   }
 
   get children() {
@@ -460,6 +470,11 @@ export class FakeServer {
     this.fetch = (url, init = {}) => new Promise((resolve, reject) => {
       const sent = new Sent(url, init, resolve, reject);
       this.requests.push(sent);
+      init.signal?.addEventListener('abort', () => {  // the page broke it off: nothing to answer any more
+        if (sent.answered) return;
+        sent.answered = true;
+        reject(init.signal.reason);
+      });
       const route = this.routes.get(`${sent.method} ${sent.path}`);
       const reply = typeof route === 'function' ? route(sent) : route;
       if (reply === 'fail') queueMicrotask(() => sent.fail());

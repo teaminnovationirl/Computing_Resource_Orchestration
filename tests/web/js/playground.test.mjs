@@ -115,6 +115,7 @@ test('the code must be 1 to 65,536 bytes and the input at most 1,048,576 before 
 
 test('a 201 follows the new job: Run stays disabled until it ends, then the result is read once', async () => {
   const { env } = await playground();
+  const idle = env.clock.pending;  // the live line's own
   await following(env, 'queued', T(1));
   assert.equal(env.server.sent('GET /api/jobs/42').length, 1);
   assert.equal(byId('run').disabled, true);
@@ -133,7 +134,7 @@ test('a 201 follows the new job: Run stays disabled until it ends, then the resu
   assert.equal(env.server.sent('GET /api/jobs/42/run').length, 1);
   assert.equal(byId('stdout').textContent, 'hello\n');
   assert.equal(byId('run').disabled, false);
-  assert.equal(env.clock.pending, 0);  // the followed job's timer is dropped at its end
+  assert.equal(env.clock.pending, idle);  // the followed job's timer is dropped at its end
 });
 
 test('two Runs on one page: the first result goes at once, and its job changes nothing any more', async () => {
@@ -236,7 +237,10 @@ test('429 and 503 are retried after Retry-After at most 3 times, then shown', as
       await env.clock.advance(1);
       assert.equal(env.server.sent('POST /api/jobs').length, k + 1, `${status}: retry ${k}`);
     }
-    await env.clock.advance(60000);
+    for (let k = 0; k < 3; k += 1) {
+      await env.clock.advance(20000);
+      env.socket.receive({ type: 'ping', sent_at: T(1) });  // as the hub does: the live line stays
+    }
     assert.equal(env.server.sent('POST /api/jobs').length, 4);
     assert.match(byId('status').textContent, /the server is busy: try again/);
     assert.equal(byId('run').disabled, false);

@@ -3,7 +3,7 @@
 // reads fail; the tab's title; the events with their delay by the server's own clock, whatever this computer's says.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { byId, find, findAll, flush, install, tagged } from './fakes.mjs';
+import { FakeEvent, byId, find, findAll, flush, install, tagged } from './fakes.mjs';
 import { start } from '../../../web/js/admin.js';
 
 const NOW = Date.parse('2026-12-23T06:00:00Z');
@@ -51,6 +51,9 @@ async function console_({ list = LIST(1, []), watchdog = 0.6, visible = true, se
     await flush();
   };
   if (live) await env.connect();
+  env.clock.setInterval(() => {  // the hub's pings, until the server's PC is gone
+    if (!env.gone && env.socket?.readyState === 1) env.socket.receive({ type: 'ping' });
+  }, 20000);
   return env;
 }
 
@@ -58,6 +61,8 @@ const entries = () => byId('alerts-list').children;
 const texts = (name) => findAll(byId('alerts-list'), (node) => node.classList.contains(name)).map((node) => node.textContent);
 const line = () => byId('server-check');
 const red = () => line().classList.contains('silent');
+const UNANSWERED = 'The server does not answer this page. New alerts still come over the live line.';
+const HEARD = (age) => `This page last heard ${age} ago that the server checks itself. New problems may not show here.`;
 const delays = () => tagged(byId('event-rows'), 'tr').map((row) => row.children[2].textContent);
 
 // --- 36: the list -----------------------------------------------------------------------------------------------------
@@ -121,6 +126,38 @@ test('all that hold are shown; of the earlier ones five, the others at a press; 
     assert.equal(byId('alerts-earlier').hidden, true);
   });
 
+test('the focus goes to the heading when the button for the earlier ones leaves', async () => {
+  const earlier = Array.from({ length: 8 }, (_, k) => ALERT(k + 1, 'happened'));
+  const env = await console_({ list: LIST(1, earlier) });
+  byId('alerts-earlier').focus();
+  env.say('staff', LIST(2, earlier.slice(0, 7)));
+  assert.equal(env.document.activeElement === byId('alerts-earlier'), true);
+  env.say('staff', LIST(3, earlier.slice(0, 2)));
+  assert.equal(env.document.activeElement === byId('alerts-title'), true);
+});
+
+test('those that are not shown are never called past, and never stand under "no alerts"', async () => {
+  const env = await console_({ list: LIST(1, [], { more: 3, started_at: AT(3 * 86400) }) });
+  assert.equal(byId('alerts-quiet').hidden, true);
+  assert.equal(byId('alerts-more').textContent, '3 more are not shown. They stand in server.log.');
+  env.say('staff', LIST(2, [], { more: 1, started_at: AT(3 * 86400) }));
+  assert.equal(byId('alerts-more').textContent, '1 more is not shown. It stands in server.log.');
+});
+
+test('a screen reader hears of a new alert that holds, once, and of none that were there', async () => {
+  const env = await console_({ list: LIST(1, [ALERT(1, 'holds')]) });
+  const heard = byId('heard');
+  assert.equal(heard.textContent, '');
+  env.say('staff', LIST(2, [ALERT(2, 'holds', { what: 'The database does not answer.' }), ALERT(1, 'holds')]));
+  assert.equal(heard.textContent, 'New alert: The database does not answer.');
+  const [node] = heard.childNodes;
+  env.say('staff', LIST(3, [ALERT(2, 'holds', { what: 'The database does not answer.', times: 2 }), ALERT(1, 'holds'),
+    ALERT(3, 'happened')]));
+  assert.equal(heard.childNodes[0] === node, true);
+  env.say('staff', LIST(4, [ALERT(4, 'holds'), ALERT(5, 'holds'), ALERT(2, 'over')]));
+  assert.equal(heard.textContent, '2 new alerts.');
+});
+
 // --- 37: how long ago the server checked itself -----------------------------------------------------------------------
 
 test('how long ago the server checked itself, red past 15 s', async () => {
@@ -149,7 +186,7 @@ test('the age grows while the reads fail, and turns red by itself', async () => 
   await env.clock.advance(4000);
   assert.equal(line().textContent, 'The server checked itself 10 s ago.');
   await env.clock.advance(6000);
-  assert.equal(line().textContent, 'The server last checked itself 16 s ago. New problems may not show here.');
+  assert.equal(line().textContent, UNANSWERED);
   assert.equal(red(), true);
   env.status(LIST(1, []), 0.4);
   await env.clock.advance(5000);
@@ -160,8 +197,48 @@ test('the age grows while the reads fail, and turns red by itself', async () => 
 test('the age grows too while a read gets no answer at all, as from a PC that is gone', async () => {
   const env = await console_({ watchdog: 1 });
   env.server.on('GET /api/admin/status', undefined);
+  env.gone = true;
   await env.clock.advance(20000);
-  assert.match(line().textContent, /^The server last checked itself 21 s ago\./);
+  assert.equal(red(), true);
+  await env.clock.advance(40000);  // by now the live line is given up too
+  assert.equal(line().textContent, HEARD('1 min 1 s'));
+  assert.equal(red(), true);
+});
+
+test('with the database gone the reads fail, but the live line still brings its alert, and the words say so', async () => {
+  const env = await console_({ watchdog: 1 });
+  env.server.on('GET /api/admin/status', DOWN);
+  await env.clock.advance(30000);
+  env.say('staff', LIST(2, [ALERT(1, 'holds', { what: 'The database does not answer.' })]));
+  assert.equal(line().textContent, UNANSWERED);
+  assert.equal(entries().length, 1);
+  env.socket.serverClose(4409);
+  await env.clock.advance(1000);
+  assert.equal(line().textContent, HEARD('32 s'));
+});
+
+test('an answer that comes late counts from when it was asked for', async () => {
+  const env = await console_({ watchdog: 1 });
+  env.server.on('GET /api/admin/status', undefined);
+  await env.clock.advance(5000);
+  const [asked] = env.server.pending('GET /api/admin/status');
+  await env.clock.advance(20000);
+  asked.answer(200, STATUS(LIST(1, []), 1));
+  await flush();
+  assert.equal(red(), true);
+  assert.equal(line().textContent, UNANSWERED);
+});
+
+test('a page whose reads fail from the start never says that nothing is known above a list', async () => {
+  const env = await console_({ live: false });
+  env.server.on('GET /api/admin/status', DOWN);
+  await start();
+  await flush();
+  await env.connect();
+  env.say('staff', LIST(1, [ALERT(1, 'holds')]));
+  await env.clock.advance(1000);
+  assert.equal(entries().length, 1);
+  assert.equal(line().textContent, UNANSWERED);
   assert.equal(red(), true);
 });
 
@@ -182,8 +259,13 @@ test('a page that comes back into view waits for its read before it calls the ag
   env.document.setVisibility('visible');
   await env.clock.advance(1000);
   assert.equal(red(), false);
+  assert.equal(line().textContent, 'Asking the server again.');  // the age it knows is ten minutes old
   await env.clock.advance(9000);
-  assert.match(line().textContent, /last checked itself 10 min 11 s ago/);
+  assert.equal(line().textContent, UNANSWERED);
+  assert.equal(red(), true);
+  env.socket.serverClose(4409);
+  await env.clock.advance(1000);
+  assert.equal(line().textContent, HEARD('10 min 12 s'));
 });
 
 // --- 38: the newer list -----------------------------------------------------------------------------------------------
@@ -325,6 +407,26 @@ test('the events: the last 50, the newest first, with their time and names; the 
     assert.match(byId('event-summary').textContent, /^The last 50 events\. The slowest: Capacity changed, 0\.1 s\.$/);
   });
 
+test('the events say that they stopped with the live line, and that some are missing afterwards', async () => {
+  const env = await console_();
+  const summary = () => byId('event-summary').textContent;
+  assert.equal(summary(), 'No event since this page opened.');
+  env.socket.serverClose(4409);
+  assert.equal(summary(), 'No event since this page opened. The live line is down, so none come now.');
+  env.window.dispatchEvent(new FakeEvent('focus'));
+  await env.connect();
+  assert.equal(summary(), 'No event since this page opened. Those of the time without the live line are missing.');
+  env.capacity({ agoS: 0.1 });
+  assert.match(summary(), /^1 event since this page opened\..* Those of the time without the live line are missing\.$/);
+});
+
+test('an event after the page was left for the login stops nothing', async () => {
+  const env = await console_();
+  env.capacity({ agoS: 0.1 });
+  env.document.body.replaceChildren();
+  env.capacity({ agoS: 0.1 });
+});
+
 test('the list of alerts is no event, and an event without a time is left out', async () => {
   const env = await console_();
   env.say('staff', LIST(2, [ALERT(1, 'holds')]));
@@ -352,6 +454,20 @@ test("the tab's title counts the alerts that hold", async () => {
   env.document.setVisibility('hidden');
   env.say('staff', LIST(3, [ALERT(1, 'holds'), ALERT(2, 'over')]));
   assert.equal(env.document.title, '(1) Console');  // hidden, but the live line keeps it current
+});
+
+test("a hidden page whose server's PC is gone, or that the browser freezes, says paused", async () => {
+  const env = await console_({ list: LIST(1, [ALERT(1, 'holds')]) });
+  env.document.setVisibility('hidden');
+  await env.clock.advance(300000);
+  assert.equal(env.document.title, '(1) Console');  // the pings come
+  env.document.dispatchEvent(new FakeEvent('freeze'));
+  assert.equal(env.document.title, '(paused) Console');
+  env.document.dispatchEvent(new FakeEvent('resume'));
+  assert.equal(env.document.title, '(1) Console');
+  env.gone = true;
+  await env.clock.advance(60000);
+  assert.equal(env.document.title, '(paused) Console');
 });
 
 test("the title says paused when nothing keeps it current: hidden and without the live line", async () => {
