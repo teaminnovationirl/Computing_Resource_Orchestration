@@ -13,7 +13,7 @@ from typing import Any, Final
 import psycopg
 import pytest
 
-from app.common.db import close_pool, tx
+from app.common.db import close_pool, init_pool, tx
 from app.config import Config
 from app.e1_execution import problems
 from app.e1_execution.files import Files
@@ -280,6 +280,19 @@ def test_only_a_faculty_member_owns_a_problem(config: Config, tmp_path: Path):
         with pytest.raises(ProblemError, match=f"{owner} is not a faculty member"):
             add_problem(problem, owner, config)
     assert nothing_was_added(config)
+
+
+def test_the_owner_may_be_typed_in_any_capitals(config: Config, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """D-376: a user ID counts in capitals everywhere. Catches fac001 told that they are no faculty member."""
+    owner = make_user("faculty")
+    folder = str(write(tmp_path / "p"))
+    assert owner != owner.upper()
+    assert run(config, folder, "--owner", owner.upper()) == 0
+    capsys.readouterr()
+    assert run(config, folder, "--owner", owner.upper()) == 0
+    assert f"{owner} already has a problem with this title: 1." in capsys.readouterr().out
+    init_pool(config.database_url, min_size=1, max_size=1)
+    assert rows("SELECT DISTINCT created_by FROM problems") == [(owner,)]
 
 
 def test_an_old_folder_of_that_number_is_left_alone(config: Config, tmp_path: Path):

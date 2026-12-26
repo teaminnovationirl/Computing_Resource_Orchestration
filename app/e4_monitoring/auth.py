@@ -382,6 +382,8 @@ class Auth:
                  waiters_max: int = WAITERS_MAX) -> None:
         self.ttl_s = config.token_ttl_s
         self.throttle = Throttle(clock)
+        # Personal and setup codes: a wrong one costs no hash, so it must not push the login's keys out (D-379)
+        self.codes = Throttle(clock)
         self._check = check
         self._make = make
         self._slots = threading.BoundedSemaphore(checks_at_once)
@@ -425,26 +427,27 @@ class Auth:
             return self._make(secret).decode("ascii")
 
     @contextmanager
-    def trial(self, user_id: str, address: str) -> Iterator[Trial]:
-        """One attempt to get into user_id's account from address, which the throttle counts by the outcome that the block
+    def trial(self, throttle: Throttle, user_id: str, address: str) -> Iterator[Trial]:
+        """One attempt to get into user_id's account from address, which throttle counts by the outcome that the block
         sets; ApiError 429 with Retry-After while it refuses. report() then tells of a failure, outside every slot."""
-        admitted = self.throttle.admit(user_id, address)
+        admitted = throttle.admit(user_id, address)
         if not isinstance(admitted, Attempt):
             raise _throttled(address, admitted)
         seen = Trial()
         try:
             yield seen
         finally:
-            seen.finished = self.throttle.finish(admitted, seen.outcome)
+            seen.finished = throttle.finish(admitted, seen.outcome)
 
     @staticmethod
     def report(seen: Trial, stored_id: str | None, address: str, event: str = "login_failed") -> None:
         """A failed attempt's log lines and its alert. stored_id names a known account only: a password typed into the
-        user_id box must not reach the log."""
+        user_id box must not reach the log. A wrong code for nobody's ID is DEBUG: it costs neither a login nor a hash, and
+        a new ID each time would turn server.log over."""
         if seen.finished.alert is not None:
             _alert_failures(address_key(address), seen.finished.alert)
         if stored_id is None:
-            log.info(event, engine="E4", known=False, address=address)
+            (log.info if event == "login_failed" else log.debug)(event, engine="E4", known=False, address=address)
             return
         log.info(event, engine="E4", known=True, user_id=stored_id, address=address)
         if seen.finished.delay_s is not None:
@@ -457,7 +460,7 @@ class Auth:
         wait = self.throttle.refusal(typed, address)
         if wait is not None:
             raise _throttled(address, wait)
-        with self._place(address), self.trial(typed, address) as seen:
+        with self._place(address), self.trial(self.throttle, typed, address) as seen:
             found = _read_user(typed)
             hashed = None if found is None else found.password_hash
             matched = self._check(secret, self._dummy if hashed is None else hashed.encode())
@@ -598,7 +601,8 @@ class Access:
     def load(self, hashed: str | None, address: str) -> Caller:
         """The caller of a token's hash, connected from address: one indexed query, the same for a route's header and
         for the hub's auth message and its re-check every 60 s (section 19). ApiError 401 for a missing, unknown or
-        expired token and for one whose account is no longer active, 403 for a role or a class this access refuses. A PUBLIC access has no caller to load."""
+        expired token and for one whose account is no longer active, 403 for a role or a class this access refuses. A
+        PUBLIC access has no caller to load."""
         if self.roles == PUBLIC:
             raise ValueError("Access.load(): a PUBLIC access loads no caller")
         row = None if hashed is None else _read_caller(hashed)

@@ -13,17 +13,18 @@ import psycopg
 import pytest
 
 from app.common.db import Tx, tx
-from app.common.errors import ApiError
+from app.common.errors import ApiError, NotFound
 from app.e2_scheduling.service import insert_job
 from app.common.types import SubmitRequest, User
-from app.e4_monitoring.accounts import (CODE_OPEN, LAST_ADMINISTRATOR, NO_CODE, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX, Account,
-                                        By, Given, SignedUp, block, code_hash, lock_accounts, make_code, make_staff, sign_up, use_code)
+from app.e4_monitoring.accounts import (CODE_OPEN, CLASS_MAX, LAST_ADMINISTRATOR, NO_CODE, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX, Account,
+                                        By, Given, SignedUp, accept, block, code_hash, lock_accounts, make_code, make_staff, rename, sign_up,
+                                        use_code)
 from app.e4_monitoring.auth import LOGIN_FAILED, Auth, Login
-from app.e4_monitoring.classes import add_members
+from app.e4_monitoring.classes import Added, add_members
 from app.e4_monitoring.classlist import Listed
 from app.e4_monitoring.setup import DONE, Setup
 from tests.e4.support import CHEAP_DUMMY, Checks, Hashes, make_person, open_code, open_signup
-from tests.helpers import TempDb, assert_invariants
+from tests.helpers import TempDb, assert_invariants, wait_until_waiting
 
 PASSWORD = "a long password"  # noqa: S105 (a test account's)
 TIMES = 100
@@ -237,6 +238,38 @@ def test_one_personal_code_is_used_once(db, auth: Auth, pool):
     assert_invariants()
 
 
+def added(class_id: int, user_id: str) -> Added:
+    with tx("E4") as t:
+        return add_members(t, class_id, [Listed(1, user_id, "Asha Rao")], TEACHER)
+
+
+@pytest.mark.parametrize("way", ["added", "accepted"])
+def test_two_students_for_the_last_place_of_a_class(db, pool, two_classes, way):
+    """Catches a count of the class's students that two requests of its teacher read before either has written (code
+    review of part 1): the class's row is what makes them take turns."""
+    class_id, teacher = two_classes[0], User("FAC001", "faculty")
+    ids = [f"01FE24FULL{n:03d}" for n in range(CLASS_MAX - 1)]
+    with tx("E4") as t:
+        t.execute("INSERT INTO users (user_id, role, status) SELECT u, 'student', 'new' FROM unnest(%s::text[]) u", (ids,))
+        t.execute("INSERT INTO class_members SELECT %s, u FROM unnest(%s::text[]) u", (class_id, ids))
+    for turn in range(TIMES):
+        users = [f"01FE24BCS{turn:03d}{letter}" for letter in "AB"]
+        if way == "accepted":
+            for user_id in users:
+                make_person(user_id, status="waiting", password=PASSWORD)
+            with tx("E4") as t:
+                t.execute("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) SELECT u, u, 'signed_up', %s, "
+                          "'10.0.0.9' FROM unnest(%s::text[]) u", (class_id, users))
+        done = together(pool, *(partial(added, class_id, user_id) if way == "added"
+                                else partial(accept, teacher, TEACHER, user_id, "Asha Rao") for user_id in users))
+        won = one_of(done, Added if way == "added" else Account, (409, "a class has at most 500 students, and this would make 501"))
+        with tx("E4") as t:
+            last = t.execute("DELETE FROM class_members WHERE class_id = %s AND NOT user_id = ANY(%s) RETURNING user_id",
+                             (class_id, ids)).fetchall()
+        assert last == [(users[won],)], turn
+    assert_invariants()
+
+
 def test_two_sign_ups_for_the_last_waiting_place(db, auth: Auth, pool, two_classes):
     """Race 7: catches a count that two sign ups read before either has written."""
     ids = [f"01FE24WAIT{n:03d}" for n in range(WAITING_MAX - 1)]
@@ -338,6 +371,47 @@ def test_a_login_beside_whoever_ends_the_account(db, auth: Auth, start: Start, p
         assert account_of(usn)[3] == 0, f"turn {turn}: a login session is left"
     print(f"\nthe login came first in {first} of {TIMES} turns")
     assert 0 < first < TIMES
+    assert_invariants()
+
+
+@pytest.mark.parametrize("act", [make_code, partial(rename, name="Mine Now")], ids=["a personal code", "a name"])
+def test_a_teacher_who_waits_for_an_account_that_is_given_away(db, pool, two_classes, act):
+    """Catches a check of whose student it is that is not asked again under the account's lock (security review of part
+    1): the teacher takes the student out while an administrator makes the ID an administrator's, and the request that
+    waited meanwhile gets the new administrator's personal code."""
+    usn = make_person("ADM002", status="new", name="Asha Rao")
+    with tx("E4") as t:
+        t.execute("INSERT INTO class_members VALUES (%s, %s)", (two_classes[0], usn))
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (usn,))
+        waits = pool.submit(act, User("FAC001", "faculty"), TEACHER, usn)
+        wait_until_waiting(db, 1, [waits])
+        conn.execute("DELETE FROM class_members WHERE user_id = %s", (usn,))
+        conn.execute("UPDATE users SET role = 'administrator', name = 'The Dean' WHERE user_id = %s", (usn,))
+    with pytest.raises(NotFound):
+        waits.result(30)
+    with tx("E4") as t:
+        assert t.execute("SELECT name, (SELECT count(*) FROM personal_codes), (SELECT count(*) FROM account_events) FROM users "
+                         "WHERE user_id = %s", (usn,)).fetchone() == ("The Dean", 0, 0)
+    assert_invariants()
+
+
+@pytest.mark.parametrize("act", [block, make_code])
+def test_an_account_that_becomes_an_administrators_meanwhile_is_left_alone(db, pool, act):
+    """The administrators' lock comes before every row's, so a request that learns only under the row's lock that it ends
+    an administrator's access has not got it, and starts again."""
+    make_person("ADM001", "administrator", password=PASSWORD)
+    usn = make_person("ADM002", status="new")
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (usn,))
+        waits = pool.submit(act, ADMIN, ADMIN_BY, usn)
+        wait_until_waiting(db, 1, [waits])
+        conn.execute("UPDATE users SET role = 'administrator', status = 'active', password_hash = %s WHERE user_id = %s",
+                     (CHEAP_DUMMY.decode(), usn))
+    with pytest.raises(ApiError) as said:
+        waits.result(30)
+    assert (said.value.status, said.value.error) == (409, "this account has just changed: look at it again")
+    assert account_of(usn)[:2] == ("active", "administrator")
     assert_invariants()
 
 

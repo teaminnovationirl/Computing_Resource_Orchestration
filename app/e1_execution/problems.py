@@ -84,6 +84,7 @@ class NewProblem:
 @dataclass(frozen=True)
 class Added:
     problem_id: int
+    owner: str                   # their user_id as it is stored
     same_title: tuple[int, ...]  # the owner's other problems with this title: the script may have run twice
 
 
@@ -348,7 +349,7 @@ def add_problem(problem: NewProblem, owner: str, config: Config) -> Added:
     root = config.data_dir.resolve() / "problems"
     if not root.is_dir():
         raise ProblemError(f"{root}: is not a folder: DATA_DIR must be the one the server uses")
-    same_title = retrying(partial(_check, problem, owner, config))
+    owner, same_title = retrying(partial(_check, problem, owner, config))
     fresh = root / f".new-{uuid.uuid4().hex}"
     try:
         _write_files(fresh, problem)
@@ -357,7 +358,7 @@ def add_problem(problem: NewProblem, owner: str, config: Config) -> Added:
             if problem_id is not None:
                 log.info("problem_added", engine="E1", problem_id=problem_id, user_id=owner, cases=len(problem.cases),
                          visibility=problem.visibility)
-                return Added(problem_id, same_title)
+                return Added(problem_id, owner, same_title)
     finally:
         if fresh.exists():
             _remove(fresh)
@@ -365,13 +366,16 @@ def add_problem(problem: NewProblem, owner: str, config: Config) -> Added:
                        "database do not belong together")
 
 
-def _check(problem: NewProblem, owner: str, config: Config) -> tuple[int, ...]:
+def _check(problem: NewProblem, typed: str, config: Config) -> tuple[str, tuple[int, ...]]:
+    """The owner's user_id as it is stored, whatever its capitals here (D-376), and their problems with this title."""
     with tx("E1") as t:
-        row = t.execute("SELECT role FROM users WHERE user_id = %s", (owner,)).fetchone()
-        if row is None or row[0] != "faculty":
-            raise ProblemError(f"{owner[:40]} is not a faculty member, and only they own problems")
+        row = t.execute('SELECT user_id, role FROM users WHERE upper(user_id COLLATE "C") = upper(%s COLLATE "C")',
+                        (typed,)).fetchone()
+        if row is None or row[1] != "faculty":
+            raise ProblemError(f"{typed[:40]} is not a faculty member, and only they own problems")
+        owner: str = row[0]
         _check_limits(t, problem, config)
-        return tuple(number for (number,) in t.execute(
+        return owner, tuple(number for (number,) in t.execute(
             "SELECT problem_id FROM problems WHERE created_by = %s AND title = %s ORDER BY problem_id",
             (owner, problem.title)).fetchall())
 

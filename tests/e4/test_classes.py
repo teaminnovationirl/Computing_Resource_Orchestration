@@ -14,7 +14,7 @@ from app.e4_monitoring.accounts import By, record
 from app.e4_monitoring.classes import CLASS_MAX, CLASSES_MAX, add_members
 from app.e4_monitoring.classlist import LIST_MAX_BYTES, Listed
 from tests.e4.support import bearer, drive, make_person, session_for
-from tests.helpers import TempDb
+from tests.helpers import TempDb, logged
 
 PASSWORD = "a long password"  # noqa: S105 (a test account's)
 CODE = re.compile(r"[A-HJKMNP-Z2-9]{8}")
@@ -374,6 +374,27 @@ def test_a_student_taken_out_keeps_the_account(people: People, db):
     assert members(db, class_id) == [] and account(db, "01FE24BCS034")[2] == "new"
     again = people("DELETE", f"/{class_id}/members/01FE24BCS034")
     assert (again.status_code, again.json()) == (404, UNKNOWN)
+
+
+def test_who_puts_a_student_in_a_class_or_takes_one_out_is_in_the_log(people: People, db, json_log):
+    """Being in a class is what lets its teacher read an account and make a code for it: catches one who comes and goes
+    without a trace. A list names the accounts there were before; the new ones have an event."""
+    class_id = people.make()
+    for n in (4, 5):
+        make_person(f"01FE24BCS03{n}", name="Asha Rao", password=PASSWORD)
+    for _ in range(2):  # the second time the student is in already: nothing happened
+        assert people("POST", f"/{class_id}/members", json={"user_id": "01fe24bcs034", "name": "Asha Rao"}).status_code == 200
+    assert people("DELETE", f"/{class_id}/members/01fe24bcs034", "ADM001").status_code == 204
+    assert people("DELETE", f"/{class_id}/members/01fe24bcs034").status_code == 404
+    assert people.upload(class_id, ("01FE24BCS035", "Asha Rao"), ("01FE24BCS036", "Ravi K")).status_code == 200
+
+    def said(event: str) -> list[tuple[object, ...]]:
+        return [tuple(line.get(name) for name in ("class_id", "user_id", "actor", "address")) for line in logged(json_log, event)]
+
+    assert said("student_added") == [(class_id, "01FE24BCS034", "FAC001", "10.0.0.1")]
+    assert said("student_taken_out") == [(class_id, "01FE24BCS034", "ADM001", "10.0.0.1")]
+    [line] = logged(json_log, "class_list")
+    assert (line["user_id"], line["address"], line["joined"]) == ("FAC001", "10.0.0.1", ["01FE24BCS035"])
 
 
 def test_the_page_says_when_and_from_where_each_student_opened_the_account(people: People, db):

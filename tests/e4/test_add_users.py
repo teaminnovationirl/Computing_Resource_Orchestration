@@ -276,7 +276,7 @@ def test_a_password_that_is_the_user_id_in_another_spelling_is_refused(urls, tmp
 
 @pytest.mark.parametrize(("status", "after"), [("new", "active"), ("waiting", "active"), ("active", "active"),
                                                ("blocked", "blocked")])
-def test_reset_opens_an_account_unless_it_is_blocked(urls, made, tmp_path, status, after):
+def test_reset_opens_an_account_unless_it_is_blocked(urls, made, tmp_path, capsys, status, after):
     """The one way back in for a server whose only administrator forgot the password (docs/plans/E4-10.md section 3). It
     ends a personal code too, which would let its holder replace the new password; a block is an administrator's."""
     user_id = _new_id("ADM")
@@ -293,3 +293,5 @@ def test_reset_opens_an_account_unless_it_is_blocked(urls, made, tmp_path, statu
         assert conn.execute("SELECT status FROM users WHERE user_id = %s", (user_id,)).fetchone() == (after,)
         assert conn.execute("SELECT count(*) FROM personal_codes WHERE user_id = %s", (user_id,)).fetchone() == (0,)
     assert _events(urls, user_id) == [("password_reset", None, "server")]
+    warned = f"add_users.py: warning: still blocked, so the new password does not open it yet: {user_id}\n"
+    assert capsys.readouterr().err == (warned if status == "blocked" else "")

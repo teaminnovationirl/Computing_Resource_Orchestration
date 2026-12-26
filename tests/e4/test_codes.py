@@ -12,9 +12,9 @@ from fastapi.testclient import TestClient
 
 from app.common.db import tx
 from app.e4_monitoring.accounts import NO_CODE, OLD_WRONG
-from app.e4_monitoring.auth import FAILURES_PER_KEY, LOGIN_REQUIRED, THROTTLED, token_hash
+from app.e4_monitoring.auth import FAILURES_PER_KEY, LOGIN_REQUIRED, THROTTLED, Throttle, token_hash
 from tests.e4.support import Hashes, bearer, make_person, open_code, session_for, until
-from tests.helpers import TempDb
+from tests.helpers import TempDb, logged
 
 PASSWORD, OTHER, WRONG = "a long password", "another password", "WRNGWRNG2222"
 USN = "01FE24BCS034"
@@ -71,15 +71,37 @@ def test_wrong_used_expired_and_unknown_get_one_answer_and_no_hash(client, db, h
     assert use(client, code).status_code == 200
 
 
-def test_five_wrong_codes_start_the_logins_delay(client, clock, code):
-    """Catches codes that can be guessed as fast as the network allows, and a delay that the login does not share."""
+def test_five_wrong_codes_start_a_delay_of_their_own(client, clock, code):
+    """Catches codes that can be guessed as fast as the network allows. The login counts apart (D-379)."""
     for _ in range(FAILURES_PER_KEY):
         assert use(client, WRONG).status_code == 401
     refused = use(client, code)
     assert (refused.status_code, refused.json()) == (429, {"error": THROTTLED}) and int(refused.headers["retry-after"]) == 60
-    assert login(client) == 429
+    assert login(client) == 401
     clock.advance(61)
     assert use(client, code).status_code == 200
+
+
+def test_wrong_codes_push_no_login_out_of_its_delay(client, auth, clock):
+    """Catches one table for both (security review of part 1): a wrong code costs no hash, so a phone fills the table in
+    half a minute, and the delay of a password that is being guessed is forgotten with the oldest key."""
+    make_person(USN, password=PASSWORD)
+    auth.throttle, auth.codes = Throttle(clock, keys_max=20), Throttle(clock, keys_max=20)
+    for _ in range(FAILURES_PER_KEY):
+        assert login(client, password=OTHER) == 401
+    for n in range(40):
+        assert use(client, WRONG, f"01FE24BCS{n:03d}").status_code == 401
+    assert login(client) == 429
+
+
+def test_a_wrong_code_for_nobodys_id_is_no_line_of_the_log(client, code, json_log):
+    """Catches a log that anybody on the network can turn over: such a request costs no login and no hash. One for an
+    account is a line, at most five before its delay."""
+    for n in range(100, 110):
+        assert use(client, WRONG, f"01FE24BCS{n}").status_code == 401
+    assert logged(json_log, "code_failed") == []
+    assert use(client, WRONG).status_code == 401
+    assert [line["user_id"] for line in logged(json_log, "code_failed")] == [USN]
 
 
 @pytest.mark.parametrize(("body", "field"), [

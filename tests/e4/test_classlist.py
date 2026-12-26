@@ -11,6 +11,7 @@ from app.e4_monitoring import classlist
 from app.e4_monitoring.classlist import ROWS_MAX, parse
 
 ASHA, RAVI = ("01FE24BCS034", "Asha Rao"), ("01FE24BCS035", "Ravi K")
+UNHEADED = ". No line has the headings USN and Name: give the two columns these names"
 PLAIN = "USN,Name\r\n01FE24BCS034,Asha Rao\r\n01FE24BCS035,Ravi K\r\n"
 
 
@@ -33,8 +34,11 @@ def rows(data: bytes) -> list[tuple[str, str]]:
     'USN,Name\r\n"01FE24BCS034","Asha Rao"\r\n01FE24BCS035,Ravi K,,,\r\n',
     "user_id,name\r\n01FE24BCS034,Asha Rao\r\n01FE24BCS035,Ravi K\r\n",
     "User ID,Name of Student\r\n01FE24BCS034,Asha Rao\r\n01FE24BCS035,Ravi K\r\n",
+    "Sl. No,USN No.,Student's Name:\r\n1,01FE24BCS034,Asha Rao\r\n2,01FE24BCS035,Ravi K\r\n",
+    "USN Number,Full Name\r\n01FE24BCS034,Asha Rao\r\n01FE24BCS035,Ravi K\r\n",
+    "USN.,Student\u2019s Name\r\n01FE24BCS034,Asha Rao\r\n01FE24BCS035,Ravi K\r\n",
 ], ids=["excel", "lf", "cr", "semicolon", "tab", "no last line end", "no header", "capitals and spaces", "other columns",
-        "titles and numbers", "quotes and fillers", "user_id", "User ID"])
+        "titles and numbers", "quotes and fillers", "user_id", "User ID", "USN No.", "USN Number", "a curly quote"])
 def test_every_way_a_list_is_written_gives_the_same_students(text):
     assert rows(text.encode()) == [ASHA, RAVI]
 
@@ -66,6 +70,12 @@ def test_each_row_knows_its_line_in_the_file():
     assert [row.line for row in found.rows] == [4, 5]
 
 
+def test_a_line_break_in_a_cell_does_not_move_the_lines_below():
+    """Catches a refusal that names the student below the one it means: the line is the row that Excel shows."""
+    found = parse(b'USN,"Name of the\nStudent"\r\n01FE24BCS034,"Asha\nRao"\r\n\r\n01FE24BCS035,Ravi K\r\n')
+    assert [(row.line, row.name) for row in found.rows] == [(2, "Asha Rao"), (4, "Ravi K")]
+
+
 @pytest.mark.parametrize(("data", "said"), [
     (b"PK\x03\x04rest of a workbook", "this is an Excel workbook: save it as CSV UTF-8 and choose that file"),
     (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1old", "this is an Excel workbook: save it as CSV UTF-8 and choose that file"),
@@ -86,10 +96,16 @@ def test_each_row_knows_its_line_in_the_file():
     ("USN,Name\r\n01FE24BCS034,A\u202eb\r\n".encode(), "line 2: the name of 01FE24BCS034 has a character that cannot be shown"),
     (b"USN,Name\r\n01FE24BCS034,A\x07b\r\n", "line 2: the name of 01FE24BCS034 has a character that cannot be shown"),
     (b"USN,Name\r\n01FE24BCS034," + b"x" * 101 + b"\r\n", "line 2: the name of 01FE24BCS034 has more than 100 characters"),
-    (b"Name,Phone\r\nAsha,99\r\n", "line 1: NAME is not a USN: it has no digit"),
+    (b"Name,Phone\r\nAsha,99\r\n", "line 1: NAME is not a USN: it has no digit" + UNHEADED),
+    (b"Class 5A,,\r\nReg,Pupil\r\n01FE24BCS034,Asha\r\n",
+     "line 1: a USN has 3 to 32 letters, digits, dots, dashes or underscores" + UNHEADED),
+    (b"01FE24BCS034,Asha\r\nTotal,2\r\n", "line 2: TOTAL is not a USN: it has no digit"),
+    (b"101,01FE24BCS034,Asha\r\n102,01FE24BCS035,Ravi\r\n", "line 1: the name of 101 is a USN itself" + UNHEADED),
+    (b"01FE24BCS034,Asha\r\n102,01fe24bcs035\r\n", "line 2: the name of 102 is a USN itself" + UNHEADED),
     (b'USN,Name\r\n01FE24BCS034,"Asha\r\n01FE24BCS035,Ravi\r\n', "line 2: a quote is opened and never closed"),
 ], ids=["xlsx", "xls", "empty", "fillers", "header alone", "utf-16", "nul", "a footer", "a space in a usn", "no usn",
         "one cell", "blank name", "twice", "question marks", "right to left mark", "bell", "long name", "no usn column",
+        "unknown headings", "a footer without a header", "roll numbers first", "a usn for a name",
         "open quote"])
 def test_a_list_that_cannot_be_used_says_where_and_what_to_do(data, said):
     """All rows or none: the first bad line is named, in the words of the file."""

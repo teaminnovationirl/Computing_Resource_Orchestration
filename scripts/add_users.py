@@ -130,11 +130,11 @@ def hash_accounts(accounts: list[Account], cost: int = BCRYPT_COST) -> list[tupl
             for a in accounts]
 
 
-def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = False) -> None:
+def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = False) -> list[str]:
     """Every row in one tx("E4") on a pool of one connection, or none. Creating: UsersError when a user_id exists.
     Resetting: UsersError when a user_id does not exist or has another role; the passwords replaced, the accounts opened
     unless they are blocked, and their login sessions and personal codes deleted. rows' IDs are canonical()'s. This process opens and closes the pool, so write() refuses to run where a pool is
-    already open (as in the server)."""
+    already open (as in the server). Returns the accounts that stay blocked."""
     init_pool(database_url, min_size=1, max_size=1)
     try:
         with tx("E4") as t:
@@ -145,7 +145,7 @@ def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = 
                     raise UsersError(f"user {taken[0]} already exists (--reset gives existing accounts new passwords)")
                 t.execute(INSERT, (ids, [row[1] for row in rows], [row[2] for row in rows]))
                 record(t, "created", ids, SCRIPT)
-                return
+                return []
             found = {canonical(account.user_id): account for account in lock_accounts(t, ids)}
             for user_id, role, _ in rows:
                 if user_id not in found:
@@ -157,6 +157,7 @@ def write(database_url: str, rows: list[tuple[str, str, str]], *, reset: bool = 
             t.execute(END_SESSIONS, (stored,))
             t.execute(END_CODES, (stored,))
             record(t, "password_reset", stored, SCRIPT)
+            return [account.user_id for account in found.values() if account.status == "blocked"]
     finally:
         close_pool()
 
@@ -191,7 +192,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, co
           f"{max(1, round(len(accounts) * CHECK_S_AT_COST_12 * 2 ** (cost - BCRYPT_COST)))} s.")
     rows = hash_accounts(accounts, cost)
     try:
-        write(cfg.database_url, rows, reset=args.reset)
+        blocked = write(cfg.database_url, rows, reset=args.reset)
     except UsersError as exc:
         print(f"add_users.py: {exc}. Nothing was written.", file=sys.stderr)
         return 1
@@ -206,6 +207,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None, co
         print(f"add_users.py: database {database}: {primary}. Nothing was written.", file=sys.stderr)
         return 1
     print(f"{'Reset' if args.reset else 'Wrote'} {len(rows)} accounts in the database {database}.")
+    if blocked:
+        print(f"add_users.py: warning: still blocked, so the new password does not open it yet: {', '.join(blocked)}",
+              file=sys.stderr)
     return 0
 
 

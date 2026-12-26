@@ -48,6 +48,20 @@ def sign_up(client: TestClient, user_id: str = USN, code: str = CODE, password: 
     return client.post("/api/auth/signup", json={"user_id": user_id, "class_code": code, "password": password, **more})
 
 
+def test_a_refused_sign_up_waits_for_nobody(client, db, class_id):
+    """The hostile input budget: a USN that is taken costs a read. Catches a first look that locks the class: a flood of
+    refused sign ups would stand in one queue, each with a connection that every Submit needs."""
+    make_person("01FE24BCS050", password=OTHER)
+    with psycopg.connect(db.owner_url) as conn, ThreadPoolExecutor(1) as pool:
+        conn.execute("SELECT 1 FROM classes WHERE class_id = %s FOR UPDATE", (class_id,))
+        refused = pool.submit(sign_up, client, "01FE24BCS050")
+        try:
+            reply = refused.result(10)
+        finally:
+            conn.rollback()
+    assert (reply.status_code, reply.json()["error"]) == (409, TAKEN)
+
+
 def login(client: TestClient, user_id: str, password: str = PASSWORD):
     return client.post("/api/auth/login", json={"user_id": user_id, "password": password})
 

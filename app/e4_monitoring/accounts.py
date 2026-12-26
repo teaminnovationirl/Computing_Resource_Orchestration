@@ -13,7 +13,7 @@ import secrets
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Annotated, Final, Literal, NamedTuple
+from typing import Annotated, Final, Literal, LiteralString, NamedTuple
 
 from fastapi import APIRouter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -52,6 +52,7 @@ IS_BLOCKED: Final = "this account is blocked: an administrator has to unblock it
 NOT_FOR_YOURSELF: Final = "a personal code is for somebody else: change your own password on your account's page"
 REFUSE_FIRST: Final = "this account waits for a teacher: accept or refuse it instead"
 LAST_ADMINISTRATOR: Final = "this is the only administrator who can log in: make another one first"
+CHANGED: Final = "this account has just changed: look at it again"
 # Held while an administrator is made at the setup or loses their access, so that one is always left: it reads
 # "CROSADMN" in ASCII, beside app/main.py's instance lock
 ADMINISTRATORS_KEY: Final = 0x43524F5341444D4E
@@ -60,9 +61,9 @@ _LOCK: Final = ('SELECT user_id, role, name, status FROM users WHERE upper(user_
                 'ORDER BY upper(user_id COLLATE "C") FOR NO KEY UPDATE')
 _RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) SELECT e.user_id, %s, e.kind, %s, %s "
                   "FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS e (kind, user_id, n) ORDER BY e.n")
-# FOR NO KEY UPDATE: whoever changes a class or its students, a sign up included, does so one after the other
-_CLASS_OF: Final = ("SELECT class_id FROM classes WHERE signup_code = %s AND signup_ends_at > clock_timestamp() "
-                    "FOR NO KEY UPDATE")
+_CLASS_READ: Final = "SELECT class_id FROM classes WHERE signup_code = %s AND signup_ends_at > clock_timestamp()"
+# Whoever changes a class or its students, a sign up included, does so one after the other
+_CLASS_OF: Final = _CLASS_READ + " FOR NO KEY UPDATE"
 _NEW: Final = "INSERT INTO users (user_id, role, status) VALUES (%s, 'student', 'new') ON CONFLICT DO NOTHING"
 # An expired personal code counts too: its account was given back to its owner, whom a class code cannot tell from the
 # one who took it (security review of step 5)
@@ -237,17 +238,18 @@ def _standing(t: Tx, class_id: int, usn: str) -> bool:
     return listed
 
 
-def _class_of(t: Tx, code: str) -> int:
-    """The class whose sign up is open with code, locked until t ends; ApiError 400 for none."""
-    row = t.execute(_CLASS_OF, (code,)).fetchone()
+def _class_of(t: Tx, code: str, query: LiteralString = _CLASS_OF) -> int:
+    """The class whose sign up is open with code, locked until t ends unless query only reads; ApiError 400 for none."""
+    row = t.execute(query, (code,)).fetchone()
     if row is None:
         raise ApiError(400, NO_CLASS_CODE, "class_code")
     return row[0]
 
 
 def _look(code: str, usn: str) -> None:
+    """Refuses at the cost of a read what cannot be: it locks nothing, so a flood of such sign ups stands in no queue."""
     with tx("E4") as t:
-        _standing(t, _class_of(t, code), usn)
+        _standing(t, _class_of(t, code, _CLASS_READ), usn)
 
 
 def _sign_up(code: str, usn: str, hashed: str, token: str, ttl_s: float, address: str) -> tuple[str, int, bool]:
@@ -306,10 +308,10 @@ def _use_code(usn: str, code: str, hashed: str, token: str, ttl_s: float, addres
 def use_code(auth: Auth, user_id: str, code: str, password: str, address: str) -> Login:
     """The password that the holder of user_id's personal code chooses; the code is used up and the person logged in.
     ApiError: 400 for a field that cannot be; 401, one text, for a wrong, used or expired code and an unknown user, each
-    counted as a failed login; 429 while the throttle refuses, or without a place for the hash."""
+    counted as a failure of its ID and address; 429 while that throttle refuses, or without a place for the hash."""
     usn, typed = typed_id(user_id), typed_code(code, PERSONAL_CODE, "code")
     secret, looked_for = new_password(password, usn), code_hash(typed)
-    with auth.trial(usn, address) as seen:
+    with auth.trial(auth.codes, usn, address) as seen:
         stored_id, seen.outcome = _has_code(usn, looked_for)
     if not seen.outcome:
         auth.report(seen, stored_id, address, "code_failed")
@@ -344,7 +346,8 @@ def change_password(auth: Auth, user_id: str, old: str, password: str, kept: str
 
 def reach(t: Tx, user: User, typed: str) -> Account:
     """The account typed names, for user: any for an administrator, a student of one of their classes for a teacher. It is
-    the one check of who may touch whom; NotFound for any other account, as for none. It locks nothing."""
+    the one check of who may touch whom; NotFound for any other account, as for none. It locks nothing: whoever changes
+    the account asks again under its lock (_locked())."""
     user_id = canonical(typed)
     row = None
     if USER_ID.fullmatch(user_id) is not None:
@@ -354,11 +357,11 @@ def reach(t: Tx, user: User, typed: str) -> Account:
     return Account(*row)
 
 
-def _locked(t: Tx, account: Account) -> Account:
-    """account as it is now, locked until t ends."""
-    for found in lock_accounts(t, [account.user_id]):
-        return found
-    raise NotFound("no such account")  # no users row is ever deleted
+def _locked(t: Tx, user: User, account: Account) -> Account:
+    """account as it is now, locked until t ends; NotFound when it is not user's any more. While this waited, the student
+    may have left the class and an administrator made the ID a teacher's (R2): the code would be the teacher's too."""
+    lock_accounts(t, [account.user_id])
+    return reach(t, user, account.user_id)
 
 
 def hold_administrators(t: Tx) -> None:
@@ -366,12 +369,15 @@ def hold_administrators(t: Tx) -> None:
     t.execute(_HOLD_ADMINISTRATORS, (ADMINISTRATORS_KEY,))
 
 
-def _locked_to_end(t: Tx, account: Account) -> Account:
+def _locked_to_end(t: Tx, user: User, account: Account) -> Account:
     """account, locked, whose logins are about to end. An administrator's is held with every other administrator's, and
-    ApiError 409 when no other one could log in: two who end each other's access at once would else both succeed."""
+    ApiError 409 when no other one could log in: two who end each other's access at once would else both succeed. 409 too
+    when the role is another one than before the lock: that of the administrators comes first."""
     if account.role == "administrator":
         hold_administrators(t)
-    found = _locked(t, account)
+    found = _locked(t, user, account)
+    if found.role != account.role:
+        raise ApiError(409, CHANGED)
     if (found.role == "administrator" and found.status == ACTIVE
             and t.execute(_ANOTHER_ADMINISTRATOR, (found.user_id,)).fetchone() is None):
         raise ApiError(409, LAST_ADMINISTRATOR)
@@ -401,7 +407,7 @@ def make_code(user: User, by: By, typed: str) -> Given:
         found = reach(t, user, typed)
         if found.user_id == user.user_id:
             raise ApiError(409, NOT_FOR_YOURSELF)
-        account = _locked_to_end(t, found)
+        account = _locked_to_end(t, user, found)
         if account.status == "blocked":
             raise ApiError(409, IS_BLOCKED)
         t.execute(_CLOSE, (account.user_id,))
@@ -413,7 +419,7 @@ def make_code(user: User, by: By, typed: str) -> Given:
 def block(user: User, by: By, typed: str) -> Account:
     """typed's account blocked, its logins and its open code ended; jobs and marks stay. A blocked one is left as it is."""
     with tx("E4") as t:
-        account = _locked_to_end(t, reach(t, user, typed))
+        account = _locked_to_end(t, user, reach(t, user, typed))
         if account.status == "waiting":
             raise ApiError(409, REFUSE_FIRST)
         if account.status != "blocked":
@@ -427,7 +433,7 @@ def block(user: User, by: By, typed: str) -> Account:
 def unblock(user: User, by: By, typed: str) -> Account:
     """typed's account as it was before the block, but new when it has no password. One that is not blocked stays."""
     with tx("E4") as t:
-        account = _locked(t, reach(t, user, typed))
+        account = _locked(t, user, reach(t, user, typed))
         if account.status == "waiting":
             raise ApiError(409, REFUSE_FIRST)
         if account.status != "blocked":
@@ -439,7 +445,7 @@ def unblock(user: User, by: By, typed: str) -> Account:
 
 def rename(user: User, by: By, typed: str, name: str) -> Account:
     with tx("E4") as t:
-        account = _locked(t, reach(t, user, typed))
+        account = _locked(t, user, reach(t, user, typed))
         if account.name != name:
             t.execute(_NAME, (name, account.user_id))
             record(t, "named", [account.user_id], by)

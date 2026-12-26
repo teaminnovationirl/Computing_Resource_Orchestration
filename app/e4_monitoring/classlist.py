@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, NamedTuple
@@ -25,8 +25,9 @@ NAME_MAX: Final = 100                # characters, users_name_ck
 HEADER_WITHIN: Final = 10            # filled lines in which a header is looked for: titles come before it
 HEAD: Final = 8192                   # characters looked at to tell what stands between the cells
 SEPARATORS: Final = ("\t", ";", ",")  # as many of two of them: the one that names have least
-USN_HEADERS: Final = frozenset({"usn", "user_id", "user id"})
-NAME_HEADERS: Final = frozenset({"name", "student name", "name of the student", "name of student"})
+USN_HEADERS: Final = frozenset({"usn", "usn no", "usn number", "user_id", "user id"})  # as _header() reads a cell
+NAME_HEADERS: Final = frozenset({"name", "student name", "student's name", "students name", "full name", "name of the student",
+                                 "name of student"})
 WORKBOOKS: Final = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")  # .xlsx, .xls
 JOINERS: Final = "\u200c\u200d"      # they shape letters in Kannada and other scripts, and show nothing themselves
 WORKBOOK: Final = "this is an Excel workbook: save it as CSV UTF-8 and choose that file"
@@ -36,8 +37,11 @@ TOO_MANY: Final = f"the list has more than {ROWS_MAX} students: split the class"
 QUESTION_MARK: Final = ("has a ? in it, which Excel writes for a letter it cannot keep: save the list as CSV UTF-8")
 
 
+UNHEADED: Final = ". No line has the headings USN and Name: give the two columns these names"
+
+
 class Listed(NamedTuple):
-    """One student of a list: the line of the file, the USN as canonical() counts it, the name."""
+    """One student of a list: the line of the file as Excel numbers its rows, the USN as canonical() counts it, the name."""
     line: int
     user_id: str
     name: str
@@ -98,15 +102,18 @@ def parse(data: bytes) -> ClassList:
     text, read_as = _text(data)
     rows: list[Listed] = []
     lines: dict[str, int] = {}
-    for line, usn_cell, name_cell in _students(_filled(text)):
+    headed, students = _students(_filled(text))
+    for line, usn_cell, name_cell in students:
         try:
             user_id = read_usn(usn_cell)
         except Unreadable as bad:
-            raise _refused(f"line {line}: {bad}") from None
+            raise _refused(f"line {line}: {bad}{'' if headed or rows else UNHEADED}") from None
         try:
             name = read_name(name_cell)
             if "?" in name:
                 raise Unreadable(QUESTION_MARK)
+            if not headed and _is_usn(name):  # roll numbers, then USNs: accounts that nothing could delete again
+                raise Unreadable(f"is a USN itself{UNHEADED}")
         except Unreadable as bad:
             raise _refused(f"line {line}: the name of {user_id} {bad}") from None
         if user_id in lines:
@@ -118,6 +125,14 @@ def parse(data: bytes) -> ClassList:
     if not rows:
         raise _refused(NOBODY)
     return ClassList(rows, read_as)
+
+
+def _is_usn(text: str) -> bool:
+    try:
+        read_usn(text)
+    except Unreadable:
+        return False
+    return True
 
 
 def _refused(said: str) -> ApiError:
@@ -137,8 +152,9 @@ def _text(data: bytes) -> tuple[str, str]:
 
 
 def _header(cells: list[str]) -> tuple[int, int] | None:
-    """The columns of the USN and of the name when cells are a header, in any capitals."""
-    named = [one_line(cell).lower() for cell in cells]
+    """The columns of the USN and of the name when cells are a header, in any capitals, with a full stop or a colon
+    behind a heading and either apostrophe in it."""
+    named = [one_line(cell).lower().replace("\u2019", "'").rstrip(" .:") for cell in cells]
     usn = next((n for n, cell in enumerate(named) if cell in USN_HEADERS), None)
     name = next((n for n, cell in enumerate(named) if cell in NAME_HEADERS), None)
     return None if usn is None or name is None else (usn, name)
@@ -155,30 +171,33 @@ def _separator(text: str) -> str:
 
 
 def _filled(text: str) -> Iterator[tuple[int, list[str]]]:
-    """The rows with anything in them, each with the line it starts on."""
+    """The rows with anything in them, each with its number, blank ones counted and one with a line break in a cell once,
+    as Excel numbers them."""
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=_separator(text), strict=True)
-    line = 1
+    line = 0
     try:
-        for cells in reader:
+        for line, cells in enumerate(reader, 1):
             if any(cell and not cell.isspace() for cell in cells):
                 yield line, cells
-            line = reader.line_num + 1
     except csv.Error as exc:  # its text quotes no cell
         said = "a quote is opened and never closed" if "end of data" in str(exc) else "cannot be read: check its quotes"
-        raise _refused(f"line {line}: {said}") from None
+        raise _refused(f"line {line + 1}: {said}") from None
 
 
-def _students(filled: Iterator[tuple[int, list[str]]]) -> Iterator[tuple[int, str, str]]:
-    """(line, USN cell, name cell) of each row below the header, or of every row, USN first, when the first HEADER_WITHIN
-    hold none. A row with neither, such as a serial number alone, is left out."""
+def _students(filled: Iterator[tuple[int, list[str]]]) -> tuple[bool, Iterator[tuple[int, str, str]]]:
+    """Whether the first HEADER_WITHIN rows hold a header, and (line, USN cell, name cell) of each row below it, or of
+    every row, USN first, without one."""
     first = [row for _, row in zip(range(HEADER_WITHIN), filled, strict=False)]
-    usn, name, start = 0, 1, 0
     for n, (_, cells) in enumerate(first):
         found = _header(cells)
         if found is not None:
-            usn, name, start = *found, n + 1
-            break
-    for line, cells in chain(first[start:], filled):
+            return True, _pairs(chain(first[n + 1:], filled), *found)
+    return False, _pairs(chain(first, filled), 0, 1)
+
+
+def _pairs(filled: Iterable[tuple[int, list[str]]], usn: int, name: int) -> Iterator[tuple[int, str, str]]:
+    """A row with neither, such as a serial number alone, is left out."""
+    for line, cells in filled:
         pair = (cells[usn] if usn < len(cells) else "", cells[name] if name < len(cells) else "")
         if any(cell and not cell.isspace() for cell in pair):
             yield line, *pair

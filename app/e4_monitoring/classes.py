@@ -100,11 +100,12 @@ class StaffListed(Exception):
 
 @dataclass
 class Added:
-    """What add_members() did. names_kept are the accounts whose name is not the list's, not_in_file the class's other
-    students, whom it leaves in."""
+    """What add_members() did. joined are the accounts there were before that joined the class, names_kept those whose name
+    is not the list's, not_in_file the class's other students, whom it leaves in."""
     added: int = 0
     already: int = 0
     new_accounts: int = 0
+    joined: list[str] = field(default_factory=list)
     accepted: list[str] = field(default_factory=list)
     names_kept: list[dict[str, str]] = field(default_factory=list)
     not_in_file: list[dict[str, str | None]] = field(default_factory=list)
@@ -130,7 +131,7 @@ def add_members(t: Tx, class_id: int, rows: Sequence[Listed], by: By) -> Added:
         raise class_full(len(members) + len(joining))
     waiting = [account.user_id for account in accounts if account.status == "waiting"]
     asked = class_asked(t, waiting) if waiting else {}
-    done = Added(len(joining), len(accounts) - len(joining), len(made))
+    done = Added(len(joining), len(accounts) - len(joining), len(made), [user_id for user_id in joining if user_id not in made])
     changes: list[tuple[str, str, bool]] = []
     events: list[tuple[Kind, str]] = []
     for account in accounts:
@@ -267,8 +268,8 @@ def import_list(class_id: ClassId, data: Annotated[bytes, Depends(_list_file)],
         done = retrying(partial(_add, signed_in(caller), class_id, found.rows, by))
     except StaffListed as bad:
         raise ApiError(400, f"line {bad.listed.line}: {bad}", "file") from None
-    log.info("class_list", engine="E4", class_id=class_id, user_id=by.actor_id, rows=len(found.rows), added=done.added,
-             new_accounts=done.new_accounts, accepted=len(done.accepted))
+    log.info("class_list", engine="E4", class_id=class_id, user_id=by.actor_id, address=by.address, rows=len(found.rows),
+             added=done.added, new_accounts=done.new_accounts, accepted=len(done.accepted), joined=done.joined)
     return {"added": done.added, "already": done.already, "new_accounts": done.new_accounts, "accepted": done.accepted,
             "names_kept": done.names_kept, "not_in_file": done.not_in_file, "read_as": found.read_as}
 
@@ -279,13 +280,20 @@ def add_student(class_id: ClassId, body: StudentBody, caller: Annotated[Caller, 
         user_id = read_usn(body.user_id)
     except Unreadable as bad:
         raise ApiError(400, str(bad), "user_id") from None
-    row = Listed(1, user_id, typed_name(body.name))
+    row, by = Listed(1, user_id, typed_name(body.name)), by_caller(caller)
     try:
-        done = retrying(partial(_add, signed_in(caller), class_id, [row], by_caller(caller)))
+        done = retrying(partial(_add, signed_in(caller), class_id, [row], by))
     except StaffListed:
         raise ApiError(400, IS_STAFF, "user_id") from None
+    if done.added:
+        _moved("student_added", class_id, user_id, by)
     return {"added": done.added, "already": done.already, "new_accounts": done.new_accounts, "accepted": done.accepted,
             "names_kept": done.names_kept}
+
+
+def _moved(done: str, class_id: int, user_id: str, by: By) -> None:
+    """A student who joins or leaves a class: that is what lets its teacher read the account and make a code for it."""
+    log.info(done, engine="E4", class_id=class_id, user_id=user_id, actor=by.actor_id, address=by.address)
 
 
 def _take_out(user: User, class_id: int, user_id: str) -> None:
@@ -302,6 +310,7 @@ def take_out(class_id: ClassId, user_id: str, caller: Annotated[Caller, _STAFF])
     if USER_ID.fullmatch(typed) is None:
         raise NotFound("no such account")
     retrying(partial(_take_out, signed_in(caller), class_id, typed))
+    _moved("student_taken_out", class_id, typed, by_caller(caller))
     return Response(status_code=204)
 
 

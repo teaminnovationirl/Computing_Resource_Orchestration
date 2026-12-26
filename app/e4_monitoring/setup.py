@@ -55,14 +55,14 @@ class Setup:
 
     def set_up(self, auth: Auth, code: str, user_id: str, name: str, password: str, address: str) -> Login:
         """The first administrator, active and logged in. ApiError: 400 for a field that cannot be; 401 for a wrong code,
-        which counts as a failed login; 409 when there is an administrator, or somebody has this ID; 429 while the
+        which counts as a wrong personal code; 409 when there is an administrator, or somebody has this ID; 429 while the
         throttle refuses, or without a place for the hash."""
         expected = self._code
         if expected is None:
             raise ApiError(409, DONE)
         typed, given = typed_id(user_id), typed_code(code, PERSONAL_CODE, "code")
         named, secret = typed_name(name), new_password(password, typed)
-        with auth.trial(typed, address) as seen:
+        with auth.trial(auth.codes, typed, address) as seen:
             seen.outcome = secrets.compare_digest(given, expected)
         if not seen.outcome:
             auth.report(seen, None, address, "setup_failed")
