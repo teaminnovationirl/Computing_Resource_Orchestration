@@ -30,6 +30,9 @@ DECLARED = {
     ("POST", "/api/auth/login"): (ALWAYS, PUBLIC),
     ("POST", "/api/auth/logout"): (ALWAYS, ANYONE),
     ("GET", "/api/me"): (ALWAYS, ANYONE),
+    ("POST", "/api/auth/signup"): (ALWAYS, PUBLIC),
+    ("POST", "/api/auth/code"): (ALWAYS, PUBLIC),
+    ("PUT", "/api/me/password"): (BLOCKED, ANYONE),
     ("GET", "/api/classes"): (BLOCKED, STAFF),
     ("POST", "/api/classes"): (BLOCKED, TEACHERS),
     ("GET", "/api/classes/{class_id}"): (BLOCKED, STAFF),
@@ -237,12 +240,14 @@ def test_the_role_matrix(client, db, world):
         ("POST", f"/api/jobs/{foreign}/cancel", {}, (404, 403, 202, 401)),
         ("POST", f"/api/jobs/{own}/cancel", {}, (202, 403, 202, 401)),
         ("GET", "/api/me", {}, (200, 200, 200, 401)),
+        ("PUT", "/api/me/password", {"json": {"old_password": "not this one", "password": "a new password"}}, (400, 400, 400, 401)),
         ("POST", "/api/auth/logout", {}, (204, 204, 204, 401)),
     ]
     seen = {(method, path.split("?")[0]) for method, path, _, _ in matrix}
     covered = {(m, p) for (m, p) in DECLARED if any(_matches(p, path) and m == method for method, path in seen)}
-    # Login takes no token; the WebSocket route's roles are test_hub_socket's (each role's hello, 4401 without a token)
-    assert covered == set(DECLARED) - {("POST", "/api/auth/login"), ("WS", "/ws/events")}, "a route has no row in the matrix"
+    # The public routes take no token; the WebSocket route's roles are test_hub_socket's (each role's hello, 4401 without a token)
+    public = {route for route, (_, roles) in DECLARED.items() if roles == PUBLIC}
+    assert covered == set(DECLARED) - public - {("WS", "/ws/events")}, "a route has no row in the matrix"
     for method, path, kwargs, expected in matrix:
         got = tuple(_call(client, method, path, None if who is None else world["tokens"][who], db, **dict(kwargs))
                     .status_code for who in CALLERS)

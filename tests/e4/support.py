@@ -8,6 +8,7 @@ request threads, and counts the body messages the app pulls. multipart() builds 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 import threading
@@ -57,6 +58,24 @@ def make_person(user_id: str, role: str = "student", status: str = "active", nam
         t.execute("INSERT INTO users (user_id, role, password_hash, name, status) VALUES (%s, %s, %s, %s, %s)",
                   (user_id, role, hashed, name, status))
     return user_id
+
+
+def open_signup(faculty_id: str, code: str, name: str = "5A", seconds: float = 7200.0) -> int:
+    """A class of faculty_id whose sign up is open with code; returns its id."""
+    with tx("E4") as t:
+        row = t.execute("INSERT INTO classes (faculty_id, name, signup_code, signup_ends_at) VALUES (%s, %s, %s, "
+                        "clock_timestamp() + make_interval(secs => %s)) RETURNING class_id",
+                        (faculty_id, name, code, seconds)).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def open_code(user_id: str, code: str = "ABCDEFGH2345", seconds: float = 604800.0) -> str:
+    """An open personal code of user_id, written as POST /api/people/{user_id}/code writes it; returns the code."""
+    with tx("E4") as t:
+        t.execute("INSERT INTO personal_codes VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))",
+                  (user_id, hashlib.sha256(code.encode()).hexdigest(), seconds))
+    return code
 
 
 def bearer(token: str) -> dict[str, str]:
@@ -162,11 +181,13 @@ def split_at_first_file(body: bytes) -> tuple[bytes, bytes]:
 class Checks:
     """bcrypt.checkpw that counts its calls and the most that ran at once. hold_s keeps each check that long (real
     time, no CPU: a stand-in for bcrypt's cost on the lab PC); gate, when set, makes each check wait for it; started
-    is set when a check begins."""
+    is set when a check begins; meet, when set, is a Barrier that each check waits at when it is done, so that what
+    follows it starts together with whatever else waits there."""
 
     def __init__(self, hold_s: float = 0.0) -> None:
         self.hold_s = hold_s
         self.gate: threading.Event | None = None
+        self.meet: threading.Barrier | None = None
         self.started = threading.Event()
         self.calls = 0
         self.against: list[bytes] = []  # the hash of each check, in order
@@ -186,7 +207,10 @@ class Checks:
                 self.gate.wait(30)
             if self.hold_s:
                 time.sleep(self.hold_s)
-            return bcrypt.checkpw(password, hashed)
+            matched = bcrypt.checkpw(password, hashed)
+            if self.meet is not None:
+                self.meet.wait(30)
+            return matched
         finally:
             with self._lock:
                 self.running -= 1
@@ -200,9 +224,10 @@ class Hashes(Checks):
         self.made = 0
 
     def make(self, secret: bytes) -> bytes:
+        hashed = bcrypt.hashpw(secret, bcrypt.gensalt(CHEAP_COST))
         self(secret, CHEAP_DUMMY)  # counted, gated and held; its verdict does not matter
         self.made += 1
-        return bcrypt.hashpw(secret, bcrypt.gensalt(CHEAP_COST))
+        return hashed
 
 
 @dataclass

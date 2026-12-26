@@ -34,3 +34,11 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 - An import runs 8 statements at most, with the route's own check 9 (the plan's bound is 10), for 1 row as for 500.
 - Settled here: a name that a list changes or gives is an event too (`named`), written with the others in one statement. An account that has no name (scripts/add_users.py made it) gets the list's; nothing is lost. Names that differ in capitals alone are not listed as different, or a list in capitals would show 60 of them and hide the wrong one.
 - tests/e4/test_roles.py: nine rows more; the walk over create_app()'s routes puts a 1 for every path parameter, not for two named ones (request only).
+
+## Step 5, sign up, personal codes, one's own password
+
+- Tests first, without the routes: 71 failed; one passed for the wrong reason (every answer was a 404) and now also names the answer it expects. Then tests/e4/test_signup.py, test_codes.py, test_accounts_races.py, test_auth.py and test_login_burst.py: 140 passed; test_roles.py passed with the four races. ruff 0, pyright 0.
+- 300 sign ups behind one address: the last in at 30.7 s with 4 hashes at once, a hash held for 0.4 s as in the login's burst (31.5 s).
+- Races, each run once with its bug: 7 (the class read without its lock) let in 101; 2 (a code read, not deleted) logged in both. Race 9 first passed even without R1: the sign up always came last, after its hash. Both sides now meet after the hash, the sign up is first in about 50 of 100 turns, which the test asserts to be neither 0 nor 100, and without R1 it fails.
+- Sign up asks for a digit in the USN, as the class list does, so that no account can wait which no list could name.
+- Auth.login()'s check is now Auth.confirm(), which the change of one's own password uses too.

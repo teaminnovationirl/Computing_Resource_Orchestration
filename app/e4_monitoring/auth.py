@@ -116,21 +116,29 @@ def canonical(typed: str) -> str:
     return cut.upper() if cut.isascii() else cut
 
 
-def _secret(password: str) -> bytes:
-    """A typed password's bytes; ApiError 400 for one that is not text or that bcrypt does not take."""
+def typed_id(user_id: str) -> str:
+    """A typed user ID as canonical() counts it; ApiError 400 for one outside users' pattern."""
+    typed = canonical(user_id)
+    if USER_ID.fullmatch(typed) is None:
+        raise ApiError(400, "must be 3 to 32 letters, digits, dots, dashes or underscores", "user_id")
+    return typed
+
+
+def typed_secret(password: str, field: str = "password") -> bytes:
+    """A typed password's bytes; ApiError 400 on field for one that is not text or that bcrypt does not take."""
     try:
         secret = password.encode("utf-8")
     except UnicodeEncodeError:  # a lone surrogate from JSON
-        raise ApiError(400, "must be text", "password") from None
+        raise ApiError(400, "must be text", field) from None
     if len(secret) > PASSWORD_MAX_BYTES:
-        raise ApiError(400, f"must be at most {PASSWORD_MAX_BYTES} bytes", "password")
+        raise ApiError(400, f"must be at most {PASSWORD_MAX_BYTES} bytes", field)
     return secret
 
 
 def new_password(password: str, user_id: str) -> bytes:
     """The bytes of a password that user_id chooses: PASSWORD_MIN characters to PASSWORD_MAX_BYTES bytes, no NUL, not the
     user ID in any spelling; ApiError 400 on the field password for any other."""
-    secret = _secret(password)
+    secret = typed_secret(password)
     if len(password) < PASSWORD_MIN:
         raise ApiError(400, f"must be at least {PASSWORD_MIN} characters", "password")
     if "\x00" in password:
@@ -351,6 +359,14 @@ class _Stored(NamedTuple):
     status: str
 
 
+class Confirmed(NamedTuple):
+    """An account whose password was just given, and the hash it was checked against."""
+    user_id: str
+    role: str
+    password_hash: str
+    status: str
+
+
 def _hashed(secret: bytes) -> bytes:
     return bcrypt.hashpw(secret, bcrypt.gensalt(BCRYPT_COST))
 
@@ -435,16 +451,9 @@ class Auth:
             log.warning("login_delayed", engine="E4", user_id=stored_id, address=address,
                         delay_s=seen.finished.delay_s)
 
-    def login(self, user_id: str, password: str, address: str) -> Login:
-        """A new login session for user_id, checked from address. ApiError: 400 for a user_id outside the users
-        pattern or a password that is not text or is over PASSWORD_MAX_BYTES; 429 with retry_after_s while the
-        throttle refuses, or when no bcrypt slot frees within the wait; 401 for a wrong password, for an unknown
-        user and for an account without a password alike, each after one bcrypt check; 403 for the right password of an
-        account that waits or is blocked. A database error is raised as it is, and counts no failure."""
-        typed = canonical(user_id)
-        if not USER_ID.fullmatch(typed):
-            raise ApiError(400, "must be 3 to 32 letters, digits, dots, dashes or underscores", "user_id")
-        secret = _secret(password)
+    def confirm(self, typed: str, secret: bytes, address: str) -> Confirmed | None:
+        """The account of a typed_id() whose password secret is, in any state; None after a failure, which is counted and
+        logged. ApiError 429 while the throttle refuses, or when no slot frees. One bcrypt check in every case."""
         wait = self.throttle.refusal(typed, address)
         if wait is not None:
             raise _throttled(address, wait)
@@ -453,14 +462,25 @@ class Auth:
             hashed = None if found is None else found.password_hash
             matched = self._check(secret, self._dummy if hashed is None else hashed.encode())
             seen.outcome = matched and hashed is not None
-        if not seen.outcome or found is None or hashed is None:
-            self.report(seen, None if found is None else found.user_id, address)
+        if seen.outcome and found is not None and hashed is not None:
+            return Confirmed(found.user_id, found.role, hashed, found.status)
+        self.report(seen, None if found is None else found.user_id, address)
+        return None
+
+    def login(self, user_id: str, password: str, address: str) -> Login:
+        """A new login session for user_id, checked from address. ApiError: 400 for a user_id outside the users
+        pattern or a password that is not text or is over PASSWORD_MAX_BYTES; 429 with retry_after_s while the
+        throttle refuses, or when no bcrypt slot frees within the wait; 401 for a wrong password, for an unknown
+        user and for an account without a password alike, each after one bcrypt check; 403 for the right password of an
+        account that waits or is blocked. A database error is raised as it is, and counts no failure."""
+        found = self.confirm(typed_id(user_id), typed_secret(password), address)
+        if found is None:
             raise ApiError(401, LOGIN_FAILED)
         if found.status != ACTIVE:
             log.info("login_refused", engine="E4", user_id=found.user_id, status=found.status, address=address)
             raise ApiError(403, WAITING if found.status == "waiting" else BLOCKED)
         token = secrets.token_urlsafe(TOKEN_BYTES)
-        if not retrying(partial(_open_session, token_hash(token), found.user_id, self.ttl_s, hashed)):
+        if not retrying(partial(_open_session, token_hash(token), found.user_id, self.ttl_s, found.password_hash)):
             log.info("login_overtaken", engine="E4", user_id=found.user_id, address=address)
             raise ApiError(401, LOGIN_FAILED)  # blocked, or given a new password, since the check
         log.info("login", engine="E4", user_id=found.user_id, address=address, role=found.role)
@@ -653,11 +673,15 @@ def auth_of(request: Request) -> Auth:
     return cast(Auth, request.app.state.auth)
 
 
+def logged_in(done: Login) -> dict[str, str]:
+    """The body that every route answers which logs somebody in."""
+    return {"token": done.token, "role": done.role, "user_id": done.user_id}
+
+
 @router.post("/auth/login")
 def login(body: LoginBody, request: Request,
           caller: Annotated[Caller, access(RouteClass.ALWAYS, PUBLIC)]) -> dict[str, str]:
-    done = auth_of(request).login(body.user_id, body.password, caller.address)
-    return {"token": done.token, "role": done.role, "user_id": done.user_id}
+    return logged_in(auth_of(request).login(body.user_id, body.password, caller.address))
 
 
 def signed_in(caller: Caller) -> User:

@@ -37,6 +37,7 @@ from app.common.ports import engines
 from app.common.types import QueueEntry, RunInput, SubmitRequest, User
 from app.config import Config
 from app.e4_monitoring import joblog, schemas
+from app.e4_monitoring.accounts import router as accounts_router
 from app.e4_monitoring.auth import ADMINISTRATORS, ANYONE, STAFF, Auth, Caller, RouteClass, access, signed_in
 from app.e4_monitoring.auth import router as auth_router
 from app.e4_monitoring.classes import is_class_list
@@ -240,6 +241,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.add_exception_handler(Exception, _failed)
     app.add_middleware(EdgeMiddleware, upload_cap=body_cap)
     app.include_router(auth_router, prefix="/api")
+    app.include_router(accounts_router, prefix="/api")
     app.include_router(classes_router, prefix="/api")
     app.include_router(router, prefix="/api")
     app.include_router(hub_router)
