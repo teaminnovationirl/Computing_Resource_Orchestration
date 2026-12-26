@@ -13,3 +13,16 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 - db/demo.sql is new; `reset_db -Demo` (`--demo`) loads it and copies seed_data/problems, tested by running the script on a database of its own, with and without it.
 - Beyond the plan: an older database lacks the four tables too, and the start's answer listed them without a fix. The missing columns are now looked at first, whose answer says to rebuild with scripts/reset_db.
 - tests/schema, tests/system/test_startup.py, tests/common/test_startup_checks.py and tests/e3/test_placement.py: 245 passed, 1 skipped. ruff 0, pyright 0.
+- The automatic security review of 37b8544, two findings (both medium), both adopted, both the plan's step 2: (1) nothing reads users.status yet, (2) a NULL password_hash reaches login's check, a 500 that tells such an account from an unknown one. Fixed in step 2.
+
+## Step 2, login and one spelling
+
+- Tests first, against stubs: 15 failed, 11 passed and 41 errors; then green. tests/e4/test_auth.py, test_spelling.py and test_job_log.py: 171 passed; test_add_users.py, test_accounts_races.py and test_throttle.py: 53 passed; the other users of the login (test_roles, test_hub_flow, test_hub_socket, test_api_reads, test_login_burst, tests/system/test_demo_burst.py, test_smoke_script.py): 110 passed, the 300 logins in 32 s. ruff 0, pyright 0.
+- canonical() cuts spaces, tabs and no-break spaces only: a line break in a user ID stays the 400 it was. Only ASCII text is turned into capitals, since Python makes an ASCII letter of a few others.
+- R3 seen red once: with FOR UPDATE in lock_accounts() the job of a locked student failed with LockNotAvailable; with FOR NO KEY UPDATE it commits. The part with 500 accounts comes with step 4.
+- Requests adapted, no assertion weakened: make_accounts() makes its IDs in capitals, since the export's log line names the filter as the server counts it; test_add_users.py's IDs likewise.
+
+## Step 3, the class list
+
+- tests/e4/test_classlist.py: 47 passed. ruff 0, pyright 0. Its tests were written first but not run before the parser existed, against the plan's order; run afterwards against a naive parser (split at line ends and commas), 46 of the 47 fail.
+- .xls is refused with the same words as .xlsx, and UTF-16 (Excel's "Unicode Text") as text that cannot be read.
