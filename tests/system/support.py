@@ -345,10 +345,12 @@ def state_of(job_id: int) -> str:
 
 @dataclass
 class Page:
-    """A signed-in page on the hub: hello read, every job_state event kept by job_id with its seq."""
+    """A signed-in page on the hub: hello read, every job_state event kept by job_id with its seq, and every list of
+    alerts, the newest last."""
     socket: ClientConnection
     hello: dict[str, Any]
     events: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    lists: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     @contextmanager
@@ -362,6 +364,10 @@ class Page:
 
     def states(self, job_id: int) -> list[str]:
         return [event["state"] for event in self.events.get(job_id, [])]
+
+    def alert(self, kind: str) -> dict[str, Any] | None:
+        """The entry of kind in the newest list."""
+        return next((one for one in (self.lists[-1]["alerts"] if self.lists else []) if one["kind"] == kind), None)
 
     def until(self, condition: Callable[[], bool], seconds: float, what: str) -> None:
         """Reads messages until condition() holds; a ping is answered."""
@@ -378,6 +384,8 @@ class Page:
                 self.socket.send(json.dumps({"type": "pong"}))
             elif message.get("type") == "job_state":
                 self.events.setdefault(message["job_id"], []).append(message)
+            elif message.get("type") == "alerts":
+                self.lists.append(message)
 
 
 class Kept:
