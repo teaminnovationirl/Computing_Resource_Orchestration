@@ -181,13 +181,13 @@ def split_at_first_file(body: bytes) -> tuple[bytes, bytes]:
 class Checks:
     """bcrypt.checkpw that counts its calls and the most that ran at once. hold_s keeps each check that long (real
     time, no CPU: a stand-in for bcrypt's cost on the lab PC); gate, when set, makes each check wait for it; started
-    is set when a check begins; meet, when set, is a Barrier that each check waits at when it is done, so that what
-    follows it starts together with whatever else waits there."""
+    is set when a check begins; then, when set, runs at the end of each check, so that a race can start what follows it
+    together with something else."""
 
     def __init__(self, hold_s: float = 0.0) -> None:
         self.hold_s = hold_s
         self.gate: threading.Event | None = None
-        self.meet: threading.Barrier | None = None
+        self.then: Callable[[], object] | None = None
         self.started = threading.Event()
         self.calls = 0
         self.against: list[bytes] = []  # the hash of each check, in order
@@ -208,8 +208,8 @@ class Checks:
             if self.hold_s:
                 time.sleep(self.hold_s)
             matched = bcrypt.checkpw(password, hashed)
-            if self.meet is not None:
-                self.meet.wait(30)
+            if self.then is not None:
+                self.then()
             return matched
         finally:
             with self._lock:

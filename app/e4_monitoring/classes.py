@@ -27,20 +27,18 @@ from app.common.db import Tx, retrying, tx
 from app.common.errors import ApiError, NotFound
 from app.common.logging import log
 from app.common.types import User
-from app.e4_monitoring.accounts import CLASS_CODE, By, Kind, class_asked, lock_accounts, new_code, record_each
+from app.e4_monitoring.accounts import (CLASS_CODE, CLASS_MAX, By, Kind, by_caller, class_asked, class_full, lock_accounts,
+                                        new_code, own_class, reaches_all, record_each)
 from app.e4_monitoring.auth import STAFF, TEACHERS, USER_ID, Caller, RouteClass, access, canonical, signed_in
 from app.e4_monitoring.classlist import Listed, Unreadable, parse, read_usn, typed_name
 from app.e4_monitoring.joblog import MAX_ID
 
 CLASSES_MAX: Final = 50            # a teacher (D-377)
-CLASS_MAX: Final = 500             # students a class
 SIGNUP_S: Final = 7200             # a class code opens the sign up for 2 hours
 IS_STAFF: Final = "is the ID of a teacher or an administrator"
 NAME_TAKEN: Final = "another class of this teacher has that name"
 _LIST_PATH: Final = re.compile(r"/api/classes/[0-9]{1,19}/list")
 
-# Another teacher's class and one that does not exist are the same to the caller
-_OWN: Final = "SELECT 1 FROM classes WHERE class_id = %s AND (faculty_id = %s OR %s) FOR NO KEY UPDATE"
 _LOCK: Final = "SELECT 1 FROM classes WHERE class_id = %s FOR NO KEY UPDATE"
 _MAKE: Final = ("INSERT INTO classes (faculty_id, name) SELECT %s, %s WHERE (SELECT count(*) FROM classes "
                 "WHERE faculty_id = %s) < %s RETURNING class_id")
@@ -129,7 +127,7 @@ def add_members(t: Tx, class_id: int, rows: Sequence[Listed], by: By) -> Added:
     members: dict[str, str | None] = dict(t.execute(_MEMBERS, (class_id,)).fetchall())
     joining = [account.user_id for account in accounts if account.user_id not in members]
     if len(members) + len(joining) > CLASS_MAX:
-        raise ApiError(409, f"a class has at most {CLASS_MAX} students, and this would make {len(members) + len(joining)}")
+        raise class_full(len(members) + len(joining))
     waiting = [account.user_id for account in accounts if account.status == "waiting"]
     asked = class_asked(t, waiting) if waiting else {}
     done = Added(len(joining), len(accounts) - len(joining), len(made))
@@ -178,20 +176,6 @@ ClassId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 _STAFF: Final = access(RouteClass.BLOCKED, STAFF)  # one object: a route that reads a file after it checks the caller once
 
 
-def by_caller(caller: Caller) -> By:
-    return By(signed_in(caller).user_id, caller.address)
-
-
-def _reaches_all(user: User) -> bool:
-    return user.role == "administrator"
-
-
-def own_class(t: Tx, user: User, class_id: int) -> None:
-    """Locks class_id until t ends; NotFound unless user is its teacher or an administrator."""
-    if t.execute(_OWN, (class_id, user.user_id, _reaches_all(user))).fetchone() is None:
-        raise NotFound(f"class {class_id}")
-
-
 def _unique_name(change: partial[int]) -> int:
     """change's result; ApiError 409 when the teacher has a class of that name."""
     try:
@@ -228,7 +212,7 @@ def _add(user: User, class_id: int, rows: Sequence[Listed], by: By) -> Added:
 def list_classes(caller: Annotated[Caller, _STAFF]) -> list[dict[str, object]]:
     user = signed_in(caller)
     with tx("E4") as t:
-        rows = t.execute(_CLASSES, (user.user_id, _reaches_all(user))).fetchall()
+        rows = t.execute(_CLASSES, (user.user_id, reaches_all(user))).fetchall()
     return [{"class_id": row[0], "name": row[1], "faculty_id": row[2], "faculty_name": row[3], "students": row[4],
              "signed_up": row[5], "waiting": row[6], "signup_ends_at": None if row[7] is None else row[7].isoformat()}
             for row in rows]
@@ -246,7 +230,7 @@ def make_class(body: NameBody, caller: Annotated[Caller, access(RouteClass.BLOCK
 def read_class(class_id: ClassId, caller: Annotated[Caller, _STAFF]) -> dict[str, object]:
     user = signed_in(caller)
     with tx("E4") as t:
-        head = t.execute(_CLASS, (class_id, user.user_id, _reaches_all(user))).fetchone()
+        head = t.execute(_CLASS, (class_id, user.user_id, reaches_all(user))).fetchone()
         if head is None:
             raise NotFound(f"class {class_id}")
         students = t.execute(_STUDENTS, (class_id,)).fetchall()

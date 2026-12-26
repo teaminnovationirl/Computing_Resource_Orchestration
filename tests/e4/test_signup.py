@@ -227,9 +227,13 @@ def test_a_refused_sign_up_may_be_tried_again(client, class_id):
     assert sign_up(client, "01FE24BCS050").json()["status"] == "waiting"
 
 
-def test_an_expired_personal_code_holds_nobody_up(client, class_id):
+def test_an_expired_personal_code_does_not_open_the_account_to_the_class_code(client, db, hashes: Hashes, class_id):
+    """Catches a USN that was taken, given back by a code its owner did not use in 7 days, and taken once more with the
+    code on the projector: it needs a new personal code."""
     open_code(USN, seconds=-1)
-    assert sign_up(client).json()["status"] == "active"
+    before, reply = stored(db), sign_up(client)
+    assert (reply.status_code, reply.json()) == (409, {"error": CODE_OPEN})
+    assert stored(db) == before and hashes.calls == 0
 
 
 def test_no_place_for_the_hash_is_a_429_and_nothing_is_written(app, client, db, auth: Auth, class_id, monkeypatch):

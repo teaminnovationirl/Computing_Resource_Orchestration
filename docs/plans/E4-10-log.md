@@ -42,3 +42,10 @@ The plan with the owner's six changes (R1 to R6) approved on 2026-12-26. Decisio
 - Races, each run once with its bug: 7 (the class read without its lock) let in 101; 2 (a code read, not deleted) logged in both. Race 9 first passed even without R1: the sign up always came last, after its hash. Both sides now meet after the hash, the sign up is first in about 50 of 100 turns, which the test asserts to be neither 0 nor 100, and without R1 it fails.
 - Sign up asks for a digit in the USN, as the class list does, so that no account can wait which no list could name.
 - Auth.login()'s check is now Auth.confirm(), which the change of one's own password uses too.
+- The automatic security review of 09cfb99, one finding (medium), adopted: once a personal code has expired, whoever took the USN could take it again with the class code. Seen in a test first, then fixed: a personal code that nobody has used refuses the class code, expired or not. A block ended the code by deleting its row, which left the same way in after an unblock: it now expires it. Fixed in step 6 (D-378).
+
+## Step 6, people
+
+- Tests first, without the routes: 95 failed and 23 passed, those that expect a 404. Then tests/e4/test_people.py, test_signup.py, test_codes.py, test_classes.py and test_roles.py: 235 passed; test_accounts_races.py's races of steps 5 and 6 passed. ruff 0, pyright 0.
+- Races 4, 5 and 9: with both sides let go at the hash, one of them still came first in 99 or 100 of 100 turns. Now one side, and then the other, is late by 0 to 6 round trips to the database; each comes first in 41 to 65 of 100 turns, and the tests assert that neither order is missing. Race 6 without the administrators' lock left none, for a block and for a new code (2 failed).
+- Settled here: an account that waits is in no class yet, so its class's teacher accepts or refuses it and sees no page of it; a teacher does not reach their own account through /api/people. A new personal code for the last administrator who can log in is refused as a block is.

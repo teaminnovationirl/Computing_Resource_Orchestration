@@ -14,13 +14,14 @@ import pytest
 
 from app.common.db import Tx, tx
 from app.common.errors import ApiError
-from app.common.types import SubmitRequest
 from app.e2_scheduling.service import insert_job
-from app.e4_monitoring.accounts import NO_CODE, TAKEN, WAITING_FULL, WAITING_MAX, By, SignedUp, lock_accounts, sign_up, use_code
-from app.e4_monitoring.auth import Auth, Login
+from app.common.types import SubmitRequest, User
+from app.e4_monitoring.accounts import (CODE_OPEN, LAST_ADMINISTRATOR, NO_CODE, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX, Account,
+                                        By, Given, SignedUp, block, code_hash, lock_accounts, make_code, make_staff, sign_up, use_code)
+from app.e4_monitoring.auth import LOGIN_FAILED, Auth, Login
 from app.e4_monitoring.classes import add_members
 from app.e4_monitoring.classlist import Listed
-from tests.e4.support import CHEAP_DUMMY, Hashes, make_person, open_code, open_signup
+from tests.e4.support import CHEAP_DUMMY, Checks, Hashes, make_person, open_code, open_signup
 from tests.helpers import TempDb, assert_invariants
 
 PASSWORD = "a long password"  # noqa: S105 (a test account's)
@@ -46,6 +47,42 @@ def together(pool: ThreadPoolExecutor, *calls: Callable[[], Any]) -> list[Any]:
             return exc
 
     return [future.result(60) for future in [pool.submit(run, call) for call in calls]]
+
+
+LATE_MOST = 6
+
+
+class Start:
+    """Where one side, whose password has been checked or hashed (Checks.then), and the other start to write together. Over
+    the turns one of them is late by LATE_MOST to 0 round trips to the database, and then the other, so that each comes
+    first in some turns and the steps of the two meet in many ways."""
+
+    def __init__(self, db: TempDb, checks: Checks) -> None:
+        self._barrier = threading.Barrier(2)
+        self._conn = psycopg.connect(db.owner_url, autocommit=True)
+        self.turn = 0
+        checks.then = partial(self._go, 1)
+
+    def _go(self, side: int) -> None:
+        self._barrier.wait(30)
+        for _ in range(side * (self.turn % (2 * LATE_MOST + 1) - LATE_MOST)):  # below 0: the other side is late
+            self._conn.execute("SELECT 1")
+
+    def other(self, call: Callable[[], Any]) -> Any:
+        self._go(-1)
+        return call()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+@pytest.fixture
+def start(db: TempDb, hashes: Hashes, checks: Checks) -> Iterator[Start]:
+    """The start of a race with a sign up or a login: conftest's auth checks with checks and hashes with hashes."""
+    made = Start(db, hashes)
+    checks.then = hashes.then
+    yield made
+    made.close()
 
 
 def make_class(faculty_id: str, name: str = "5A") -> int:
@@ -218,15 +255,12 @@ def test_two_sign_ups_for_the_last_waiting_place(db, auth: Auth, pool, two_class
     assert_invariants()
 
 
-def test_a_sign_up_beside_the_import_that_names_it(db, auth: Auth, hashes: Hashes, pool, two_classes):
+def test_a_sign_up_beside_the_import_that_names_it(db, auth: Auth, start: Start, pool, two_classes):
     """Race 9 (R1): catches a student who is on the list and signed up, and yet waits for a teacher who has nothing to
-    accept any more. Both write at the moment the password is hashed, so each comes first in some of the turns."""
-    hashes.meet = threading.Barrier(2)
+    accept any more. Both write once the password is hashed, so each comes first in some of the turns."""
     accepted = 0
 
     def load(usn: str) -> int:
-        assert hashes.meet is not None
-        hashes.meet.wait(30)
         with tx("E4") as t:
             done = add_members(t, two_classes[0], [Listed(2, usn, "Asha Rao")], TEACHER)
         nonlocal accepted
@@ -235,10 +269,89 @@ def test_a_sign_up_beside_the_import_that_names_it(db, auth: Auth, hashes: Hashe
 
     for turn in range(TIMES):
         usn = f"01FE24BCS{turn:03d}"
-        done = together(pool, lambda usn=usn: sign_up(auth, usn, CODES[0], PASSWORD, "10.0.0.1"), lambda usn=usn: load(usn))
+        start.turn = turn
+        done = together(pool, partial(sign_up, auth, usn, CODES[0], PASSWORD, "10.0.0.1"), partial(start.other, partial(load, usn)))
         assert isinstance(done[0], SignedUp) and done[1] == 1, (turn, done)
         status, _, hashed, _, classes = account_of(usn)
         assert (status, classes) == ("active", 1) and opens(PASSWORD, hashed), turn
     print(f"\nthe sign up came first in {accepted} of {TIMES} turns")
     assert 0 < accepted < TIMES
+    assert_invariants()
+
+
+# --- a sign up or a login beside whoever ends it --------------------------------------------------------------------
+
+ADMIN, ADMIN_BY = User("ADM001", "administrator"), By("ADM001", "10.0.0.5")
+
+
+def refused(result: Any) -> tuple[int, str] | None:
+    return (result.status, result.error) if isinstance(result, ApiError) else None
+
+
+def opened_by(given: Given) -> str | None:
+    """Whose open personal code given's is."""
+    with tx("E4") as t:
+        row = t.execute("SELECT user_id FROM personal_codes WHERE code_hash = %s AND expires_at > clock_timestamp()",
+                        (code_hash(given.code),)).fetchone()
+    return None if row is None else row[0]
+
+
+@pytest.mark.parametrize("end", ["a personal code", "a teacher"])
+def test_a_sign_up_beside_whoever_gives_the_id_away(db, auth: Auth, start: Start, pool, two_classes, end):
+    """Race 4: catches a stranger's password on an account whose personal code has just been handed over, and a student
+    with the ID of a teacher whom an administrator has just made (R2)."""
+    make_person("ADM001", "administrator", password=PASSWORD)
+    first = 0
+    for turn in range(TIMES):
+        usn = f"01FE24BCS{turn:03d}"
+        if end == "a personal code":
+            make_person(usn, status="new")
+            with tx("E4") as t:
+                t.execute("INSERT INTO class_members VALUES (%s, %s)", (two_classes[0], usn))
+            give, role, error = partial(make_code, ADMIN, ADMIN_BY, usn), "student", CODE_OPEN
+        else:
+            give, role, error = partial(make_staff, ADMIN_BY, usn, "Dr. Ten", "faculty"), "faculty", STAFF_ID
+        start.turn = turn
+        done = together(pool, partial(sign_up, auth, usn, CODES[0], PASSWORD, "10.0.0.1"), partial(start.other, give))
+        assert isinstance(done[1], Given) and refused(done[0]) in (None, (409, error)), (turn, done)
+        first += isinstance(done[0], SignedUp)
+        assert account_of(usn)[:4] == ("new", role, None, 0), turn
+        assert opened_by(done[1]) == usn, turn
+    print(f"\nthe sign up came first in {first} of {TIMES} turns")
+    assert 0 < first < TIMES
+    assert_invariants()
+
+
+@pytest.mark.parametrize("end", ["a block", "a new code"])
+def test_a_login_beside_whoever_ends_the_account(db, auth: Auth, start: Start, pool, end):
+    """Race 5: catches the login that was checked before the block and written after it, live for 12 hours."""
+    make_person("ADM001", "administrator", password=PASSWORD)
+    first = 0
+    for turn in range(TIMES):
+        usn = make_person(f"01FE24BCS{turn:03d}", password=PASSWORD)
+        act = partial(block if end == "a block" else make_code, ADMIN, ADMIN_BY, usn)
+        start.turn = turn
+        done = together(pool, partial(auth.login, usn, PASSWORD, "10.0.0.1"), partial(start.other, act))
+        assert isinstance(done[1], Account | Given) and refused(done[0]) in (None, (401, LOGIN_FAILED)), (turn, done)
+        first += isinstance(done[0], Login)
+        assert account_of(usn)[3] == 0, f"turn {turn}: a login session is left"
+    print(f"\nthe login came first in {first} of {TIMES} turns")
+    assert 0 < first < TIMES
+    assert_invariants()
+
+
+@pytest.mark.parametrize("act", [block, make_code])
+def test_two_administrators_who_end_each_others_access(db, pool, act):
+    """Race 6: catches a server without an administrator: each sees the other one as the one who is left."""
+    names = ("ADM001", "ADM002")
+    for turn in range(TIMES):
+        with tx("E4") as t:
+            t.execute("DELETE FROM personal_codes")
+            t.execute("INSERT INTO users (user_id, role, password_hash) SELECT u, 'administrator', %s FROM unnest(%s::text[]) u "
+                      "ON CONFLICT (user_id) DO UPDATE SET status = 'active', password_hash = EXCLUDED.password_hash",
+                      (CHEAP_DUMMY.decode(), list(names)))
+        done = together(pool, *(partial(act, User(who, "administrator"), By(who, "10.0.0.5"), whom)
+                                for who, whom in (names, names[::-1])))
+        won = one_of(done, Account if act is block else Given, (409, LAST_ADMINISTRATOR))
+        assert account_of(names[won])[0] == "active", turn
     assert_invariants()

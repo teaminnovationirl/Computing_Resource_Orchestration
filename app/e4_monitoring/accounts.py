@@ -15,16 +15,17 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Final, Literal, NamedTuple
 
-from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.common.db import Tx, retrying, tx
-from app.common.errors import ApiError
+from app.common.errors import ApiError, NotFound
 from app.common.logging import log
-from app.e4_monitoring.auth import (ANYONE, LOGIN_REQUIRED, PUBLIC, TOKEN_BYTES, Auth, Caller, Login, RouteClass, access,
-                                    auth_of, canonical, logged_in, new_password, signed_in, start_session, token_hash,
-                                    typed_id, typed_secret)
-from app.e4_monitoring.classlist import Unreadable, read_usn
+from app.common.types import User
+from app.e4_monitoring.auth import (ACTIVE, ADMINISTRATORS, ANYONE, LOGIN_REQUIRED, PUBLIC, STAFF, TOKEN_BYTES, USER_ID, Auth,
+                                    Caller, Login, RouteClass, access, auth_of, canonical, logged_in, new_password,
+                                    signed_in, start_session, token_hash, typed_id, typed_secret)
+from app.e4_monitoring.classlist import Unreadable, read_usn, typed_name
 
 Kind = Literal["created", "signed_up", "accepted", "refused", "named", "blocked", "unblocked", "code_made", "code_used",
                "password_reset"]  # account_events' CHECK
@@ -33,15 +34,27 @@ ALPHABET: Final = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 31: nobody misreads or mi
 CLASS_CODE: Final = 8              # characters
 PERSONAL_CODE: Final = 12          # a setup code's too
 WAITING_MAX: Final = 100           # accounts that wait for one class's teacher (D-377)
+CLASS_MAX: Final = 500             # students a class
+CODE_S: Final = 7 * 86_400         # a personal code holds for 7 days
+PEOPLE_PAGE: Final = 50
+EVENTS_SHOWN: Final = 50           # the last ones, on an account's page
 # What a page shows as it is
 TAKEN: Final = ("this USN has an account already: log in with the password you chose. If you never chose one, "
                 "tell your teacher")
 STAFF_ID: Final = "this is the ID of a teacher or an administrator, who start with a personal code"
-CODE_OPEN: Final = "your teacher made a personal code for this USN: use that code"
+CODE_OPEN: Final = "a personal code was made for this USN: use that code, or ask your teacher for a new one"
 NO_CLASS_CODE: Final = "no class has this code now: ask your teacher for the one that is open"
 WAITING_FULL: Final = "too many sign ups are waiting for this class: tell your teacher"
 NO_CODE: Final = "the user ID or the code is wrong, or the code was used already or is too old: ask for a new one"
 OLD_WRONG: Final = "is not your password"
+NOT_WAITING: Final = "this account does not wait any more: load the page again"
+IS_BLOCKED: Final = "this account is blocked: an administrator has to unblock it first"
+NOT_FOR_YOURSELF: Final = "a personal code is for somebody else: change your own password on your account's page"
+REFUSE_FIRST: Final = "this account waits for a teacher: accept or refuse it instead"
+LAST_ADMINISTRATOR: Final = "this is the only administrator who can log in: make another one first"
+# Held while an administrator is made at the setup or loses their access, so that one is always left: it reads
+# "CROSADMN" in ASCII, beside app/main.py's instance lock
+ADMINISTRATORS_KEY: Final = 0x43524F5341444D4E
 
 _LOCK: Final = ('SELECT user_id, role, name, status FROM users WHERE upper(user_id COLLATE "C") = ANY(%s) '
                 'ORDER BY upper(user_id COLLATE "C") FOR NO KEY UPDATE')
@@ -51,9 +64,11 @@ _RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id
 _CLASS_OF: Final = ("SELECT class_id FROM classes WHERE signup_code = %s AND signup_ends_at > clock_timestamp() "
                     "FOR NO KEY UPDATE")
 _NEW: Final = "INSERT INTO users (user_id, role, status) VALUES (%s, 'student', 'new') ON CONFLICT DO NOTHING"
+# An expired personal code counts too: its account was given back to its owner, whom a class code cannot tell from the
+# one who took it (security review of step 5)
 _STANDING: Final = (
-    "SELECT u.role, u.status, EXISTS (SELECT 1 FROM personal_codes WHERE user_id = u.user_id "
-    "AND expires_at > clock_timestamp()), EXISTS (SELECT 1 FROM class_members WHERE user_id = u.user_id AND class_id = %s) "
+    "SELECT u.role, u.status, EXISTS (SELECT 1 FROM personal_codes WHERE user_id = u.user_id), "
+    "EXISTS (SELECT 1 FROM class_members WHERE user_id = u.user_id AND class_id = %s) "
     "FROM users u WHERE upper(u.user_id COLLATE \"C\") = %s")
 _WAIT: Final = ("SELECT count(*) FROM users u CROSS JOIN LATERAL (SELECT class_id FROM account_events "
                 "WHERE user_id = u.user_id AND kind = 'signed_up' ORDER BY event_id DESC LIMIT 1) e "
@@ -66,6 +81,46 @@ _USE_CODE: Final = ("DELETE FROM personal_codes WHERE user_id = %s AND code_hash
 _NEW_HASH: Final = ("UPDATE users SET password_hash = %s WHERE user_id = %s AND status = 'active' "
                            "AND password_hash = %s")
 _OTHER_LOGINS: Final = "DELETE FROM login_sessions WHERE user_id = %s AND token_hash <> %s RETURNING token_hash"
+# Another teacher's class and one that does not exist are the same to the caller
+_OWN: Final = "SELECT 1 FROM classes WHERE class_id = %s AND (faculty_id = %s OR %s) FOR NO KEY UPDATE"
+# So are an account that is not in one of the teacher's classes and one that does not exist
+_REACH: Final = (
+    "SELECT u.user_id, u.role, u.name, u.status FROM users u WHERE upper(u.user_id COLLATE \"C\") = %s AND (%s OR EXISTS "
+    "(SELECT 1 FROM class_members m JOIN classes c USING (class_id) WHERE m.user_id = u.user_id AND c.faculty_id = %s))")
+_STORED: Final = 'SELECT user_id FROM users WHERE upper(user_id COLLATE "C") = %s'
+_HOLD_ADMINISTRATORS: Final = "SELECT pg_advisory_xact_lock(%s)"
+_ANOTHER_ADMINISTRATOR: Final = ("SELECT 1 FROM users WHERE role = 'administrator' AND status = 'active' "
+                                 "AND user_id <> %s LIMIT 1")
+_STATE: Final = "UPDATE users SET status = %s WHERE user_id = %s RETURNING status"
+_UNBLOCK: Final = ("UPDATE users SET status = CASE WHEN password_hash IS NULL THEN 'new' ELSE 'active' END WHERE user_id = %s "
+                   "RETURNING status")
+_NAME: Final = "UPDATE users SET name = %s WHERE user_id = %s"
+_CLOSE: Final = "UPDATE users SET status = 'new', password_hash = NULL WHERE user_id = %s"
+_NO_LOGINS: Final = "DELETE FROM login_sessions WHERE user_id = %s"
+_END_CODE: Final = ("UPDATE personal_codes SET expires_at = clock_timestamp() "
+                    "WHERE user_id = %s AND expires_at > clock_timestamp()")
+_GIVE_CODE: Final = ("INSERT INTO personal_codes (user_id, code_hash, expires_at) VALUES (%s, %s, clock_timestamp() + "
+                     "make_interval(secs => %s)) ON CONFLICT (user_id) DO UPDATE SET code_hash = EXCLUDED.code_hash, "
+                     "expires_at = EXCLUDED.expires_at RETURNING expires_at")
+_IN_CLASS: Final = ("SELECT count(*), count(*) FILTER (WHERE user_id = %s) FROM class_members WHERE class_id = %s")
+_JOIN: Final = "INSERT INTO class_members (class_id, user_id) VALUES (%s, %s)"
+_ACCEPT: Final = "UPDATE users SET status = 'active', name = %s WHERE user_id = %s"
+_NEW_STAFF: Final = "INSERT INTO users (user_id, role, name, status) VALUES (%s, %s, %s, 'new') ON CONFLICT DO NOTHING"
+_USED_BY: Final = ("SELECT EXISTS (SELECT 1 FROM class_members WHERE user_id = %s), "
+                   "EXISTS (SELECT 1 FROM jobs WHERE user_id = %s)")
+_TAKE_OVER: Final = "UPDATE users SET role = %s, name = %s, status = 'new', password_hash = NULL WHERE user_id = %s"
+_OPEN_CODE: Final = "SELECT expires_at FROM personal_codes WHERE user_id = %s AND expires_at > clock_timestamp()"
+_CLASSES_OF: Final = ("SELECT c.class_id, c.name, c.faculty_id, f.name FROM class_members m JOIN classes c USING (class_id) "
+                      "JOIN users f ON f.user_id = c.faculty_id WHERE m.user_id = %s ORDER BY c.name, c.class_id")
+_EVENTS_OF: Final = ("SELECT e.kind, e.actor_id, a.name, e.class_id, c.name, e.address, e.at FROM account_events e "
+                     "LEFT JOIN users a ON a.user_id = e.actor_id LEFT JOIN classes c ON c.class_id = e.class_id "
+                     "WHERE e.user_id = %s ORDER BY e.event_id DESC LIMIT %s")
+# strpos(), not LIKE: a % or a _ is a character like any other
+_PEOPLE: Final = (
+    "SELECT user_id, name, role, status FROM users WHERE user_id > %(after)s "
+    "AND (%(q)s = '' OR strpos(upper(user_id), upper(%(q)s)) > 0 OR strpos(lower(name), lower(%(q)s)) > 0) "
+    "AND (%(role)s::text IS NULL OR role = %(role)s) AND (%(status)s::text IS NULL OR status = %(status)s) "
+    "ORDER BY user_id LIMIT %(limit)s")
 _ASKED: Final = ("SELECT DISTINCT ON (user_id) user_id, class_id FROM account_events WHERE kind = 'signed_up' "
                  "AND user_id = ANY(%s) ORDER BY user_id, event_id DESC")
 
@@ -114,6 +169,25 @@ def class_asked(t: Tx, user_ids: Sequence[str]) -> dict[str, int]:
     return dict(t.execute(_ASKED, (list(user_ids),)).fetchall())
 
 
+def by_caller(caller: Caller) -> By:
+    return By(signed_in(caller).user_id, caller.address)
+
+
+def reaches_all(user: User) -> bool:
+    """Whether user may do to every class and account what a teacher may do to their own (choices C and D)."""
+    return user.role == "administrator"
+
+
+def own_class(t: Tx, user: User, class_id: int) -> None:
+    """Locks class_id until t ends; NotFound unless user is its teacher or an administrator."""
+    if t.execute(_OWN, (class_id, user.user_id, reaches_all(user))).fetchone() is None:
+        raise NotFound(f"class {class_id}")
+
+
+def class_full(students: int) -> ApiError:
+    return ApiError(409, f"a class has at most {CLASS_MAX} students, and this would make {students}")
+
+
 def new_code(length: int) -> str:
     """A class code, a personal code or a setup code."""
     return "".join(secrets.choice(ALPHABET) for _ in range(length))
@@ -144,8 +218,8 @@ class SignedUp:
 
 def _standing(t: Tx, class_id: int, usn: str) -> bool:
     """Whether usn is on class_id's list, and so works at once. ApiError 409 when it may not sign up at all: an account
-    that somebody opened, a teacher's, one with an open personal code (whoever took the USN could else take it again with
-    the code on the projector), or a class for which too many wait."""
+    that somebody opened, a teacher's, one with a personal code that nobody has used (whoever took the USN could else take
+    it again with the code on the projector), or a class for which too many wait."""
     row = t.execute(_STANDING, (class_id, usn)).fetchone()
     listed = False
     if row is not None:
@@ -266,6 +340,194 @@ def change_password(auth: Auth, user_id: str, old: str, password: str, kept: str
     return ended
 
 
+# --- people: who may do what to whose account -----------------------------------------------------------------------
+
+def reach(t: Tx, user: User, typed: str) -> Account:
+    """The account typed names, for user: any for an administrator, a student of one of their classes for a teacher. It is
+    the one check of who may touch whom; NotFound for any other account, as for none. It locks nothing."""
+    user_id = canonical(typed)
+    row = None
+    if USER_ID.fullmatch(user_id) is not None:
+        row = t.execute(_REACH, (user_id, reaches_all(user), user.user_id)).fetchone()
+    if row is None:
+        raise NotFound("no such account")
+    return Account(*row)
+
+
+def _locked(t: Tx, account: Account) -> Account:
+    """account as it is now, locked until t ends."""
+    for found in lock_accounts(t, [account.user_id]):
+        return found
+    raise NotFound("no such account")  # no users row is ever deleted
+
+
+def _locked_to_end(t: Tx, account: Account) -> Account:
+    """account, locked, whose logins are about to end. An administrator's is held with every other administrator's, and
+    ApiError 409 when no other one could log in: two who end each other's access at once would else both succeed."""
+    if account.role == "administrator":
+        t.execute(_HOLD_ADMINISTRATORS, (ADMINISTRATORS_KEY,))
+    found = _locked(t, account)
+    if (found.role == "administrator" and found.status == ACTIVE
+            and t.execute(_ANOTHER_ADMINISTRATOR, (found.user_id,)).fetchone() is None):
+        raise ApiError(409, LAST_ADMINISTRATOR)
+    return found
+
+
+@dataclass(frozen=True)
+class Given:
+    """A personal code to hand over: nothing but this answer ever holds it."""
+    user_id: str
+    code: str
+    expires_at: str
+
+
+def _give_code(t: Tx, user_id: str) -> Given:
+    code = new_code(PERSONAL_CODE)
+    row = t.execute(_GIVE_CODE, (user_id, code_hash(code), CODE_S)).fetchone()
+    if row is None:
+        raise RuntimeError("personal_codes returned no row")
+    return Given(user_id, code, row[0].isoformat())
+
+
+def make_code(user: User, by: By, typed: str) -> Given:
+    """A new personal code for typed's account, whose password and logins end now (choice B). ApiError 409 for oneself, a
+    blocked account and the last administrator who can log in."""
+    with tx("E4") as t:
+        found = reach(t, user, typed)
+        if found.user_id == user.user_id:
+            raise ApiError(409, NOT_FOR_YOURSELF)
+        account = _locked_to_end(t, found)
+        if account.status == "blocked":
+            raise ApiError(409, IS_BLOCKED)
+        t.execute(_CLOSE, (account.user_id,))
+        t.execute(_NO_LOGINS, (account.user_id,))
+        record(t, "code_made", [account.user_id], by)
+        return _give_code(t, account.user_id)
+
+
+def block(user: User, by: By, typed: str) -> Account:
+    """typed's account blocked, its logins and its open code ended; jobs and marks stay. A blocked one is left as it is."""
+    with tx("E4") as t:
+        account = _locked_to_end(t, reach(t, user, typed))
+        if account.status == "waiting":
+            raise ApiError(409, REFUSE_FIRST)
+        if account.status != "blocked":
+            t.execute(_STATE, ("blocked", account.user_id))
+            t.execute(_NO_LOGINS, (account.user_id,))
+            t.execute(_END_CODE, (account.user_id,))  # its row stays, so that the class code opens nothing after an unblock
+            record(t, "blocked", [account.user_id], by)
+        return account._replace(status="blocked")
+
+
+def unblock(user: User, by: By, typed: str) -> Account:
+    """typed's account as it was before the block, but new when it has no password. One that is not blocked stays."""
+    with tx("E4") as t:
+        account = _locked(t, reach(t, user, typed))
+        if account.status == "waiting":
+            raise ApiError(409, REFUSE_FIRST)
+        if account.status != "blocked":
+            return account
+        row = t.execute(_UNBLOCK, (account.user_id,)).fetchone()
+        record(t, "unblocked", [account.user_id], by)
+        return account._replace(status="new" if row is None else row[0])
+
+
+def rename(user: User, by: By, typed: str, name: str) -> Account:
+    with tx("E4") as t:
+        account = _locked(t, reach(t, user, typed))
+        if account.name != name:
+            t.execute(_NAME, (name, account.user_id))
+            record(t, "named", [account.user_id], by)
+        return account._replace(name=name)
+
+
+def _asking(t: Tx, user: User, typed: str) -> tuple[Account, int]:
+    """typed's account, which waits, and the class whose code it used last, both locked, for the class's teacher or an
+    administrator. NotFound for anybody else; ApiError 409 when it does not wait."""
+    user_id = canonical(typed)
+    asked = class_asked(t, _spelled(t, user_id))
+    if not asked:
+        reach(t, user, typed)  # an account that never asked: 404 unless the caller may see it
+        raise ApiError(409, NOT_WAITING)
+    [(stored_id, class_id)] = asked.items()
+    own_class(t, user, class_id)
+    [account] = lock_accounts(t, [stored_id])
+    if account.status != "waiting" or class_asked(t, [stored_id]).get(stored_id) != class_id:
+        raise ApiError(409, NOT_WAITING)
+    return account, class_id
+
+
+def _spelled(t: Tx, user_id: str) -> list[str]:
+    """The stored spelling of a canonical() ID, none without an account."""
+    if USER_ID.fullmatch(user_id) is None:
+        return []
+    return [stored for stored, in t.execute(_STORED, (user_id,))]
+
+
+def accept(user: User, by: By, typed: str, name: str | None) -> Account:
+    """A waiting account becomes active and a student of the class whose code it used, with the password its owner chose.
+    ApiError 400 without a name, given here or before (choice E); 409 when it does not wait or the class is full."""
+    with tx("E4") as t:
+        account, class_id = _asking(t, user, typed)
+        name = name or account.name
+        if name is None:
+            raise ApiError(400, "is missing", "name")
+        row = t.execute(_IN_CLASS, (account.user_id, class_id)).fetchone()
+        students, is_in = (0, 0) if row is None else row
+        if not is_in:
+            if students >= CLASS_MAX:
+                raise class_full(students + 1)
+            t.execute(_JOIN, (class_id, account.user_id))
+        t.execute(_ACCEPT, (name, account.user_id))
+        record(t, "accepted", [account.user_id], by)
+        return account._replace(name=name, status=ACTIVE)
+
+
+def refuse(user: User, by: By, typed: str) -> Account:
+    """A waiting account is new again and has no password, so the USN's owner can sign up."""
+    with tx("E4") as t:
+        account, _ = _asking(t, user, typed)
+        t.execute(_CLOSE, (account.user_id,))
+        record(t, "refused", [account.user_id], by)
+        return account._replace(status="new")
+
+
+def make_staff(by: By, user_id: str, name: str, role: str) -> Given:
+    """A teacher or an administrator without a password, and the personal code to hand over. An ID that only a sign up
+    holds is taken over with everything it has (R2): a student's row, new or waiting, in no class and without a job.
+    ApiError 409, with the reason, for any other that exists."""
+    with tx("E4") as t:
+        made = t.execute(_NEW_STAFF, (user_id, role, name)).rowcount == 1
+        [account] = lock_accounts(t, [user_id])
+        if not made:
+            row = t.execute(_USED_BY, (account.user_id, account.user_id)).fetchone()
+            in_class, has_job = (True, True) if row is None else row
+            used = ("a teacher or an administrator has this ID already" if account.role != "student"
+                    else "a blocked account has this ID" if account.status == "blocked"
+                    else "a student uses this ID" if account.status == ACTIVE
+                    else "a student of a class has this ID" if in_class
+                    else "a student with jobs has this ID" if has_job else None)
+            if used is not None:
+                raise ApiError(409, used, "user_id")
+            t.execute(_TAKE_OVER, (role, name, account.user_id))
+        record_each(t, [("created", account.user_id), ("code_made", account.user_id)], by)
+        return _give_code(t, account.user_id)
+
+
+def read_person(user: User, typed: str) -> dict[str, object]:
+    """GET /api/people/{user_id}: the account, its classes and its last EVENTS_SHOWN events, the latest first."""
+    with tx("E4") as t:
+        account = reach(t, user, typed)
+        code = t.execute(_OPEN_CODE, (account.user_id,)).fetchone()
+        classes = t.execute(_CLASSES_OF, (account.user_id,)).fetchall()
+        events = t.execute(_EVENTS_OF, (account.user_id, EVENTS_SHOWN)).fetchall()
+    return {"user_id": account.user_id, "role": account.role, "name": account.name, "status": account.status,
+            "code_expires_at": None if code is None else code[0].isoformat(),
+            "classes": [{"class_id": row[0], "name": row[1], "faculty_id": row[2], "faculty_name": row[3]} for row in classes],
+            "events": [{"kind": row[0], "actor_id": row[1], "actor_name": row[2], "class_id": row[3], "class_name": row[4],
+                        "address": row[5], "at": row[6].isoformat()} for row in events]}
+
+
 # --- routes ---------------------------------------------------------------------------------------------------------
 
 class SignUpBody(BaseModel):
@@ -313,3 +575,123 @@ def my_password(body: PasswordBody, request: Request,
     for ended in change_password(auth_of(request), user.user_id, body.old_password, body.password, kept, caller.address):
         request.app.state.hub.close_token(ended)
     return Response(status_code=204)
+
+
+_NO_NUL: Final = r"^[^\x00]*$"  # PostgreSQL's text holds none
+
+
+class PeoplePage(BaseModel):
+    """GET /api/people: the filters, and the user ID that the page comes after."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    q: Annotated[str, Field(max_length=64, pattern=_NO_NUL)] = ""
+    role: Literal["student", "faculty", "administrator"] | None = None
+    status: Literal["new", "waiting", "active", "blocked"] | None = None
+    after: Annotated[str, Field(max_length=32, pattern=_NO_NUL)] = ""
+
+
+class StaffBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    user_id: str
+    name: str
+    role: Literal["faculty", "administrator"]
+
+
+class PersonBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str
+
+
+class AcceptBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str | None = None
+
+
+def _shown(account: Account) -> dict[str, object]:
+    return {"user_id": account.user_id, "name": account.name, "status": account.status}
+
+
+def _given(given: Given) -> dict[str, object]:
+    return {"user_id": given.user_id, "code": given.code, "expires_at": given.expires_at}
+
+
+def _logged(done: str, by: By, user_id: str) -> None:
+    log.info(done, engine="E4", user_id=user_id, actor=by.actor_id, address=by.address)
+
+
+@router.get("/people")
+def list_people(page: Annotated[PeoplePage, Query()],
+                caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, object]:
+    """PEOPLE_PAGE accounts in the order of their IDs; next is the page after them, None at the end."""
+    with tx("E4") as t:
+        rows = t.execute(_PEOPLE, {"after": page.after, "q": page.q.strip(), "role": page.role, "status": page.status,
+                                   "limit": PEOPLE_PAGE + 1}).fetchall()
+    shown = rows[:PEOPLE_PAGE]
+    return {"people": [{"user_id": row[0], "name": row[1], "role": row[2], "status": row[3]} for row in shown],
+            "next": shown[-1][0] if len(rows) > PEOPLE_PAGE else None}
+
+
+@router.post("/people", status_code=201)
+def make_person(body: StaffBody, caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, object]:
+    by, user_id, name = by_caller(caller), typed_id(body.user_id), typed_name(body.name)
+    given = retrying(partial(make_staff, by, user_id, name, body.role))
+    _logged("staff_made", by, given.user_id)
+    _logged("code_made", by, given.user_id)
+    return _given(given)
+
+
+@router.get("/people/{user_id}")
+def person(user_id: str, caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+    return read_person(signed_in(caller), user_id)
+
+
+@router.put("/people/{user_id}")
+def name_person(user_id: str, body: PersonBody,
+                caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+    name = typed_name(body.name)
+    return _shown(retrying(partial(rename, signed_in(caller), by_caller(caller), user_id, name)))
+
+
+@router.post("/people/{user_id}/accept")
+def accept_person(user_id: str, body: AcceptBody,
+                  caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+    by, name = by_caller(caller), None if body.name is None else typed_name(body.name)
+    account = retrying(partial(accept, signed_in(caller), by, user_id, name))
+    _logged("accepted", by, account.user_id)
+    return _shown(account)
+
+
+@router.post("/people/{user_id}/refuse")
+def refuse_person(user_id: str, caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+    by = by_caller(caller)
+    account = retrying(partial(refuse, signed_in(caller), by, user_id))
+    _logged("refused", by, account.user_id)
+    return _shown(account)
+
+
+@router.post("/people/{user_id}/code", status_code=201)
+def code_for_person(user_id: str, request: Request,
+                    caller: Annotated[Caller, access(RouteClass.BLOCKED, STAFF)]) -> dict[str, object]:
+    by = by_caller(caller)
+    given = retrying(partial(make_code, signed_in(caller), by, user_id))
+    request.app.state.hub.close_user(given.user_id)
+    _logged("code_made", by, given.user_id)
+    return _given(given)
+
+
+@router.post("/people/{user_id}/block")
+def block_person(user_id: str, request: Request,
+                 caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, object]:
+    by = by_caller(caller)
+    account = retrying(partial(block, signed_in(caller), by, user_id))
+    request.app.state.hub.close_user(account.user_id)
+    _logged("blocked", by, account.user_id)
+    return _shown(account)
+
+
+@router.post("/people/{user_id}/unblock")
+def unblock_person(user_id: str,
+                   caller: Annotated[Caller, access(RouteClass.BLOCKED, ADMINISTRATORS)]) -> dict[str, object]:
+    by = by_caller(caller)
+    account = retrying(partial(unblock, signed_in(caller), by, user_id))
+    _logged("unblocked", by, account.user_id)
+    return _shown(account)
