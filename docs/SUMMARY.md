@@ -38,7 +38,7 @@ All on main, in merge order, each with its merge commit.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 - C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
 - C-1c (174200a): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
-- E1-4 (ready to merge, not yet on main): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
+- E1-4 (0201769): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
 
 ## Code map
 
