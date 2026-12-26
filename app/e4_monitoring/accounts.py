@@ -1,4 +1,4 @@
-"""Accounts that people open themselves (slice E4-10, docs/plans/E4-10.md; PRODUCT_SPEC section 19, D-374 to D-377).
+"""Accounts that people open themselves (slice E4-10, docs/plans/E4-10.md; PRODUCT_SPEC section 19, D-374 to D-384).
 
 lock_accounts() is the only place that locks accounts for a change: in one order, and FOR NO KEY UPDATE, since E2 inserts a
 job while it holds its own lock and that job's foreign key waits for a FOR UPDATE on its student's row. Every change reads
@@ -28,7 +28,8 @@ from app.e4_monitoring.auth import (ACTIVE, ADMINISTRATORS, ANYONE, LOGIN_REQUIR
 from app.e4_monitoring.classlist import Unreadable, read_usn, typed_name
 
 Kind = Literal["created", "signed_up", "accepted", "refused", "named", "blocked", "unblocked", "code_made", "code_used",
-               "password_reset"]  # account_events' CHECK
+               "password_reset", "joined", "left"]  # account_events' CHECK
+OF_A_CLASS: Final = ("signed_up", "joined", "left")  # the kinds that name a class, and no other does: its CHECK too
 ADDRESS_MAX: Final = 64            # characters, account_events' CHECK
 ALPHABET: Final = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 31: nobody misreads or mishears one of them (D-377)
 CLASS_CODE: Final = 8              # characters
@@ -44,6 +45,8 @@ TAKEN: Final = ("this USN has an account already: log in with the password you c
 STAFF_ID: Final = "this is the ID of a teacher or an administrator, who start with a personal code"
 CODE_OPEN: Final = "a personal code was made for this USN: use that code, or ask your teacher for a new one"
 NO_CLASS_CODE: Final = "no class has this code now: ask your teacher for the one that is open"
+OTHER_LIST: Final = ("this USN is on another class's list: use your own class's code, or ask this teacher to add you to the "
+                     "list")
 WAITING_FULL: Final = "too many sign ups are waiting for this class: tell your teacher"
 NO_CODE: Final = "the user ID or the code is wrong, or the code was used already or is too old: ask for a new one"
 OLD_WRONG: Final = "is not your password"
@@ -59,7 +62,8 @@ ADMINISTRATORS_KEY: Final = 0x43524F5341444D4E
 
 _LOCK: Final = ('SELECT user_id, role, name, status FROM users WHERE upper(user_id COLLATE "C") = ANY(%s) '
                 'ORDER BY upper(user_id COLLATE "C") FOR NO KEY UPDATE')
-_RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) SELECT e.user_id, %s, e.kind, %s, %s "
+_RECORD: Final = ("INSERT INTO account_events (user_id, actor_id, kind, class_id, address) SELECT e.user_id, %s, e.kind, "
+                  "CASE WHEN e.kind = ANY(%s) THEN %s::bigint END, %s "
                   "FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS e (kind, user_id, n) ORDER BY e.n")
 _CLASS_READ: Final = "SELECT class_id FROM classes WHERE signup_code = %s AND signup_ends_at > clock_timestamp()"
 # Whoever changes a class or its students, a sign up included, does so one after the other
@@ -69,7 +73,8 @@ _NEW: Final = "INSERT INTO users (user_id, role, status) VALUES (%s, 'student', 
 # one who took it (security review of step 5)
 _STANDING: Final = (
     "SELECT u.role, u.status, EXISTS (SELECT 1 FROM personal_codes WHERE user_id = u.user_id), "
-    "EXISTS (SELECT 1 FROM class_members WHERE user_id = u.user_id AND class_id = %s) "
+    "EXISTS (SELECT 1 FROM class_members WHERE user_id = u.user_id AND class_id = %s), "
+    "EXISTS (SELECT 1 FROM class_members WHERE user_id = u.user_id) "
     "FROM users u WHERE upper(u.user_id COLLATE \"C\") = %s")
 _WAIT: Final = ("SELECT count(*) FROM users u CROSS JOIN LATERAL (SELECT class_id FROM account_events "
                 "WHERE user_id = u.user_id AND kind = 'signed_up' ORDER BY event_id DESC LIMIT 1) e "
@@ -84,10 +89,13 @@ _NEW_HASH: Final = ("UPDATE users SET password_hash = %s WHERE user_id = %s AND 
 _OTHER_LOGINS: Final = "DELETE FROM login_sessions WHERE user_id = %s AND token_hash <> %s RETURNING token_hash"
 # Another teacher's class and one that does not exist are the same to the caller
 _OWN: Final = "SELECT 1 FROM classes WHERE class_id = %s AND (faculty_id = %s OR %s) FOR NO KEY UPDATE"
-# So are an account that is not in one of the teacher's classes and one that does not exist
+# So are an account that is not in one of the teacher's classes and one that does not exist. With asked also one that waits
+# for them: the class whose code it used last is theirs
 _REACH: Final = (
-    "SELECT u.user_id, u.role, u.name, u.status FROM users u WHERE upper(u.user_id COLLATE \"C\") = %s AND (%s OR EXISTS "
-    "(SELECT 1 FROM class_members m JOIN classes c USING (class_id) WHERE m.user_id = u.user_id AND c.faculty_id = %s))")
+    "SELECT u.user_id, u.role, u.name, u.status FROM users u WHERE upper(u.user_id COLLATE \"C\") = %(usn)s AND (%(all)s OR EXISTS "
+    "(SELECT 1 FROM class_members m JOIN classes c USING (class_id) WHERE m.user_id = u.user_id AND c.faculty_id = %(who)s) "
+    "OR (%(asked)s AND u.status = 'waiting' AND EXISTS (SELECT 1 FROM classes WHERE faculty_id = %(who)s AND class_id = "
+    "(SELECT class_id FROM account_events WHERE user_id = u.user_id AND kind = 'signed_up' ORDER BY event_id DESC LIMIT 1))))")
 _STORED: Final = 'SELECT user_id FROM users WHERE upper(user_id COLLATE "C") = %s'
 _HOLD_ADMINISTRATORS: Final = "SELECT pg_advisory_xact_lock(%s)"
 _ANOTHER_ADMINISTRATOR: Final = ("SELECT 1 FROM users WHERE role = 'administrator' AND status = 'active' "
@@ -111,11 +119,21 @@ _USED_BY: Final = ("SELECT EXISTS (SELECT 1 FROM class_members WHERE user_id = %
                    "EXISTS (SELECT 1 FROM jobs WHERE user_id = %s)")
 _TAKE_OVER: Final = "UPDATE users SET role = %s, name = %s, status = 'new', password_hash = NULL WHERE user_id = %s"
 _OPEN_CODE: Final = "SELECT expires_at FROM personal_codes WHERE user_id = %s AND expires_at > clock_timestamp()"
+# Of a student a teacher sees their own classes only, and no address of staff (D-380). That the student came into another
+# teacher's class or left it is that teacher's; that they signed up is not: it says from where somebody took the USN
 _CLASSES_OF: Final = ("SELECT c.class_id, c.name, c.faculty_id, f.name FROM class_members m JOIN classes c USING (class_id) "
-                      "JOIN users f ON f.user_id = c.faculty_id WHERE m.user_id = %s ORDER BY c.name, c.class_id")
-_EVENTS_OF: Final = ("SELECT e.kind, e.actor_id, a.name, e.class_id, c.name, e.address, e.at FROM account_events e "
-                     "LEFT JOIN users a ON a.user_id = e.actor_id LEFT JOIN classes c ON c.class_id = e.class_id "
-                     "WHERE e.user_id = %s ORDER BY e.event_id DESC LIMIT %s")
+                      "JOIN users f ON f.user_id = c.faculty_id WHERE m.user_id = %(user_id)s AND (%(all)s OR c.faculty_id = %(who)s) "
+                      "ORDER BY c.name, c.class_id")
+_EVENTS_OF: Final = (
+    "SELECT e.kind, e.actor_id, a.name, c.class_id, c.name, CASE WHEN %(all)s OR a.role = 'student' OR e.actor_id IS NULL "
+    "THEN e.address END, e.at FROM account_events e LEFT JOIN users a ON a.user_id = e.actor_id "
+    "LEFT JOIN classes c ON c.class_id = e.class_id AND (%(all)s OR c.faculty_id = %(who)s) "
+    "WHERE e.user_id = %(user_id)s AND (c.class_id IS NOT NULL OR e.kind NOT IN ('joined', 'left')) "
+    "ORDER BY e.event_id DESC LIMIT %(limit)s")
+# A teacher's classes, before the teacher's own row: whoever opens one's sign up locks them in this order too
+_HOLD_CLASSES: Final = "SELECT 1 FROM classes WHERE faculty_id = %s ORDER BY class_id FOR NO KEY UPDATE"
+_END_SIGNUPS: Final = ("UPDATE classes SET signup_code = NULL, signup_ends_at = NULL WHERE faculty_id = %s "
+                       "AND signup_code IS NOT NULL")
 # strpos(), not LIKE: a % or a _ is a character like any other
 _PEOPLE: Final = (
     "SELECT user_id, name, role, status FROM users WHERE user_id > %(after)s "
@@ -152,10 +170,11 @@ def lock_accounts(t: Tx, user_ids: Sequence[str]) -> list[Account]:
 
 
 def record_each(t: Tx, events: Iterable[tuple[Kind, str]], by: By, class_id: int | None = None) -> None:
-    """One row for each (kind, user_id), in their order, in one statement: user_ids as they are stored."""
+    """One row for each (kind, user_id), in their order, in one statement: user_ids as they are stored. class_id is the
+    class of those that name one (OF_A_CLASS)."""
     pairs = list(events)
     if pairs:
-        t.execute(_RECORD, (by.actor_id, class_id, by.address[:ADDRESS_MAX], [kind for kind, _ in pairs],
+        t.execute(_RECORD, (by.actor_id, list(OF_A_CLASS), class_id, by.address[:ADDRESS_MAX], [kind for kind, _ in pairs],
                             [user_id for _, user_id in pairs]))
 
 
@@ -220,17 +239,20 @@ class SignedUp:
 def _standing(t: Tx, class_id: int, usn: str) -> bool:
     """Whether usn is on class_id's list, and so works at once. ApiError 409 when it may not sign up at all: an account
     that somebody opened, a teacher's, one with a personal code that nobody has used (whoever took the USN could else take
-    it again with the code on the projector), or a class for which too many wait."""
+    it again with the code on the projector), one on other classes' lists alone (D-382: one PC with this class's code could
+    else park another teacher's students), or a class for which too many wait."""
     row = t.execute(_STANDING, (class_id, usn)).fetchone()
     listed = False
     if row is not None:
-        role, status, has_code, listed = row
+        role, status, has_code, listed, in_a_class = row
         if role != "student":
             raise ApiError(409, STAFF_ID)
         if status != "new":
             raise ApiError(409, TAKEN)
         if has_code:
             raise ApiError(409, CODE_OPEN)
+        if in_a_class and not listed:
+            raise ApiError(409, OTHER_LIST)
     if not listed:
         waiting = t.execute(_WAIT, (class_id,)).fetchone()
         if waiting is None or waiting[0] >= WAITING_MAX:
@@ -344,24 +366,24 @@ def change_password(auth: Auth, user_id: str, old: str, password: str, kept: str
 
 # --- people: who may do what to whose account -----------------------------------------------------------------------
 
-def reach(t: Tx, user: User, typed: str) -> Account:
-    """The account typed names, for user: any for an administrator, a student of one of their classes for a teacher. It is
-    the one check of who may touch whom; NotFound for any other account, as for none. It locks nothing: whoever changes
-    the account asks again under its lock (_locked())."""
+def reach(t: Tx, user: User, typed: str, asked: bool = False) -> Account:
+    """The account typed names, for user: any for an administrator, a student of one of their classes for a teacher, and
+    with asked also one that waits for them. It is the one check of who may touch whom; NotFound for any other account, as
+    for none. It locks nothing: whoever changes the account asks again under its lock (_locked())."""
     user_id = canonical(typed)
     row = None
     if USER_ID.fullmatch(user_id) is not None:
-        row = t.execute(_REACH, (user_id, reaches_all(user), user.user_id)).fetchone()
+        row = t.execute(_REACH, {"usn": user_id, "all": reaches_all(user), "who": user.user_id, "asked": asked}).fetchone()
     if row is None:
         raise NotFound("no such account")
     return Account(*row)
 
 
-def _locked(t: Tx, user: User, account: Account) -> Account:
+def _locked(t: Tx, user: User, account: Account, asked: bool = False) -> Account:
     """account as it is now, locked until t ends; NotFound when it is not user's any more. While this waited, the student
     may have left the class and an administrator made the ID a teacher's (R2): the code would be the teacher's too."""
     lock_accounts(t, [account.user_id])
-    return reach(t, user, account.user_id)
+    return reach(t, user, account.user_id, asked)
 
 
 def hold_administrators(t: Tx) -> None:
@@ -369,13 +391,13 @@ def hold_administrators(t: Tx) -> None:
     t.execute(_HOLD_ADMINISTRATORS, (ADMINISTRATORS_KEY,))
 
 
-def _locked_to_end(t: Tx, user: User, account: Account) -> Account:
+def _locked_to_end(t: Tx, user: User, account: Account, asked: bool = False) -> Account:
     """account, locked, whose logins are about to end. An administrator's is held with every other administrator's, and
     ApiError 409 when no other one could log in: two who end each other's access at once would else both succeed. 409 too
     when the role is another one than before the lock: that of the administrators comes first."""
     if account.role == "administrator":
         hold_administrators(t)
-    found = _locked(t, user, account)
+    found = _locked(t, user, account, asked)
     if found.role != account.role:
         raise ApiError(409, CHANGED)
     if (found.role == "administrator" and found.status == ACTIVE
@@ -401,13 +423,14 @@ def _give_code(t: Tx, user_id: str) -> Given:
 
 
 def make_code(user: User, by: By, typed: str) -> Given:
-    """A new personal code for typed's account, whose password and logins end now (choice B). ApiError 409 for oneself, a
-    blocked account and the last administrator who can log in."""
+    """A new personal code for typed's account, whose password and logins end now (choice B). One that waits gets it from
+    the teacher whose class it asked too (D-383): it goes back to its owner, and the class code opens it no more. ApiError
+    409 for oneself, a blocked account and the last administrator who can log in."""
     with tx("E4") as t:
-        found = reach(t, user, typed)
+        found = reach(t, user, typed, asked=True)
         if found.user_id == user.user_id:
             raise ApiError(409, NOT_FOR_YOURSELF)
-        account = _locked_to_end(t, user, found)
+        account = _locked_to_end(t, user, found, asked=True)
         if account.status == "blocked":
             raise ApiError(409, IS_BLOCKED)
         t.execute(_CLOSE, (account.user_id,))
@@ -417,15 +440,20 @@ def make_code(user: User, by: By, typed: str) -> Given:
 
 
 def block(user: User, by: By, typed: str) -> Account:
-    """typed's account blocked, its logins and its open code ended; jobs and marks stay. A blocked one is left as it is."""
+    """typed's account blocked, its logins and its open code ended, and a teacher's open sign ups (D-384); jobs and marks
+    stay. A blocked one is left as it is."""
     with tx("E4") as t:
-        account = _locked_to_end(t, user, reach(t, user, typed))
+        found = reach(t, user, typed)
+        if found.role == "faculty":
+            t.execute(_HOLD_CLASSES, (found.user_id,))
+        account = _locked_to_end(t, user, found)
         if account.status == "waiting":
             raise ApiError(409, REFUSE_FIRST)
         if account.status != "blocked":
             t.execute(_STATE, ("blocked", account.user_id))
             t.execute(_NO_LOGINS, (account.user_id,))
             t.execute(_END_CODE, (account.user_id,))  # its row stays, so that the class code opens nothing after an unblock
+            t.execute(_END_SIGNUPS, (account.user_id,))
             record(t, "blocked", [account.user_id], by)
         return account._replace(status="blocked")
 
@@ -490,7 +518,8 @@ def accept(user: User, by: By, typed: str, name: str | None) -> Account:
                 raise class_full(students + 1)
             t.execute(_JOIN, (class_id, account.user_id))
         t.execute(_ACCEPT, (name, account.user_id))
-        record(t, "accepted", [account.user_id], by)
+        events: list[tuple[Kind, str]] = [("accepted", account.user_id)]
+        record_each(t, events if is_in else [*events, ("joined", account.user_id)], by, class_id)
         return account._replace(name=name, status=ACTIVE)
 
 
@@ -526,12 +555,14 @@ def make_staff(by: By, user_id: str, name: str, role: str) -> Given:
 
 
 def read_person(user: User, typed: str) -> dict[str, object]:
-    """GET /api/people/{user_id}: the account, its classes and its last EVENTS_SHOWN events, the latest first."""
+    """GET /api/people/{user_id}: the account, its classes and its last EVENTS_SHOWN events, the latest first; for a teacher
+    without what is another teacher's and without the addresses of staff (D-380)."""
     with tx("E4") as t:
         account = reach(t, user, typed)
+        shown = {"user_id": account.user_id, "all": reaches_all(user), "who": user.user_id, "limit": EVENTS_SHOWN}
         code = t.execute(_OPEN_CODE, (account.user_id,)).fetchone()
-        classes = t.execute(_CLASSES_OF, (account.user_id,)).fetchall()
-        events = t.execute(_EVENTS_OF, (account.user_id, EVENTS_SHOWN)).fetchall()
+        classes = t.execute(_CLASSES_OF, shown).fetchall()
+        events = t.execute(_EVENTS_OF, shown).fetchall()
     return {"user_id": account.user_id, "role": account.role, "name": account.name, "status": account.status,
             "code_expires_at": None if code is None else code[0].isoformat(),
             "classes": [{"class_id": row[0], "name": row[1], "faculty_id": row[2], "faculty_name": row[3]} for row in classes],

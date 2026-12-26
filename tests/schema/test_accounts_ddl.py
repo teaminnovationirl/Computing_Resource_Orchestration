@@ -175,13 +175,15 @@ def test_an_event_is_never_changed(owner_tx):
         owner_tx.run("DELETE FROM account_events WHERE event_id = %s", (event_id,))
 
 
-def test_a_sign_up_names_its_class_and_no_other_event_does(owner_tx):
+@pytest.mark.parametrize("kind", ["signed_up", "joined", "left"])
+def test_a_sign_up_and_who_joins_or_leaves_name_the_class_and_no_other_event_does(owner_tx, kind):
     class_id = new_class(owner_tx)
-    owner_tx.run(EVENT, (STUDENT, STUDENT, "signed_up", class_id, "10.0.0.7"))
+    owner_tx.run(EVENT, (STUDENT, STUDENT, kind, class_id, "10.0.0.7"))
     with owner_tx.refused("23514", "account_events_class_ck"):
-        owner_tx.run(EVENT, (STUDENT, STUDENT, "signed_up", None, "10.0.0.7"))
-    with owner_tx.refused("23514", "account_events_class_ck"):
-        owner_tx.run(EVENT, (STUDENT, TEACHER, "accepted", class_id, "10.0.0.7"))
+        owner_tx.run(EVENT, (STUDENT, STUDENT, kind, None, "10.0.0.7"))
+    for other in ("created", "accepted", "refused", "named", "blocked", "unblocked", "code_made", "code_used", "password_reset"):
+        with owner_tx.refused("23514", "account_events_class_ck"):
+            owner_tx.run(EVENT, (STUDENT, TEACHER, other, class_id, "10.0.0.7"))
     with owner_tx.refused("23503", "account_events_class_id_fkey"):
         owner_tx.run("DELETE FROM classes WHERE class_id = %s", (class_id,))
 

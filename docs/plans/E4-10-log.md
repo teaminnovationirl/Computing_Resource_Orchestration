@@ -153,3 +153,10 @@ Finding 6 was checked: with FOR NO KEY UPDATE taken from both of the staff route
 - X-5: one alert for an address with many refused sign ups; a database error's DETAIL can hold a row's values, a password hash included, so log its primary message only.
 - O-1: GET /api/classes gives an administrator every class at once. W-2: the setup code goes to the server's stdout, so to a file when that is one.
 - No slice yet: the administrator's own password before a new administrator is made; the token checked again after a long upload; scripts/add_users.py takes a password of any length and writes in the file's order.
+
+## Step 9b, the owner's five answers (2026-12-27; D-380 to D-384)
+
+- Tests first: 27 failed and 264 passed in test_accounts_ddl.py, test_classes.py, test_people.py, test_signup.py and test_accounts_races.py, each for the missing behaviour; then 291 passed. tests/schema, test_codes.py, test_roles.py, test_setup.py, test_add_users.py, test_spelling.py, test_auth.py and test_startup_checks.py: 370 passed. ruff 0, pyright 0.
+- One race more, a block of a teacher beside their request to open a sign up, 100 turns, the sign up first in 59 of them. Each of its two bugs was planted once and put back: without the look at the teacher under the class's lock a sign up stays open (turn 8), without the classes' lock before the teacher's row it deadlocks (turn 7).
+- The import's statement count is now measured with students who wait with the class's own code, so that every statement of an import runs: 8, and 9 with the route's own check, for 1 row as for 500.
+- Assertions that changed with the behaviour, none weakened: lists of events name `joined` too; a student of another class is refused, not left waiting; the page of an account is compared whole as an administrator reads it, and a test of its own says what a teacher reads.

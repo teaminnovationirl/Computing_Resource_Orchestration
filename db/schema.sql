@@ -68,12 +68,12 @@ CREATE TABLE account_events (
     user_id  TEXT NOT NULL REFERENCES users (user_id) ON DELETE RESTRICT,       -- to whom
     actor_id TEXT REFERENCES users (user_id) ON DELETE RESTRICT,                -- who; empty: a script on the server
     kind     TEXT NOT NULL CHECK (kind IN ('created','signed_up','accepted','refused','named','blocked','unblocked',
-                                           'code_made','code_used','password_reset')),
-    class_id BIGINT REFERENCES classes (class_id) ON DELETE RESTRICT,           -- the class whose code was used
+                                           'code_made','code_used','password_reset','joined','left')),
+    class_id BIGINT REFERENCES classes (class_id) ON DELETE RESTRICT,           -- whose code was used; joined or left (D-381)
     -- 'server' for a script; not INET, which refuses the zone of a Windows IPv6 address (fe80::1%12)
     address  TEXT NOT NULL CHECK (length(address) BETWEEN 1 AND 64),
     at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    CONSTRAINT account_events_class_ck CHECK ((kind = 'signed_up') = (class_id IS NOT NULL))
+    CONSTRAINT account_events_class_ck CHECK ((kind IN ('signed_up','joined','left')) = (class_id IS NOT NULL))
 );
 CREATE INDEX account_events_user_idx ON account_events (user_id, event_id DESC);
 

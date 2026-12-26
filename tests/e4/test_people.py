@@ -11,8 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.common.db import tx
-from app.e4_monitoring.accounts import (CLASS_MAX, CODE_OPEN, IS_BLOCKED, LAST_ADMINISTRATOR, NOT_FOR_YOURSELF, NOT_WAITING, REFUSE_FIRST,
-                                        STAFF_ID)
+from app.e4_monitoring.accounts import (CLASS_MAX, CODE_OPEN, IS_BLOCKED, LAST_ADMINISTRATOR, NO_CLASS_CODE, NOT_FOR_YOURSELF, NOT_WAITING,
+                                        REFUSE_FIRST, SCRIPT, STAFF_ID, By, record)
 from app.e4_monitoring.auth import BLOCKED, LOGIN_FAILED
 from tests.e4.support import bearer, make_person, open_code, open_signup, session_for, store_job
 from tests.helpers import TempDb, assert_invariants
@@ -89,9 +89,10 @@ ACTIONS = [
     ("POST", "/unblock", None, USN, (403, 403, 200, 403)),
     ("POST", "/accept", {"name": "Meena"}, WAITS, (200, 404, 200, 403)),
     ("POST", "/refuse", None, WAITS, (200, 404, 200, 403)),
-    # An account that waits is in no class yet: its class's teacher accepts or refuses it, and nothing else
-    ("GET", "", None, WAITS, (404, 404, 200, 403)),
-    ("POST", "/code", None, WAITS, (404, 404, 201, 403)),
+    # An account that waits is in no class yet: the teacher whose class it asked accepts it, refuses it or gives its owner a
+    # personal code (D-383), and nothing else
+    ("GET", "", None, WAITS, (404, 404, 200, 403)), ("PUT", "", {"name": "Meena"}, WAITS, (404, 404, 200, 403)),
+    ("POST", "/code", None, WAITS, (201, 404, 201, 403)),
     # Nobody's student: only administrators
     ("GET", "", None, "FAC002", (404, 404, 200, 403)), ("GET", "", None, "ADM002", (404, 404, 200, 403)),
     ("PUT", "", {"name": "Boss"}, "ADM002", (404, 404, 200, 403)), ("POST", "/code", None, "FAC002", (404, 404, 201, 403)),
@@ -130,6 +131,13 @@ def test_an_accepted_student_is_in_the_class_with_the_password_they_chose(world:
     assert world.account(WAITS) == ("student", "active", "Meena K", True) and world.login(WAITS).status_code == 200
     page = world.client.get(f"/api/classes/{world.class_id}", headers=bearer(world.tokens["FAC001"])).json()
     assert [row["user_id"] for row in page["members"]] == [USN, WAITS] and page["waiting"] == []
+    assert world.events(WAITS) == [("signed_up", WAITS, "10.0.0.1"), ("accepted", "FAC001", "10.0.0.1"),
+                                   ("joined", "FAC001", "10.0.0.1")]
+
+
+def test_who_is_accepted_into_a_class_they_are_in_already_joins_it_once(world: World):
+    world.join(world.class_id, WAITS)
+    assert world("POST", f"/{WAITS}/accept", "FAC001", json={"name": "Meena"}).status_code == 200
     assert world.events(WAITS) == [("signed_up", WAITS, "10.0.0.1"), ("accepted", "FAC001", "10.0.0.1")]
 
 
@@ -216,10 +224,25 @@ def test_a_code_holds_for_seven_days(world: World):
     assert left is not None and 604_790 < left[0] <= 604_800
 
 
-def test_a_code_for_an_account_that_waits_ends_the_strangers_password(world: World):
-    code = world("POST", f"/{WAITS}/code").json()["code"]
+@pytest.mark.parametrize("who", ["FAC001", "ADM001"])
+def test_a_code_for_an_account_that_waits_ends_the_strangers_password(world: World, who):
+    """D-383: catches a teacher who can only refuse, which opens the USN to the same code on the projector once more."""
+    code = world("POST", f"/{WAITS}/code", who).json()["code"]
     assert world.account(WAITS) == ("student", "new", None, False) and world.login(WAITS).status_code == 401
+    again = world.sign_up(WAITS)
+    assert (again.status_code, again.json()) == (409, {"error": CODE_OPEN})
     assert world.use(WAITS, code).status_code == 200
+    assert world.events(WAITS)[1:] == [("code_made", who, "10.0.0.1"), ("code_used", WAITS, "10.0.0.1")]
+
+
+def test_only_the_teacher_who_was_asked_last_makes_the_code_of_one_who_waits(world: World):
+    """Catches a teacher who keeps the reach over everybody who ever typed their class's code."""
+    assert world("POST", f"/{WAITS}/refuse", "FAC001").status_code == 200
+    assert world("POST", f"/{WAITS}/code", "FAC001").status_code == 404  # it waits for nobody
+    assert world.sign_up(WAITS, CODE_2).json()["status"] == "waiting"
+    assert world("POST", f"/{WAITS}/code", "FAC001").status_code == 404
+    assert world("POST", f"/{WAITS}/code", "FAC002").status_code == 201
+    assert world("POST", f"/{WAITS}/code", "FAC002").status_code == 404  # no longer waiting, and in no class of theirs
 
 
 def test_nobody_makes_a_code_for_themselves_or_for_a_blocked_account(world: World):
@@ -262,6 +285,34 @@ def test_a_block_ends_an_open_code_and_unblock_gives_no_password_back(world: Wor
     assert world.use(USN, world("POST", f"/{USN}/code").json()["code"]).status_code == 200
 
 
+def signups(world: World) -> dict[int, bool]:
+    """Each class, and whether its sign up is open."""
+    with psycopg.connect(world.db.owner_url) as conn:
+        return dict(conn.execute("SELECT class_id, signup_code IS NOT NULL FROM classes ORDER BY class_id").fetchall())
+
+
+def test_blocking_a_teacher_ends_the_sign_ups_of_their_classes(world: World):
+    """D-384: catches a class code that a blocked teacher put on a projector, or gave to strangers, and that goes on
+    opening accounts. Nobody else's sign up ends, and an unblock opens none again."""
+    third = open_signup("FAC001", "MNPQ2345", "6C")
+    assert world("POST", f"/{USN}/block").status_code == 200
+    assert signups(world) == {world.class_id: True, world.other_class: True, third: True}  # a student's block ends none
+    assert world("POST", "/FAC001/block").status_code == 200
+    ended = {world.class_id: False, world.other_class: True, third: False}
+    assert signups(world) == ended
+    refused = world.sign_up("01FE24BCS051")
+    assert (refused.status_code, refused.json()) == (400, {"field": "class_code", "error": NO_CLASS_CODE})
+    assert world("POST", "/FAC001/unblock").status_code == 200 and signups(world) == ended
+
+
+def test_a_second_block_leaves_the_sign_up_an_administrator_opened(world: World):
+    """An administrator may go on with a blocked teacher's class: catches a second press that ends it."""
+    assert world("POST", "/FAC001/block").status_code == 200
+    opened = world.client.post(f"/api/classes/{world.class_id}/signup", headers=bearer(world.tokens["ADM001"]))
+    assert opened.status_code == 200
+    assert world("POST", "/FAC001/block").status_code == 200 and signups(world)[world.class_id]
+
+
 def test_a_second_press_changes_nothing(world: World):
     world("POST", f"/{USN}/block")
     before = world.everything()
@@ -302,7 +353,7 @@ def test_a_corrected_name_is_an_event_and_the_same_name_is_none(world: World):
 def test_the_accounts_page_says_who_did_what_from_where(world: World):
     world("POST", f"/{WAITS}/accept", "FAC001", json={"name": "Meena"})
     expires_at = world("POST", f"/{WAITS}/code").json()["expires_at"]
-    said = world("GET", f"/{WAITS}", "FAC001").json()
+    said = world("GET", f"/{WAITS}").json()
     at = [event.pop("at") for event in said["events"]]
     assert at == sorted(at, reverse=True)
     assert said == {
@@ -310,9 +361,47 @@ def test_the_accounts_page_says_who_did_what_from_where(world: World):
         "classes": [{"class_id": world.class_id, "name": "5A", "faculty_id": "FAC001", "faculty_name": "The FAC001"}],
         "events": [
             {"kind": "code_made", "actor_id": "ADM001", "actor_name": "The ADM001", "class_id": None, "class_name": None, "address": "10.0.0.1"},
+            {"kind": "joined", "actor_id": "FAC001", "actor_name": "The FAC001", "class_id": world.class_id, "class_name": "5A",
+             "address": "10.0.0.1"},
             {"kind": "accepted", "actor_id": "FAC001", "actor_name": "The FAC001", "class_id": None, "class_name": None, "address": "10.0.0.1"},
             {"kind": "signed_up", "actor_id": WAITS, "actor_name": "Meena", "class_id": world.class_id, "class_name": "5A",
              "address": "10.0.0.1"}]}
+
+
+def test_a_teacher_sees_of_a_student_their_own_classes_and_no_address_of_staff(world: World):
+    """D-380: catches a student's page that tells a teacher which other teachers have the student, through the classes or
+    through the history, and from which PC a colleague or an administrator works."""
+    mine, theirs = world.class_id, world.other_class
+    assert world("POST", f"/{WAITS}/refuse", "FAC001").status_code == 200
+    assert world.sign_up(WAITS, CODE_2).json()["status"] == "waiting"
+    assert world("POST", f"/{WAITS}/accept", "FAC002", json={"name": "Meena"}).status_code == 200
+    add = {"json": {"user_id": WAITS, "name": "Meena"}}
+    assert world.client.post(f"/api/classes/{mine}/members", headers=bearer(world.tokens["FAC001"]), **add).status_code == 200
+    with tx("E4") as t:
+        record(t, "password_reset", [WAITS], SCRIPT)
+    said = world("GET", f"/{WAITS}", "FAC001").json()
+    assert [row["class_id"] for row in said["classes"]] == [mine]
+    seen = [(event["kind"], event["actor_id"], event["class_id"], event["class_name"], event["address"]) for event in said["events"]]
+    assert seen == [
+        ("password_reset", None, None, None, "server"), ("joined", "FAC001", mine, "5A", None), ("accepted", "FAC002", None, None, None),
+        # the code of another teacher's class: that they signed up says who has the USN, the class is that teacher's
+        ("signed_up", WAITS, None, None, "10.0.0.1"), ("refused", "FAC001", None, None, None), ("signed_up", WAITS, mine, "5A", "10.0.0.1")]
+    everything = world("GET", f"/{WAITS}").json()
+    assert [row["class_id"] for row in everything["classes"]] == [mine, theirs]
+    assert [(event["kind"], event["class_id"]) for event in everything["events"]] == [
+        ("password_reset", None), ("joined", mine), ("joined", theirs), ("accepted", None), ("signed_up", theirs), ("refused", None),
+        ("signed_up", mine)]
+    assert all(event["address"] for event in everything["events"])
+
+
+def test_a_teacher_sees_the_last_50_events_that_are_for_them(world: World):
+    """Catches a history cut to 50 before the other teachers' events are left out, which shows nothing at all."""
+    with tx("E4") as t:
+        for n in range(60):
+            record(t, "code_used", [USN], By(USN, f"n{n}"))
+        for _ in range(60):
+            record(t, "joined", [USN], By("FAC002", "10.0.0.1"), world.other_class)
+    assert [event["address"] for event in world("GET", f"/{USN}", "FAC001").json()["events"]] == [f"n{n}" for n in range(59, 9, -1)]
 
 
 def test_the_accounts_page_shows_the_last_50_events_and_no_expired_code(world: World):
@@ -401,8 +490,8 @@ def _in_a_class(world: World) -> None:
 
 
 def _waits_in_a_class(world: World) -> None:
-    _in_a_class(world)
     assert world.sign_up("FAC010", CODE_2).json()["status"] == "waiting"
+    world.join(world.class_id, "FAC010")
 
 
 def _with_a_job(world: World) -> None:

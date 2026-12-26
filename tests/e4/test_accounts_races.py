@@ -19,8 +19,8 @@ from app.common.types import SubmitRequest, User
 from app.e4_monitoring.accounts import (CODE_OPEN, CLASS_MAX, LAST_ADMINISTRATOR, NO_CODE, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX, Account,
                                         By, Given, SignedUp, accept, block, code_hash, lock_accounts, make_code, make_staff, rename, sign_up,
                                         use_code)
-from app.e4_monitoring.auth import LOGIN_FAILED, Auth, Login
-from app.e4_monitoring.classes import Added, add_members
+from app.e4_monitoring.auth import LOGIN_FAILED, LOGIN_REQUIRED, Auth, Login
+from app.e4_monitoring.classes import Added, _open_signup as open_the_signup, add_members
 from app.e4_monitoring.classlist import Listed
 from app.e4_monitoring.setup import DONE, Setup
 from tests.e4.support import CHEAP_DUMMY, Checks, Hashes, make_person, open_code, open_signup
@@ -72,6 +72,11 @@ class Start:
 
     def other(self, call: Callable[[], Any]) -> Any:
         self._go(-1)
+        return call()
+
+    def first(self, call: Callable[[], Any]) -> Any:
+        """The side of a call without a password, which other() meets as it meets a check or a hash."""
+        self._go(1)
         return call()
 
     def close(self) -> None:
@@ -371,6 +376,32 @@ def test_a_login_beside_whoever_ends_the_account(db, auth: Auth, start: Start, p
         assert account_of(usn)[3] == 0, f"turn {turn}: a login session is left"
     print(f"\nthe login came first in {first} of {TIMES} turns")
     assert 0 < first < TIMES
+    assert_invariants()
+
+
+def test_a_block_beside_the_teacher_who_opens_the_sign_up(db, start: Start, pool):
+    """D-384: catches a class code that opens for two hours after its teacher was blocked, because the request to open it
+    was under way, and a deadlock between the class's row and the teacher's. Without retrying(), which would hide it."""
+    make_person("ADM001", "administrator", password=PASSWORD)
+    teacher = User(make_person("FAC001", "faculty", password=PASSWORD), "faculty")
+    classes = [make_class("FAC001", name) for name in ("5A", "5B")]
+    opened = 0
+    for turn in range(TIMES):
+        with tx("E4") as t:
+            t.execute("UPDATE users SET status = 'active' WHERE user_id = 'FAC001'")
+            if turn % 2:  # the sign up is open already and gets a new code
+                t.execute("UPDATE classes SET signup_code = %s, signup_ends_at = clock_timestamp() + interval '1 hour' "
+                          "WHERE class_id = %s", (CODES[0], classes[1]))
+        start.turn = turn
+        done = together(pool, partial(start.first, partial(open_the_signup, teacher, classes[1])),
+                        partial(start.other, partial(block, ADMIN, ADMIN_BY, "FAC001")))
+        assert isinstance(done[1], Account) and (isinstance(done[0], tuple) or refused(done[0]) == (401, LOGIN_REQUIRED)), (turn, done)
+        opened += isinstance(done[0], tuple)
+        with tx("E4") as t:
+            left = t.execute("SELECT count(*) FROM classes WHERE signup_code IS NOT NULL").fetchone()
+        assert left == (0,), f"turn {turn}: a blocked teacher's sign up is open"
+    print(f"\nthe sign up opened first in {opened} of {TIMES} turns")
+    assert 0 < opened < TIMES
     assert_invariants()
 
 

@@ -66,6 +66,13 @@ def events(db: TempDb, user_id: str) -> list[tuple[str, str | None, str]]:
                             (user_id,)).fetchall()
 
 
+def moves(db: TempDb, user_id: str) -> list[tuple[str, int, str | None, str]]:
+    """How user_id came into classes and left them: (kind, class_id, actor_id, address)."""
+    with psycopg.connect(db.owner_url) as conn:
+        return conn.execute("SELECT kind, class_id, actor_id, address FROM account_events WHERE user_id = %s "
+                            "AND kind IN ('joined', 'left') ORDER BY event_id", (user_id,)).fetchall()
+
+
 def members(db: TempDb, class_id: int) -> list[str]:
     with psycopg.connect(db.owner_url) as conn:
         return [row[0] for row in conn.execute("SELECT user_id FROM class_members WHERE class_id = %s ORDER BY user_id",
@@ -179,7 +186,7 @@ def test_a_list_makes_accounts_that_wait_for_their_first_password(people: People
         "added": 2, "already": 0, "new_accounts": 2, "accepted": [], "names_kept": [], "not_in_file": [],
         "read_as": "UTF-8"})
     assert account(db, "01FE24BCS034") == ("student", "Asha Rao", "new", None)
-    assert events(db, "01FE24BCS034") == [("created", "FAC001", "10.0.0.1")]
+    assert events(db, "01FE24BCS034") == [("created", "FAC001", "10.0.0.1"), ("joined", "FAC001", "10.0.0.1")]
     assert people("GET", f"/{class_id}").json()["members"] == [
         {"user_id": "01FE24BCS034", "name": "Asha Rao", "status": "new", "at": None, "address": None},
         {"user_id": "01FE24BCS035", "name": "Ravi K", "status": "new", "at": None, "address": None}]
@@ -195,7 +202,8 @@ def test_a_second_import_adds_only_the_new_and_takes_nobody_out(people: People, 
         "not_in_file": [{"user_id": "01FE24BCS034", "name": "Asha Rao"}], "read_as": "UTF-8"}
     assert members(db, class_id) == ["01FE24BCS034", "01FE24BCS035", "01FE24BCS036"]
     assert account(db, "01FE24BCS035")[1] == "Ravi Kumar"  # nobody has opened the account: the list corrects its name
-    assert events(db, "01FE24BCS035") == [("created", "FAC001", "10.0.0.1"), ("named", "FAC001", "10.0.0.1")]
+    assert events(db, "01FE24BCS035") == [("created", "FAC001", "10.0.0.1"), ("joined", "FAC001", "10.0.0.1"),
+                                          ("named", "FAC001", "10.0.0.1")]
 
 
 @pytest.mark.parametrize("status", ["active", "blocked", "waiting"])
@@ -210,7 +218,8 @@ def test_an_account_that_exists_keeps_everything_but_gains_the_class(people: Peo
         "added": 1, "already": 0, "new_accounts": 0, "accepted": [],
         "names_kept": [{"user_id": stored, "name": "Asha Rao", "in_file": "Asha R"}], "not_in_file": [],
         "read_as": "UTF-8"}
-    assert account(db, stored) == before and members(db, class_id) == [stored] and events(db, stored) == []
+    assert account(db, stored) == before and members(db, class_id) == [stored]
+    assert events(db, stored) == [("joined", "FAC001", "10.0.0.1")]
 
 
 def test_an_account_without_a_name_gets_the_lists(people: People, db):
@@ -218,7 +227,7 @@ def test_an_account_without_a_name_gets_the_lists(people: People, db):
     make_person("01FE24BCS034", password=PASSWORD)
     assert people.upload(people.make(), ("01FE24BCS034", "Asha Rao")).json()["names_kept"] == []
     assert account(db, "01FE24BCS034")[1:3] == ("Asha Rao", "active")
-    assert events(db, "01FE24BCS034") == [("named", "FAC001", "10.0.0.1")]
+    assert events(db, "01FE24BCS034") == [("named", "FAC001", "10.0.0.1"), ("joined", "FAC001", "10.0.0.1")]
 
 
 def test_a_list_all_in_capitals_differs_in_no_name(people: People, db):
@@ -252,7 +261,8 @@ def test_a_list_after_the_sign_up_accepts_who_waits_for_this_class(people: Peopl
     assert (role, name, status) == ("student", "Asha Rao", "active")
     assert hashed is not None and bcrypt.checkpw(PASSWORD.encode(), hashed.encode())
     assert client.post("/api/auth/login", json={"user_id": "01FE24BCS034", "password": PASSWORD}).status_code == 200
-    assert events(db, "01FE24BCS034") == [("signed_up", "01FE24BCS034", "10.0.0.9"), ("accepted", "FAC001", "10.0.0.1")]
+    assert events(db, "01FE24BCS034") == [("signed_up", "01FE24BCS034", "10.0.0.9"), ("accepted", "FAC001", "10.0.0.1"),
+                                          ("joined", "FAC001", "10.0.0.1")]
     one = people("GET", f"/{class_id}").json()
     assert one["waiting"] == [] and [row["status"] for row in one["members"]] == ["active"]
 
@@ -320,12 +330,23 @@ def test_500_students_cost_as_many_statements_as_one(db, monkeypatch):
         ran[-1] += 1
         return real(self, query, params)
 
-    monkeypatch.setattr(Tx, "execute", counting)
-    for (class_id,), rows in zip([row for row in ids if row], (_many(1), _many(500)), strict=True):
-        ran.append(0)
-        with tx("E4") as t:
-            add_members(t, class_id, [Listed(n, *row) for n, row in enumerate(rows, 2)], By("FAC001", "10.0.0.1"))
+    with tx("E4") as t:  # half of the 500 wait with the class's own code: then every statement of an import runs
+        waits = [f"01FE24BCS{n:04d}" for n in range(0, 500, 2)]
+        t.execute("INSERT INTO users (user_id, role, password_hash, status) SELECT u, 'student', %s, 'waiting' "
+                  "FROM unnest(%s::text[]) u", ("$2b$12$" + "." * 53, waits))
+        for (class_id,), asked in zip([row for row in ids if row], (waits[:1], waits[1:]), strict=True):
+            record(t, "signed_up", asked, By(None, "10.0.0.9"), class_id)
+    with monkeypatch.context() as patched:
+        patched.setattr(Tx, "execute", counting)
+        for (class_id,), rows in zip([row for row in ids if row], (_many(1), _many(500)), strict=True):
+            ran.append(0)
+            with tx("E4") as t:
+                add_members(t, class_id, [Listed(n, *row) for n, row in enumerate(rows, 2)], By("FAC001", "10.0.0.1"))
     assert ran[0] == ran[1] <= 9
+    with psycopg.connect(db.owner_url) as conn:  # and each student has the event of joining
+        assert conn.execute("SELECT class_id, count(*) FROM account_events WHERE kind = 'joined' GROUP BY class_id "
+                            "ORDER BY class_id").fetchall() == [(row[0], count) for row, count in zip(ids, (1, 500), strict=True)
+                                                                if row]
 
 
 # --- the file on its way ---------------------------------------------------------------------------------------------
@@ -374,6 +395,21 @@ def test_a_student_taken_out_keeps_the_account(people: People, db):
     assert members(db, class_id) == [] and account(db, "01FE24BCS034")[2] == "new"
     again = people("DELETE", f"/{class_id}/members/01FE24BCS034")
     assert (again.status_code, again.json()) == (404, UNKNOWN)
+
+
+@pytest.mark.parametrize("stored", ["01FE24BCS034", "01fe24bcs034"])
+def test_who_joins_a_class_or_leaves_it_has_an_event_with_the_class(people: People, db, stored):
+    """D-381: being in a class is what lets its teacher read an account and make a code for it. Catches a teacher who puts
+    somebody else's student on a list, reads the history and takes the student out, without a trace in that history."""
+    make_person(stored, name="Asha Rao", password=PASSWORD)
+    first, second = people.make("5A"), people.make("5B")
+    add_one(people, first, "01FE24BCS034", "Asha Rao")
+    add_one(people, first, "01FE24BCS034", "Asha Rao")  # in it already: nothing happened
+    add_by_list(people, second, "01FE24BCS034", "Asha Rao")
+    assert people("DELETE", f"/{first}/members/01fe24bcs034", "ADM001").status_code == 204
+    assert people("DELETE", f"/{first}/members/01fe24bcs034", "ADM001").status_code == 404
+    assert moves(db, stored) == [("joined", first, "FAC001", "10.0.0.1"), ("joined", second, "FAC001", "10.0.0.1"),
+                                 ("left", first, "ADM001", "10.0.0.1")]
 
 
 def test_who_puts_a_student_in_a_class_or_takes_one_out_is_in_the_log(people: People, db, json_log):

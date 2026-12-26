@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from app.common.clock import RealClock
 from app.common.db import tx
-from app.e4_monitoring.accounts import CODE_OPEN, NO_CLASS_CODE, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX
+from app.e4_monitoring.accounts import CODE_OPEN, NO_CLASS_CODE, OTHER_LIST, STAFF_ID, TAKEN, WAITING_FULL, WAITING_MAX
 from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import BUSY, WAITING, Auth, token_hash
 from tests.e4.support import CHEAP_DUMMY, Hashes, bearer, call, make_person, open_code, open_signup, session_for, until
@@ -100,12 +100,23 @@ def test_who_is_not_on_the_list_waits_for_the_teacher(client, db, class_id):
     assert stored(db)[2] == [("FAC001",)]
 
 
-def test_a_student_of_another_class_waits_for_this_ones_teacher(client, db, class_id):
-    """The code says which class: catches a sign up that takes any list for this class's."""
+def test_a_student_of_another_class_uses_that_classs_code(client, db, hashes: Hashes, class_id):
+    """D-382: the code says which class. Catches a sign up that takes any list for this class's, and one PC with this
+    class's code that parks the USNs of another teacher's list, whom that teacher can neither accept nor refuse."""
     make_person("FAC002", "faculty", password=OTHER)
     join(open_signup("FAC002", "WXYZ6789"), make_person("01FE24BCS035", status="new", name="Ravi K"))
-    assert sign_up(client, "01FE24BCS035").json() == {"status": "waiting", "user_id": "01FE24BCS035"}
-    assert sign_up(client, "01FE24BCS035", "WXYZ6789").status_code == 409  # one password a person
+    before = stored(db)
+    reply = sign_up(client, "01fe24bcs035")
+    assert (reply.status_code, reply.json()) == (409, {"error": OTHER_LIST})
+    assert "use your own class's code" in OTHER_LIST and "ask this teacher to add you to the list" in OTHER_LIST
+    assert stored(db) == before and hashes.calls == 0
+    assert sign_up(client, "01FE24BCS035", "WXYZ6789").json()["status"] == "active"
+
+
+def test_a_student_on_two_lists_uses_either_code(client, class_id):
+    make_person("FAC002", "faculty", password=OTHER)
+    join(open_signup("FAC002", "WXYZ6789"), USN)
+    assert sign_up(client).json()["status"] == "active"
 
 
 @pytest.mark.parametrize("code", ["abcd2345", "ABCD-2345", " abcd 2345 ", "a-b-c-d-2-3-4-5"])
@@ -210,6 +221,8 @@ def test_a_sign_up_that_cannot_be_is_a_400_naming_its_field(client, hashes: Hash
     ("UPDATE classes SET signup_code = 'WXYZ6789'", 400, NO_CLASS_CODE),
     ("INSERT INTO personal_codes VALUES ('01FE24BCS034', repeat('a', 64), clock_timestamp() + interval '1 day')", 409, CODE_OPEN),
     ("UPDATE users SET status = 'blocked' WHERE user_id = '01FE24BCS034'", 409, TAKEN),
+    ("WITH other AS (INSERT INTO classes (faculty_id, name) VALUES ('FAC001', '5B') RETURNING class_id) "
+     "UPDATE class_members SET class_id = (SELECT class_id FROM other)", 409, OTHER_LIST),
     ("DELETE FROM class_members", 201, None)])
 def test_what_changes_during_the_hash_counts(client, db, hashes: Hashes, class_id, change, status, error):
     """Catches a sign up that writes what it decided before its 0.25 s of bcrypt."""

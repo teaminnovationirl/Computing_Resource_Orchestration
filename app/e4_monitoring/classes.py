@@ -1,11 +1,12 @@
 """Classes: a teacher's students, the class list's import and the code that opens the sign up (slice E4-10, docs/plans/
-E4-10.md sections 2 and 3; D-374 to D-377).
+E4-10.md sections 2 and 3; D-374 to D-384).
 
 A class belongs to one teacher; its teacher and the administrators reach it, and to anybody else it does not exist (404).
 Every change locks the class's row first and the accounts after it (lock_accounts()), so a sign up, an import and a single
 add decide one after the other. add_members() is the import and the single add: it makes the accounts that are missing,
 without a password, never changes one that somebody has opened, and takes nobody out. A class code is on a projector for
-two hours and is stored as it is; it is never logged.
+two hours and is stored as it is; it is never logged. Whoever comes into a class or leaves it has an event that names it
+(D-381): being in one is what lets its teacher read the account and make a code for it.
 """
 from __future__ import annotations
 
@@ -28,8 +29,9 @@ from app.common.errors import ApiError, NotFound
 from app.common.logging import log
 from app.common.types import User
 from app.e4_monitoring.accounts import (CLASS_CODE, CLASS_MAX, By, Kind, by_caller, class_asked, class_full, lock_accounts,
-                                        new_code, own_class, reaches_all, record_each)
-from app.e4_monitoring.auth import STAFF, TEACHERS, USER_ID, Caller, RouteClass, access, canonical, signed_in
+                                        new_code, own_class, reaches_all, record, record_each)
+from app.e4_monitoring.auth import (LOGIN_REQUIRED, STAFF, TEACHERS, USER_ID, Caller, RouteClass, access, canonical,
+                                    signed_in)
 from app.e4_monitoring.classlist import Listed, Unreadable, parse, read_usn, typed_name
 from app.e4_monitoring.joblog import MAX_ID
 
@@ -43,6 +45,8 @@ _LOCK: Final = "SELECT 1 FROM classes WHERE class_id = %s FOR NO KEY UPDATE"
 _MAKE: Final = ("INSERT INTO classes (faculty_id, name) SELECT %s, %s WHERE (SELECT count(*) FROM classes "
                 "WHERE faculty_id = %s) < %s RETURNING class_id")
 _RENAME: Final = "UPDATE classes SET name = %s WHERE class_id = %s"
+# FOR SHARE: a block of this teacher under way comes first, or waits and then ends the sign up (D-384)
+_STILL: Final = "SELECT 1 FROM users WHERE user_id = %s AND status = 'active' FOR SHARE"
 _OPEN: Final = ("UPDATE classes SET signup_code = %s, signup_ends_at = clock_timestamp() + make_interval(secs => %s) "
                 "WHERE class_id = %s RETURNING signup_ends_at")
 _CLOSE: Final = "UPDATE classes SET signup_code = NULL, signup_ends_at = NULL WHERE class_id = %s"
@@ -57,7 +61,7 @@ _CHANGE: Final = ("UPDATE users u SET name = n.name, status = CASE WHEN n.accept
                   "WHERE u.user_id = n.user_id")
 _JOIN: Final = "INSERT INTO class_members (class_id, user_id) SELECT %s, n.user_id FROM unnest(%s::text[]) AS n (user_id)"
 _LEAVE: Final = ("DELETE FROM class_members WHERE class_id = %s AND user_id = (SELECT user_id FROM users "
-                 "WHERE upper(user_id COLLATE \"C\") = %s)")
+                 "WHERE upper(user_id COLLATE \"C\") = %s) RETURNING user_id")
 _CLASSES: Final = (
     "WITH waiting AS (SELECT e.class_id, count(*) AS n FROM users u CROSS JOIN LATERAL (SELECT class_id FROM "
     "account_events WHERE user_id = u.user_id AND kind = 'signed_up' ORDER BY event_id DESC LIMIT 1) e "
@@ -134,6 +138,7 @@ def add_members(t: Tx, class_id: int, rows: Sequence[Listed], by: By) -> Added:
     done = Added(len(joining), len(accounts) - len(joining), len(made), [user_id for user_id in joining if user_id not in made])
     changes: list[tuple[str, str, bool]] = []
     events: list[tuple[Kind, str]] = []
+    joined = set(joining)
     for account in accounts:
         name = listed[canonical(account.user_id)].name
         accepted = asked.get(account.user_id) == class_id
@@ -149,11 +154,13 @@ def add_members(t: Tx, class_id: int, rows: Sequence[Listed], by: By) -> Added:
                 events.append(("named", account.user_id))
         elif account.name.casefold() != name.casefold():
             done.names_kept.append({"user_id": account.user_id, "name": account.name, "in_file": name})
+        if account.user_id in joined:
+            events.append(("joined", account.user_id))
     if changes:
         t.execute(_CHANGE, tuple(list(column) for column in zip(*changes, strict=True)))
     if joining:
         t.execute(_JOIN, (class_id, joining))
-    record_each(t, events, by)
+    record_each(t, events, by, class_id)
     found = {account.user_id for account in accounts}
     done.not_in_file = [{"user_id": user_id, "name": name} for user_id, name in members.items() if user_id not in found]
     return done
@@ -296,21 +303,23 @@ def _moved(done: str, class_id: int, user_id: str, by: By) -> None:
     log.info(done, engine="E4", class_id=class_id, user_id=user_id, actor=by.actor_id, address=by.address)
 
 
-def _take_out(user: User, class_id: int, user_id: str) -> None:
+def _take_out(user: User, class_id: int, user_id: str, by: By) -> None:
     with tx("E4") as t:
         own_class(t, user, class_id)
-        if t.execute(_LEAVE, (class_id, user_id)).rowcount == 0:
+        row = t.execute(_LEAVE, (class_id, user_id)).fetchone()
+        if row is None:
             raise NotFound(f"no such student in class {class_id}")
+        record(t, "left", [row[0]], by, class_id)
 
 
 @router.delete("/classes/{class_id}/members/{user_id}", status_code=204)
 def take_out(class_id: ClassId, user_id: str, caller: Annotated[Caller, _STAFF]) -> Response:
     """The student leaves the class; the account, its password and its jobs stay."""
-    typed = canonical(user_id)
+    typed, by = canonical(user_id), by_caller(caller)
     if USER_ID.fullmatch(typed) is None:
         raise NotFound("no such account")
-    retrying(partial(_take_out, signed_in(caller), class_id, typed))
-    _moved("student_taken_out", class_id, typed, by_caller(caller))
+    retrying(partial(_take_out, signed_in(caller), class_id, typed, by))
+    _moved("student_taken_out", class_id, typed, by)
     return Response(status_code=204)
 
 
@@ -318,6 +327,8 @@ def _open_signup(user: User, class_id: int) -> tuple[str, str]:
     code = new_code(CLASS_CODE)
     with tx("E4") as t:
         own_class(t, user, class_id)
+        if t.execute(_STILL, (user.user_id,)).fetchone() is None:
+            raise ApiError(401, LOGIN_REQUIRED)  # blocked, or given a personal code, since the request was let in
         row = t.execute(_OPEN, (code, SIGNUP_S, class_id)).fetchone()
     if row is None:
         raise NotFound(f"class {class_id}")  # own_class() holds its row
