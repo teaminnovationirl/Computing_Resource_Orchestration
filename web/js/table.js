@@ -3,7 +3,7 @@
 // drawRows() keeps a row whose key stays: a refresh leaves a focused link and a selected text alone.
 // jobCell() is a job's number as a link to its page, gauge() the memory it used of what it booked (D-329).
 import { attr, el, setHref, setText } from './dom.js';
-import { number } from './words.js';
+import { isName, number } from './words.js';
 
 // label: the region's name, not its section's, which would be read twice. heads: [text, class] of each column; the rows
 // go in the tbody with this id.
@@ -14,8 +14,8 @@ export function table(id, label, heads) {
 }
 
 // One row an item, in the items' order. cellsOf(item) gives a text for each cell, or {text, class, label, href} (label
-// is the cell's heading where the row is shown as a block), or {node} for an element; one that stays is left in its place,
-// with the focus of what it holds.
+// is the cell's heading where the row is shown as a block), or studentCell(), or {node} for an element; one that stays is
+// left in its place, with the focus of what it holds.
 export function drawRows(body, items, keyOf, cellsOf) {
   const held = body.contains(document.activeElement) ? document.activeElement : null;
   const kept = new Map([...body.children].map((row) => [row.getAttribute('data-key'), row]));
@@ -37,7 +37,7 @@ export function drawRows(body, items, keyOf, cellsOf) {
   }
 }
 
-function fill(row, n, { text = '', class: name = '', label, href, node }) {
+function fill(row, n, { text = '', class: name = '', label, href, node, beside }) {
   let cell = row.children[n];
   if (cell === undefined) {
     cell = el('td', { role: 'cell' });
@@ -47,6 +47,10 @@ function fill(row, n, { text = '', class: name = '', label, href, node }) {
   if (label !== undefined) attr(cell, 'data-label', label);
   if (node !== undefined) {
     if (cell.childNodes.length !== 1 || cell.firstChild !== node) cell.replaceChildren(node);
+    return;
+  }
+  if (beside !== undefined) {
+    if (cell.textContent !== `${text} ${beside}`) cell.replaceChildren(`${text} `, whole(beside));
     return;
   }
   let place = cell;
@@ -61,6 +65,14 @@ function fill(row, n, { text = '', class: name = '', label, href, node }) {
   }
   if (place.textContent !== String(text ?? '')) setText(place, text);
 }
+
+// The student of a job: the USN first, by which rows are compared, then the name if there is one.
+export function studentCell(id, name, kind = 'student') {
+  return { text: id, class: kind, beside: isName(name) ? name : undefined };
+}
+
+// A name in one piece: when it does not fit beside what stands before it, all of it goes to the next line.
+export const whole = (name) => el('span', { class: 'whole', text: name });
 
 export function jobCell(id, label) {
   return { text: id, class: 'num', label, href: Number.isSafeInteger(id) ? `/job.html?id=${id}` : undefined };

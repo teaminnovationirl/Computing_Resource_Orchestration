@@ -18,8 +18,9 @@ const WAITING = { admitted: 'queued', allocated: 'running' };
 
 export const named = (table, key) => (Object.hasOwn(table, key) ? table[key] : String(key ?? ''));
 // A person as a page names them: nobody has given a name to every account.
-export const nameOf = (name) => (typeof name === 'string' && name !== '' ? name : 'no name yet');
-export const whoIs = (id, name) => (typeof name === 'string' && name !== '' ? `${name}, ${id}` : String(id));
+export const isName = (name) => typeof name === 'string' && name !== '';
+export const nameOf = (name) => (isName(name) ? name : 'no name yet');
+export const whoIs = (id, name) => (isName(name) ? `${name}, ${id}` : String(id));
 export const number = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : String(n ?? ''));
 
 // The state as the job log and its filters name it (D-320): how the job last ended, else where it is.

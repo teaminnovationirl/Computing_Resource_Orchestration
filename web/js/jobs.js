@@ -6,7 +6,7 @@
 import { api, download, runtime } from './api.js';
 import { append, attr, el, setText } from './dom.js';
 import { STAFF, startPage } from './page.js';
-import { drawRows, gauge, jobCell, table } from './table.js';
+import { drawRows, gauge, jobCell, studentCell, table } from './table.js';
 import { KINDS, LANGUAGES, clock, moment, named, number, shown, timedOut, verdictOf } from './words.js';
 
 const JOBS_PAGE = 50;  // the server's page of GET /api/jobs (api.py's JOBS_PAGE)
@@ -192,8 +192,7 @@ export async function start() {
     setText(title, 'No older job');
   } else {
     setText(title, filtered ? 'No job matches these filters' : 'No job yet');
-    setText(summary, asked.user_id ? 'Student IDs are matched exactly, capitals included.'
-      : filtered ? 'Change a filter, or clear them all.' : 'Jobs appear here once a student submits one.');
+    setText(summary, filtered ? 'Change a filter, or clear them all.' : 'Jobs appear here once a student submits one.');
   }
   const last = jobs.at(-1)?.job_id;
   append(more, jobs.length === JOBS_PAGE && Number.isSafeInteger(last)
@@ -210,7 +209,7 @@ function said(done) {
 function cellsOf(job) {
   const state = shown(job);
   const note = verdictOf(job);
-  const values = [jobCell(job.job_id), { class: 'id', text: job.user_id }, { class: 'kind', text: named(KINDS, job.type_code) },
+  const values = [jobCell(job.job_id), studentCell(job.user_id, job.name, 'id'), { class: 'kind', text: named(KINDS, job.type_code) },
     { class: 'language', text: named(LANGUAGES, job.language) },
     { class: 'problem', text: job.problem_id === null ? 'none' : `${job.problem_id} ${job.problem_title ?? ''}`.trim() },
     { class: 'state', node: el('div', {}, el('span', { class: `state-name state-${STATES.includes(state) ? state : 'other'}`,

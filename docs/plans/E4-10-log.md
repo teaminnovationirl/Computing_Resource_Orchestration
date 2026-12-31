@@ -170,3 +170,20 @@ Finding 6 was checked: with FOR NO KEY UPDATE taken from both of the staff route
 - The log's notes for C-6 are on the pages: at 100 waiting the class page says that the class list needs no place there; a student who waits with another class's code is told apart, with the way back; the account page says that a new password ends the other logins and not this one.
 - Seen in Edge at 1280 and 360 px on a server of its own (orch_e410, 562 accounts): no page scrolls sideways, no console error. Found by looking and put right: the buttons of a student's row broke into single letters on a phone, the button of the sign up form was under the fold.
 - Changed while writing the tests: the history's times carry their day, since a history spans weeks; the ids of the people filters have a prefix, since `status` is the page's status line.
+
+### Step 13, names in the lists of jobs
+
+- Tests first: the name stands beside the USN in the job log, on a job's page and in the queue and the running jobs of the console and the monitor; a missing name is never "null", a hidden student has none, a hostile name is text. The job log's line about capitals is gone (D-376: an ID is matched in any capitals).
+- Found in the pictures: a name broke in the middle ("1RV23CS056 Farhan", with "Hegde" under it). The name is now a box of its own (table.js, whole(); app.css, .whole): beside the USN where both fit, else under it in one piece, and wrapped only when it is wider than its column. Five tests first, red, then green. Measured in Edge at 1280 and 360 px on the console, the monitor, the job log and a job's page, 40 jobs running and waiting: of the names only the one of 100 characters stands in more than one line.
+- Node 354 passed; tests/web/test_pages.py 48 passed.
+
+### Step 14, the close of part 2
+
+The planted bugs, one at a time, each put back:
+
+| | Planted | Failed |
+| --- | --- | --- |
+| 9 | the personal code stays in the page after Done (ask.js) | class.test.mjs 1, people.test.mjs 1 |
+| 9, a second way | it stays when the page is left (ask.js) | class.test.mjs 1, person.test.mjs 1, people.test.mjs 1 |
+| 10 | signup.js sends 12 characters to the sign up route | signup.test.mjs 1 |
+| 11 | a missing name is shown as "null" (words.js, isName()) | jobs.test.mjs 1, job.test.mjs 3, system.test.mjs 1, table.test.mjs 1, class.test.mjs 3, people.test.mjs 1 |

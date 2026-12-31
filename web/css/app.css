@@ -292,6 +292,9 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: 0.45rem 1rem 0.45rem 0; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
 th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink); }
 .num { text-align: right; }
+.student { min-width: 10.5rem; white-space: normal; overflow-wrap: anywhere; }
+/* A name beside a USN: all of it on the next line when it does not fit, and wrapped only when wider than its column */
+.whole { display: inline-block; max-width: 100%; }
 
 /* The console: the monitor with its alerts first, its running jobs in full beside the workers, and under them the queue,
    so that its growth moves only the events, of which there are at most 50 (one column in the same order under 960 px) */

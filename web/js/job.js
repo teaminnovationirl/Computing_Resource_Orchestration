@@ -4,8 +4,8 @@
 import { api, runtime } from './api.js';
 import { el, setText } from './dom.js';
 import { STAFF, startPage } from './page.js';
-import { drawRows, gauge, table } from './table.js';
-import { CASES, ENDINGS, KINDS, LANGUAGES, clock, moment, named, number, shown, verdictOf, waited } from './words.js';
+import { drawRows, gauge, table, whole } from './table.js';
+import { CASES, ENDINGS, KINDS, LANGUAGES, clock, isName, moment, named, number, shown, verdictOf, waited } from './words.js';
 
 const JOB_ID = /^[1-9][0-9]{0,18}$/;
 const USER_ID = /^[A-Za-z0-9._-]{3,32}$/;  // users.user_id's CHECK
@@ -64,7 +64,8 @@ function draw(main, id, job) {
     el('p', { id: 'read-at', class: 'summary' }, `Read at ${clock(new Date(runtime.now()).toISOString())}.`
       + `${ended ? '' : ' Reload the page to read it again.'}`),
     factList('facts', [
-      ['Student', USER_ID.test(who) ? el('a', { href: `/jobs.html?user_id=${who}` }, who) : who],
+      ['Student', el('span', {}, USER_ID.test(who) ? el('a', { href: `/jobs.html?user_id=${who}` }, who) : who,
+        ...(isName(job.name) ? [' ', whole(job.name)] : []))],
       ['Kind', named(KINDS, job.type_code)], ['Language', named(LANGUAGES, job.language)],
       ['Problem', Number.isSafeInteger(job.problem_id)
         ? el('a', { href: `/jobs.html?problem_id=${job.problem_id}` }, problem) : problem],

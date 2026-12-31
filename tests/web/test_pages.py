@@ -255,6 +255,14 @@ def test_an_empty_status_line_takes_no_room_and_stays_in_the_page():
     assert not {"display", "visibility"} & set(empty)
 
 
+def test_a_name_beside_a_usn_is_kept_in_one_piece():
+    """Catches "1RV23CS056 Farhan" with "Hegde" on the next line: the name is a box of its own, which goes to the next
+    line whole when it does not fit beside the USN, and is never wider than its column."""
+    rules = {selector.strip(): declarations(body)
+             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", stylesheet())}
+    assert rules.get(".whole") == {"display": "inline-block", "max-width": "100%"}
+
+
 def test_a_long_queue_leaves_the_running_list_in_its_place():
     """Catches the running list sliding down the page as the queue grows (D-312). The queue stands beside two rows, the
     admission state's and the running list's; a browser shares its extra height between rows sized by their content,

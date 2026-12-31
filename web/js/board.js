@@ -13,7 +13,7 @@ import { api, runtime } from './api.js';
 import { append, attr, el, put, setText } from './dom.js';
 import { atMicros, connectLive } from './live.js';
 import { liveText } from './page.js';
-import { drawRows, jobCell, table } from './table.js';
+import { drawRows, jobCell, studentCell, table } from './table.js';
 import { KINDS, LANGUAGES, clock, named, number, waited } from './words.js';
 
 export const REFRESH_S = 1.1;  // the lists at most once per REFRESH_S plus one trailing (the queue is shared for 1 s)
@@ -266,8 +266,8 @@ export function board(page, { title, console: full = false }) {
 
   function drawQueue(entries) {
     drawRows(queueRows, objects(entries), (entry) => entry.job_id, (entry) => [num(entry.position),
-      jobNumber(entry.job_id), entry.user_id ?? 'another user', num(entry.need_class), num(waited(entry.wait_s)),
-      num(number(entry.cpu_millicores)), num(number(entry.ram_mib))]);
+      jobNumber(entry.job_id), entry.user_id ? studentCell(entry.user_id, entry.name) : studentCell('another user'),
+      num(entry.need_class), num(waited(entry.wait_s)), num(number(entry.cpu_millicores)), num(number(entry.ram_mib))]);
     const n = entries.length;
     setText(queueSummary, n === 0 ? 'No job is waiting.'
       : `${n} ${n === 1 ? 'job' : 'jobs'} waiting, in the order admission tries them.`);
@@ -286,7 +286,7 @@ export function board(page, { title, console: full = false }) {
 
   function drawRunning(jobs) {
     const active = objects(jobs).filter((job) => RUNNING.has(job.state));
-    drawRows(runningRows, active, (job) => job.job_id, (job) => [jobNumber(job.job_id), job.user_id,
+    drawRows(runningRows, active, (job) => job.job_id, (job) => [jobNumber(job.job_id), studentCell(job.user_id, job.name),
       named(KINDS, job.type_code), ...(full ? [named(LANGUAGES, job.language), num(number(job.cpu_millicores)),
         num(number(job.ram_mib)), num(number(job.vram_mib)), num(runningFor(job))] : [job.state, clock(job.submitted_at)])]);
     const more = jobs.length >= JOBS_PAGE ? ', the newest: there may be more' : '';
