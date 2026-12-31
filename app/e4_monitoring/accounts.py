@@ -115,8 +115,10 @@ _IN_CLASS: Final = ("SELECT count(*), count(*) FILTER (WHERE user_id = %s) FROM 
 _JOIN: Final = "INSERT INTO class_members (class_id, user_id) VALUES (%s, %s)"
 _ACCEPT: Final = "UPDATE users SET status = 'active', name = %s WHERE user_id = %s"
 _NEW_STAFF: Final = "INSERT INTO users (user_id, role, name, status) VALUES (%s, %s, %s, 'new') ON CONFLICT DO NOTHING"
-_USED_BY: Final = ("SELECT EXISTS (SELECT 1 FROM class_members WHERE user_id = %s), "
-                   "EXISTS (SELECT 1 FROM jobs WHERE user_id = %s)")
+# EV002 keeps whoever is in a class or has a sitting a student, so both are asked before the role changes
+_USED_BY: Final = ("SELECT EXISTS (SELECT 1 FROM class_members WHERE user_id = %(who)s), "
+                   "EXISTS (SELECT 1 FROM jobs WHERE user_id = %(who)s), "
+                   "EXISTS (SELECT 1 FROM sittings WHERE user_id = %(who)s)")
 _TAKE_OVER: Final = "UPDATE users SET role = %s, name = %s, status = 'new', password_hash = NULL WHERE user_id = %s"
 _OPEN_CODE: Final = "SELECT expires_at FROM personal_codes WHERE user_id = %s AND expires_at > clock_timestamp()"
 # Of a student a teacher sees their own classes only, and no address of staff (D-380). That the student came into another
@@ -534,19 +536,20 @@ def refuse(user: User, by: By, typed: str) -> Account:
 
 def make_staff(by: By, user_id: str, name: str, role: str) -> Given:
     """A teacher or an administrator without a password, and the personal code to hand over. An ID that only a sign up
-    holds is taken over with everything it has (R2): a student's row, new or waiting, in no class and without a job.
-    ApiError 409, with the reason, for any other that exists."""
+    holds is taken over with everything it has (R2): a student's row, new or waiting, in no class, without a job and
+    without a sitting. ApiError 409, with the reason, for any other that exists."""
     with tx("E4") as t:
         made = t.execute(_NEW_STAFF, (user_id, role, name)).rowcount == 1
         [account] = lock_accounts(t, [user_id])
         if not made:
-            row = t.execute(_USED_BY, (account.user_id, account.user_id)).fetchone()
-            in_class, has_job = (True, True) if row is None else row
+            row = t.execute(_USED_BY, {"who": account.user_id}).fetchone()
+            in_class, has_job, has_sat = (True, True, True) if row is None else row
             used = ("a teacher or an administrator has this ID already" if account.role != "student"
                     else "a blocked account has this ID" if account.status == "blocked"
                     else "a student uses this ID" if account.status == ACTIVE
                     else "a student of a class has this ID" if in_class
-                    else "a student with jobs has this ID" if has_job else None)
+                    else "a student with jobs has this ID" if has_job
+                    else "a student who sat an evaluation has this ID" if has_sat else None)
             if used is not None:
                 raise ApiError(409, used, "user_id")
             t.execute(_TAKE_OVER, (role, name, account.user_id))

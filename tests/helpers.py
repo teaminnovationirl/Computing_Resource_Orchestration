@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from operator import attrgetter, le
 from pathlib import Path
 from types import ModuleType
@@ -30,6 +31,7 @@ from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
 from app.common.logging import LIBRARY, ROUTED, Repeats, Rest
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
+from app.e2_scheduling.evaluations import NewEvaluation, create
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
 from app.e3_allocation import allocate, service
@@ -79,8 +81,9 @@ class TempDb:
 
 
 def load_seed(conn: psycopg.Connection[Any]) -> None:
-    """db/seed.sql, which every install has, then db/demo.sql: the demo's four accounts, lab sessions 7 and 8, problem 12
-    and the S0 capacity, with job ids from 1042. conn is the owner's, on autocommit."""
+    """db/seed.sql, which every install has, then db/demo.sql: the demo's four accounts, exam 7 (a draft) with private
+    problem 12, practice evaluation 8 (published) with bank problem 13, and the S0 capacity, with job ids from 1042. conn
+    is the owner's, on autocommit."""
     for name in ("seed.sql", "demo.sql"):
         conn.execute((ROOT / "db" / name).read_bytes())
 
@@ -138,6 +141,28 @@ def make_problem(cases: int = 10) -> int:
                         (problem_id, case_no, f"problems/{problem_id}/{case_no:02d}.in",
                          f"problems/{problem_id}/{case_no:02d}.out"))
     return problem_id
+
+
+def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 3600, **more: Any) -> int:
+    """A published evaluation of a new teacher with one new problem, from opens_s to closes_s seconds from now, for
+    everybody unless more, NewEvaluation's other fields, says otherwise. It is published by its status alone, without
+    publish()'s event, so that its window may lie in the past."""
+    now = datetime.now(UTC)
+    owner, given = make_user("faculty"), dict(more)
+    if "problems" not in given:
+        with tx("E1") as cur:
+            row = cur.execute("INSERT INTO problems (created_by, title, time_limit_ms) VALUES (%s, 'P', 1000) "
+                              "RETURNING problem_id", (owner,)).fetchone()
+            assert row is not None
+            given["problems"] = ((row[0], 100),)
+    if kind == "practice":
+        given.setdefault("duration_s", 3600)
+    lab_session_id = create(owner, NewEvaluation(**{
+        "kind": kind, "title": "Test", "opens_at": now + timedelta(seconds=opens_s),
+        "closes_at": now + timedelta(seconds=closes_s), "languages": ("c", "py"), "open_to_all": True} | given))
+    with tx("E2") as cur:
+        cur.execute("UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = %s", (lab_session_id,))
+    return lab_session_id
 
 
 def zip_of(files: dict[str, bytes], links: tuple[str, ...] = (), compression: int = zipfile.ZIP_STORED) -> bytes:
@@ -274,6 +299,48 @@ def race(db: TempDb, pool: ThreadPoolExecutor, calls: Sequence[Callable[[], T]])
         early = [future.exception() or future.result() for future in futures if future.done()]
         assert not early, f"a racer ended before the gate opened, without waiting on a lock: {early}"
     return [future.exception(timeout=30) or future.result() for future in futures]
+
+
+def together(pool: ThreadPoolExecutor, *calls: Callable[[], Any]) -> list[Any]:
+    """What each call returned or raised, all let go by one Barrier."""
+    barrier = threading.Barrier(len(calls))
+
+    def run(call: Callable[[], Any]) -> Any:
+        barrier.wait(30)
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 (the test judges it)
+            return exc
+
+    return [future.result(60) for future in [pool.submit(run, call) for call in calls]]
+
+
+class Start:
+    """Where the two sides of a race start to write together. Over the turns, which the test counts in turn, one of them is
+    late by late_most to 0 round trips to the database, and then the other, so that each comes first in some turns and the
+    steps of the two meet in many ways."""
+
+    def __init__(self, db: TempDb, late_most: int = 6) -> None:
+        self._barrier = threading.Barrier(2)
+        self._conn = psycopg.connect(db.owner_url, autocommit=True)
+        self._late_most = late_most
+        self.turn = 0
+
+    def go(self, side: int) -> None:
+        self._barrier.wait(30)
+        for _ in range(side * (self.turn % (2 * self._late_most + 1) - self._late_most)):  # below 0: the other side is late
+            self._conn.execute("SELECT 1")
+
+    def first(self, call: Callable[[], Any]) -> Any:
+        self.go(1)
+        return call()
+
+    def other(self, call: Callable[[], Any]) -> Any:
+        self.go(-1)
+        return call()
+
+    def close(self) -> None:
+        self._conn.close()
 
 
 def lockable(probe: psycopg.Connection[Any], query: LiteralString, key: int) -> bool:

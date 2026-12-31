@@ -143,7 +143,7 @@ def test_a_missing_table_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path):
 
 
 @pytest.mark.parametrize(("table", "column"), [("jobs", "language"), ("attempts", "peak_ram_mib"),
-                                               ("users", "name"), ("users", "status")])
+                                               ("users", "name"), ("users", "status"), ("jobs", "sitting_id")])
 def test_a_database_made_before_a_column_is_refused_and_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path, table: str,
                                                                column: str):
     """D-321: catches a server that starts on an older database and then fails every submit, or every ending."""
@@ -160,7 +160,7 @@ def test_a_database_made_before_a_column_is_refused_and_told_the_fix(serve: Serv
 def test_a_database_made_before_the_accounts_slice_is_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path):
     """E4-10: catches the owner's own database answered with a list of missing tables and no word on what to do."""
     with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
-        conn.execute("DROP TABLE account_events, personal_codes, class_members, classes")
+        conn.execute("DROP TABLE account_events, personal_codes, class_members, classes CASCADE")
         conn.execute("ALTER TABLE users DROP COLUMN name, DROP COLUMN status CASCADE")
     with pytest.raises(StartFailed):
         serve()

@@ -38,10 +38,10 @@ class Counted:
 
 
 def evaluation(db: TempDb, faculty_id: str) -> int:
-    """An evaluation (a lab_sessions row) as E2-8 will write it, written as the owner: E4 only reads E2's tables."""
+    """An evaluation (a lab_sessions row), written as the owner: E4 only reads E2's tables."""
     with psycopg.connect(db.owner_url, autocommit=True) as conn:
-        row = conn.execute("INSERT INTO lab_sessions (faculty_id, kind, opens_at, closes_at) VALUES "
-                           "(%s, 'lab', now(), now() + interval '1 hour') RETURNING lab_session_id",
+        row = conn.execute("INSERT INTO lab_sessions (faculty_id, kind, title, opens_at, closes_at) VALUES "
+                           "(%s, 'exam', 'T', now(), now() + interval '1 hour') RETURNING lab_session_id",
                            (faculty_id,)).fetchone()
     assert row is not None
     return row[0]

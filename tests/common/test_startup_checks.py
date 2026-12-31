@@ -1,4 +1,4 @@
-"""The startup's checks as units (slice C-1b): the 20 tables, DATA_DIR's rule on any OS, the open-files step on a fake
+"""The startup's checks as units (slice C-1b): the 25 tables, DATA_DIR's rule on any OS, the open-files step on a fake
 resource module, the DATABASE_URL refusal, main()'s exit code for a bad setting and create_app()'s seams. The checks
 inside a real startup are tests/system/test_startup.py's."""
 from __future__ import annotations
@@ -42,7 +42,7 @@ def test_the_tables_are_schema_sqls():
     """Catches a table added to db/schema.sql (or dropped) without the startup's check knowing it."""
     names = set(re.findall(r"^CREATE TABLE (\w+) \(", (ROOT / "db" / "schema.sql").read_text(encoding="utf-8"),
                            re.MULTILINE))
-    assert names == TABLES and len(TABLES) == 20
+    assert names == TABLES and len(TABLES) == 25
 
 
 @pytest.mark.parametrize(("st", "owner", "refused"), [

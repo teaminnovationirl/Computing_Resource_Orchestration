@@ -442,8 +442,12 @@ _PAYLOAD_NAME: Final = re.compile(r"[0-9a-f]{32}")  # what E2's submit names a p
 _INVARIANTS_SQL: Final = Path(__file__).resolve().parents[2] / "db" / "invariants.sql"
 _remove_tree: Callable[[Path], None] = shutil.rmtree  # a test counts the removals
 
+# An exam inside its window, and any evaluation that somebody sits now (E2-8): a practice evaluation is open for years, and
+# a restart is no news in one that nobody sits.
 _LIVE_SESSIONS: Final = ("WITH tick AS (SELECT clock_timestamp() AS now) SELECT s.lab_session_id, s.kind "
-                         "FROM tick, lab_sessions s WHERE s.opens_at <= tick.now AND tick.now < s.closes_at "
+                         "FROM tick, lab_sessions s WHERE s.status = 'published' AND ((s.kind = 'exam' "
+                         "AND s.opens_at <= tick.now AND tick.now < s.closes_at) OR s.lab_session_id IN (SELECT "
+                         "t.lab_session_id FROM sittings t WHERE t.ended_at IS NULL AND t.deadline > clock_timestamp())) "
                          "ORDER BY s.lab_session_id")
 # A closed row of an ended attempt is a normal end (close_worker() on done, oom, error or the deadline): left as it is.
 _LOSE_WORKERS: Final = ("UPDATE worker_liveness w SET status = 'lost' FROM attempts a WHERE a.attempt_id = w.attempt_id "
@@ -476,7 +480,7 @@ def reconcile(recovery: Recovery, config: Config, *, wait_s: float = RECONCILE_W
     starts and before uvicorn takes a request (a submit in progress owns a payload folder that no job names yet).
     Returns the counts that the reconcile_done line logs with its ms.
 
-    A lab session open now is an ERROR line and an alert, restart_during_evaluation (decision 8). Jobs that the last
+    An evaluation under way is an ERROR line and an alert, restart_during_evaluation (decision 8). Jobs that the last
     stop cut off, or a broken rule, are one alert, server_restarted (slice C-1c). Every alive worker row, and every closed
     row of an open attempt, is lost: no supervisor outlives a restart (E47-CR-1). Then plan 10.7's table, one transaction
     per job: an admitted job goes back to queued, by E4 (no allocation can exist); every allocated or running job is recovered as

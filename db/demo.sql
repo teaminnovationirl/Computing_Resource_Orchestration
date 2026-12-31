@@ -14,20 +14,27 @@ INSERT INTO users (user_id, role, name, password_hash) VALUES
     ('FAC001',       'faculty',       'Demo Teacher',     '$2b$12$30Bt1m1CzAu1qSL/fNxCw..qDZsPJFNNEhOz76/zJbDu8yVPpnw92'),
     ('ADM001',       'administrator', 'Demo Admin',       '$2b$12$TUETnZzHa5R42Q7tc7jUeuLXKm7u1eKgZlRNTnrDC062NIzr6HDXK');
 
--- Lab session 7 (exam, open now) and 8 (lab), matching the API sample in the baseline
-INSERT INTO lab_sessions (lab_session_id, faculty_id, kind, opens_at, closes_at) VALUES
-    (7, 'FAC001', 'exam', now() - interval '1 hour', now() + interval '12 hours'),
-    (8, 'FAC001', 'lab',  now() - interval '1 hour', now() + interval '12 hours');
-
--- Problem 12 with 10 test cases; files live under DATA_DIR/problems/12/
--- Problem 12 stays private for lab evaluation 7 (PRODUCT_SPEC section 16); memory_limit_mib keeps its 256
-INSERT INTO problems (problem_id, created_by, title, time_limit_ms, difficulty) VALUES
-    (12, 'FAC001', 'Sum of N integers', 1000, 'easy');
-INSERT INTO problem_tags (problem_id, tag) VALUES (12, 'arrays'), (12, 'math');
+-- Problem 12 with 10 test cases and 13 with 5; files live under DATA_DIR/problems/<id>/. Problem 12 stays private for lab
+-- evaluation 7 (EV003), 13 is in the bank; memory_limit_mib keeps its 256
+INSERT INTO problems (problem_id, created_by, title, time_limit_ms, difficulty, visibility) VALUES
+    (12, 'FAC001', 'Sum of N integers',     1000, 'easy', 'private'),
+    (13, 'FAC001', 'Maximum of N integers', 1000, 'easy', 'bank');
+INSERT INTO problem_tags (problem_id, tag) VALUES (12, 'arrays'), (12, 'math'), (13, 'arrays');
 INSERT INTO test_cases (problem_id, case_no, input_path, expected_path)
-SELECT 12, n, format('problems/12/%s.in', lpad(n::text, 2, '0')),
-              format('problems/12/%s.out', lpad(n::text, 2, '0'))
-FROM generate_series(1, 10) AS n;
+SELECT p.problem_id, n, format('problems/%s/%s.in', p.problem_id, lpad(n::text, 2, '0')),
+                        format('problems/%s/%s.out', p.problem_id, lpad(n::text, 2, '0'))
+FROM (VALUES (12, 10), (13, 5)) AS p (problem_id, cases), generate_series(1, p.cases) AS n;
+
+-- Evaluation 7, the lab one of the baseline's API sample, stays a draft: exam admission is for published ones. Evaluation 8
+-- is a practice one that every student may start (PRODUCT_SPEC section 16). Each is made as a draft, given its problems
+-- and languages, then published, as EV005 asks
+INSERT INTO lab_sessions (lab_session_id, faculty_id, kind, title, opens_at, closes_at, duration_s) VALUES
+    (7, 'FAC001', 'exam',     'Lab test: arrays', now() - interval '1 hour', now() + interval '5 hours',  NULL),
+    (8, 'FAC001', 'practice', 'Practice: arrays', now(),                     now() + interval '10 years', 3600);
+INSERT INTO evaluation_problems (lab_session_id, problem_id, position, points) VALUES (7, 12, 1, 100), (8, 13, 1, 100);
+INSERT INTO evaluation_languages (lab_session_id, language)
+SELECT s.lab_session_id, l.language FROM lab_sessions s, (VALUES ('c'), ('cpp'), ('java'), ('py')) AS l (language);
+UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = 8;
 
 -- Capacity, S0 profile. Lock order follows resource_id: 1 CPU, 2 RAM, 3 and 4 GPUs.
 INSERT INTO resources (resource_id, kind, gpu_index, total, reserved) VALUES

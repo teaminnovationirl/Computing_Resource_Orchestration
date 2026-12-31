@@ -5,9 +5,10 @@ follows the policy's order.
 
 An administrator's cpu_bound job holds every allocatable millicore while the burst arrives, so all 60 jobs wait together
 when it ends and the whole admission order is the policy's: arrival order under fcfs; under need, the code_eval Submits
-(need class 2) before the code_run Runs (class 3), each class in arrival order (none waits the 60 s guard). Every burst
-job takes 1000 millicores, so the k-th admitted (from 0) needs the blocker's release, and from the 28th on the release
-of k - 27 burst jobs. Sittings come with E2-8 and E4-8, so the burst runs outside one (approved)."""
+(need class 2 here) before the code_run Runs (class 3), each class in arrival order (none waits the 60 s guard). Every
+burst job takes 1000 millicores, so the k-th admitted (from 0) needs the blocker's release, and from the 28th on the
+release of k - 27 burst jobs. The burst runs outside a sitting (approved), where a Submit has class 3 like a Run since
+E2-8, so the test gives its database's code_eval class 2."""
 from __future__ import annotations
 
 import dataclasses
@@ -109,6 +110,8 @@ def test_60_submits_at_once_all_complete_promptly_in_the_policys_order(serve: Ca
     the 30 s cycle), a burst that loses or doubles a job, and a 503 without its Retry-After."""
     served = serve(dataclasses.replace(config, admission_cycle_s=CYCLE_S))
     publish_problem()
+    with tx("E2") as t:  # two classes, so that the policies' orders differ
+        t.execute("UPDATE workload_types SET default_need_class = 2 WHERE type_code = 'code_eval'")
     tokens = [session_for(user_id) for user_id, _ in make_accounts(BURST)]
     with tx("E4") as t:
         cpu = t.execute("SELECT total - reserved FROM resources WHERE kind = 'cpu'").fetchone()

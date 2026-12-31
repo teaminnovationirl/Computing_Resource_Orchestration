@@ -54,20 +54,21 @@ def test_the_end_of_the_sweeps_thread_reaches_a_staff_page_in_words(serve: Serve
     settled_invariants(sysdb.app_url)
 
 
-def _sessions_end(sysdb: SysDb, when: str) -> None:
+def _evaluations_run(sysdb: SysDb) -> None:
+    """The demo's exam is published, and a student sits its practice evaluation."""
     with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
-        conn.execute("UPDATE lab_sessions SET closes_at = clock_timestamp() + %s::interval", (when,))
+        conn.execute("UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = 7")
+        conn.execute("INSERT INTO sittings (lab_session_id, kind, user_id) VALUES (8, 'practice', %s)", (STUDENT,))
 
 
 def test_a_restart_while_a_lab_session_is_open_is_seen_by_staff_who_connect_later(serve: Serve, sysdb: SysDb):
     """Catches an alert raised before the port opened that nobody ever learns of, and one at a start that cut into
-    nothing."""
-    _sessions_end(sysdb, "-1 minute")
+    nothing: the demo's draft exam and its practice evaluation that nobody sits."""
     first = serve()
     with first.client() as client, Page.open(first.ws_url, login(client, ADMIN, ADMIN_PASSWORD)) as page:
         page.until(lambda: bool(page.lists), 10, "the list after the hello")
     assert page.lists[-1]["alerts"] == []
-    _sessions_end(sysdb, "1 hour")
+    _evaluations_run(sysdb)
     first.stop()
     second = serve()
     with second.client() as client:
@@ -80,7 +81,7 @@ def test_a_restart_while_a_lab_session_is_open_is_seen_by_staff_who_connect_late
     assert {entry["kind"] for entry in entries} == {"restart_during_evaluation"}
     assert sorted(entry["detail"] for entry in entries) == [
         "the server restarted while lab session 7 (exam) was open",
-        "the server restarted while lab session 8 (lab) was open"]
+        "the server restarted while lab session 8 (practice) was open"]
     second.stop()
     settled_invariants(sysdb.app_url)
 

@@ -75,11 +75,12 @@ REFUSED_BY: Final[dict[str, tuple[str, ...]]] = {CODE_RUN: (CODE_EVAL, CODE_RUN)
                                                  ML: (ML,)}
 # What the active-jobs query reads for each limited type: a Submit also reads its student's Runs, to replace them.
 _SEEN: Final[dict[str, list[str]]] = {CODE_RUN: [CODE_EVAL, CODE_RUN], CODE_EVAL: [CODE_EVAL, CODE_RUN], ML: [ML]}
-# One index scan of jobs_active_user_idx, whose predicate this state list matches word for word. No ORDER BY: it
-# would make jobs_user_idx (user_id, job_id DESC) the cheaper plan, a scan of the student's whole history; the
-# few rows are sorted in Python.
+# One index scan of jobs_active_user_idx, whose predicate this matches word for word: a rejudge is the teacher's and
+# refuses its student nothing (E2-8). No ORDER BY: it would make jobs_user_idx (user_id, job_id DESC) the cheaper plan,
+# a scan of the student's whole history; the few rows are sorted in Python.
 ACTIVE_JOBS: Final = ("SELECT job_id, type_code, state, payload_path FROM jobs WHERE user_id = %s "
-                      "AND type_code = ANY(%s) AND state IN ('queued', 'admitted', 'allocated', 'running')")
+                      "AND type_code = ANY(%s) AND state IN ('queued', 'admitted', 'allocated', 'running') "
+                      "AND rejudge_of IS NULL")
 REPLACED: Final = "replaced by a Submit"  # the cancel reason of a Run a Submit replaces (D-186)
 _STATE: Final = "SELECT state FROM jobs WHERE job_id = %s"
 _LOCK_STATE: Final = "SELECT state, type_code, payload_path FROM jobs WHERE job_id = %s FOR UPDATE"

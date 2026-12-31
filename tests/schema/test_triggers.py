@@ -1,7 +1,7 @@
 """Faculty-only links and the M1 test-case check (plan 4.2 triggers 2, 3 and 5; baseline section 11)."""
 
-NEW_SESSION = ("INSERT INTO lab_sessions (faculty_id, kind, opens_at, closes_at) "
-               "VALUES (%s, 'lab', now(), now() + interval '2 hours')")
+NEW_SESSION = ("INSERT INTO lab_sessions (faculty_id, kind, title, opens_at, closes_at) "
+               "VALUES (%s, 'exam', 'Lab test', now(), now() + interval '2 hours')")
 NEW_PROBLEM = "INSERT INTO problems (created_by, title, time_limit_ms) VALUES (%s, 'Echo', 1000) RETURNING problem_id"
 NEW_FACULTY = ("INSERT INTO users (user_id, role, password_hash) "
                "SELECT %s, 'faculty', password_hash FROM users WHERE user_id = 'FAC001'")

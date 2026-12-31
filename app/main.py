@@ -79,10 +79,11 @@ FOLDERS: Final = ("problems", "payloads", "runs", "logs", "spool")  # DATA_DIR's
 TABLES: Final = frozenset({
     "users", "login_sessions", "workload_types", "lab_sessions", "problems", "problem_tags", "test_cases", "jobs",
     "job_state_history", "attempts", "worker_liveness", "test_results", "resources", "allocations",
-    "allocation_items", "allocation_audit", "classes", "class_members", "personal_codes", "account_events"})
-# The columns that a database made by an older db/schema.sql lacks (C-3, D-317; E4-10, D-374): it is rebuilt, never
+    "allocation_items", "allocation_audit", "classes", "class_members", "personal_codes", "account_events",
+    "evaluation_problems", "evaluation_languages", "evaluation_classes", "sittings", "evaluation_events"})
+# The columns that a database made by an older db/schema.sql lacks (C-3, D-317; E4-10, D-374; E2-8): it is rebuilt, never
 # upgraded (D-321).
-COLUMNS: Final = frozenset({"jobs.language", "attempts.peak_ram_mib", "users.name", "users.status"})
+COLUMNS: Final = frozenset({"jobs.language", "attempts.peak_ram_mib", "users.name", "users.status", "jobs.sitting_id"})
 _TABLES_SQL: Final = ("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                       "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')")
 _COLUMNS_SQL: Final = ("SELECT c.relname || '.' || a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "

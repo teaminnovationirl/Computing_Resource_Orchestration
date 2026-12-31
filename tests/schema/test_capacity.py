@@ -326,7 +326,7 @@ def test_reset_script_stops_before_anything_when_db_name_differs(urls, tmp_path)
 @pytest.mark.parametrize("demo", [False, True], ids=["an install", "the demo"])
 def test_reset_script_loads_the_demo_only_when_asked(urls, tmp_path, demo):
     """E4-10 (D-377): catches a new server that starts with demo accounts, whose passwords are in the repository, or a
-    demo without its people or its problem's files. Runs this platform's reset script on a database of its own."""
+    demo without its people or its problems' files. Runs this platform's reset script on a database of its own."""
     data = tmp_path / "data"
     name = "orch_reset_check"
     env = os.environ | {"DB_NAME": name, "DATABASE_URL": make_conninfo(urls.app, dbname=name), "DATA_DIR": str(data),
@@ -338,8 +338,9 @@ def test_reset_script_loads_the_demo_only_when_asked(urls, tmp_path, demo):
         with psycopg.connect(make_conninfo(urls.owner, dbname=name)) as conn:
             counts = conn.execute("SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM problems), "
                                   "(SELECT count(*) FROM workload_types), (SELECT count(*) FROM resources)").fetchone()
-        assert counts == ((4, 1, 7, 4) if demo else (0, 0, 7, 4))
-        assert (data / "problems" / "12" / "01.in").is_file() == demo
+        assert counts == ((4, 2, 7, 4) if demo else (0, 0, 7, 4))
+        for problem in ("12", "13"):
+            assert (data / "problems" / problem / "01.in").is_file() == demo
         assert sorted(path.name for path in data.iterdir()) == ["logs", "payloads", "problems", "runs", "spool"]
     finally:
         with psycopg.connect(urls.owner, autocommit=True) as conn:

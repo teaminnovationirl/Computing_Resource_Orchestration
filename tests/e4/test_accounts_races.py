@@ -2,8 +2,7 @@
 connections of their own. Each race ends with the invariants."""
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, cast
@@ -24,7 +23,7 @@ from app.e4_monitoring.classes import Added, _open_signup as open_the_signup, ad
 from app.e4_monitoring.classlist import Listed
 from app.e4_monitoring.setup import DONE, Setup
 from tests.e4.support import CHEAP_DUMMY, Checks, Hashes, make_person, open_code, open_signup
-from tests.helpers import TempDb, assert_invariants, wait_until_waiting
+from tests.helpers import Start, TempDb, assert_invariants, together, wait_until_waiting
 
 PASSWORD = "a long password"  # noqa: S105 (a test account's)
 TIMES = 100
@@ -37,57 +36,12 @@ def pool() -> Iterator[ThreadPoolExecutor]:
         yield made
 
 
-def together(pool: ThreadPoolExecutor, *calls: Callable[[], Any]) -> list[Any]:
-    """What each call returned or raised, all let go by one Barrier."""
-    barrier = threading.Barrier(len(calls))
-
-    def run(call: Callable[[], Any]) -> Any:
-        barrier.wait(30)
-        try:
-            return call()
-        except Exception as exc:  # noqa: BLE001 (the test judges it)
-            return exc
-
-    return [future.result(60) for future in [pool.submit(run, call) for call in calls]]
-
-
-LATE_MOST = 6
-
-
-class Start:
-    """Where one side, whose password has been checked or hashed (Checks.then), and the other start to write together. Over
-    the turns one of them is late by LATE_MOST to 0 round trips to the database, and then the other, so that each comes
-    first in some turns and the steps of the two meet in many ways."""
-
-    def __init__(self, db: TempDb, checks: Checks) -> None:
-        self._barrier = threading.Barrier(2)
-        self._conn = psycopg.connect(db.owner_url, autocommit=True)
-        self.turn = 0
-        checks.then = partial(self._go, 1)
-
-    def _go(self, side: int) -> None:
-        self._barrier.wait(30)
-        for _ in range(side * (self.turn % (2 * LATE_MOST + 1) - LATE_MOST)):  # below 0: the other side is late
-            self._conn.execute("SELECT 1")
-
-    def other(self, call: Callable[[], Any]) -> Any:
-        self._go(-1)
-        return call()
-
-    def first(self, call: Callable[[], Any]) -> Any:
-        """The side of a call without a password, which other() meets as it meets a check or a hash."""
-        self._go(1)
-        return call()
-
-    def close(self) -> None:
-        self._conn.close()
-
-
 @pytest.fixture
 def start(db: TempDb, hashes: Hashes, checks: Checks) -> Iterator[Start]:
-    """The start of a race with a sign up or a login: conftest's auth checks with checks and hashes with hashes."""
-    made = Start(db, hashes)
-    checks.then = hashes.then
+    """The start of a race with a sign up or a login, whose side begins once its password has been checked or hashed:
+    conftest's auth checks with checks and hashes with hashes."""
+    made = Start(db)
+    checks.then = hashes.then = partial(made.go, 1)
     yield made
     made.close()
 
