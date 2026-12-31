@@ -49,7 +49,8 @@ function build({ me, main, status }, first) {
   const waits = el('p', { id: 'person-waits', class: 'note words' });
   const button = (key, words, press) => el('button', { type: 'button', id: key, class: 'quiet', on: { click: press } }, words);
   const rename = button('change-name', 'Change name', askName);
-  const code = button('make-code', 'Personal code', () => askCode(person, { box, student, then: read }));
+  const code = button('make-code', 'Personal code', () => askCode(person, { box, student,
+    member: objects(person.classes).length > 0, then: after('') }));
   const block = button('block', 'Block', askBlock);
   const unblock = button('unblock', 'Unblock', askUnblock);
   const classes = el('ul', { class: 'plain-list' });

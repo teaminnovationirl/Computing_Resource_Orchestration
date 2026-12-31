@@ -73,6 +73,13 @@ test('the bar fills with who has signed up', async () => {
   assert.match(byId('signup-bar').getAttribute('aria-label'), /2 of 4/);
 });
 
+test('an account that was blocked before it had a password has not signed up', async () => {
+  await classPage({ signup: OPEN, members: [student('1A1'), student('1A2', { status: 'blocked', at: null, address: null }),
+    student('1A3', { at: null, address: null })] });  // active without a time: a script on the server set the password
+  assert.equal(byId('signup-figure').textContent, '2 of 3');
+  assert.match(byId('student-summary').textContent, /3 students, 2 signed up/);
+});
+
 test('an open sign up is read again every 5 s, until it ends', async () => {
   const env = await classPage({ signup: OPEN, members: [student('01FE24BCS034', { status: 'new', at: null })] });
   env.data = { ...env.data, waiting: [waits('01FE24BCS099')], members: [student('01FE24BCS034')] };
@@ -111,6 +118,56 @@ test('ending the sign up takes the code off the page', async () => {
   await press(byId('close-signup'));
   assert.equal(byId('class-code').textContent, '');
   assert.equal(env.document.activeElement.id, 'open-signup');
+});
+
+test('a failure and an older success leave the status line once a later action has worked', async () => {
+  const env = await classPage({ members: [student('01FE24BCS034')] });
+  env.server.on('POST /api/classes/7/signup', [500, null]);
+  await press(byId('open-signup'));
+  assert.match(says(), /500/);
+  env.server.on('POST /api/classes/7/signup', () => {
+    env.data = { ...env.data, signup: OPEN };
+    return [200, OPEN];
+  });
+  await press(byId('open-signup'));
+  assert.equal(says(), '');
+  env.server.on('DELETE /api/classes/7/members/01FE24BCS034', [204, null]);
+  const takeOut = async () => {
+    await press(button(row('student-rows'), 'Take out'));
+    await yes();
+    assert.match(says(), /is out of the class/);
+  };
+  await takeOut();
+  await press(byId('add-one'));
+  env.server.on('POST /api/classes/7/members', [200, { ...ADDED, added: 1 }]);
+  await yes();
+  assert.equal(says(), '');
+  await takeOut();
+  await press(byId('rename'));
+  env.server.on('PUT /api/classes/7', [200, { class_id: 7, name: '5A' }]);
+  await yes();
+  assert.equal(says(), '');
+  await takeOut();
+  await made(env);
+  assert.equal(says(), '');
+});
+
+test('a personal code is off the page before the class code goes on the projector, and the page says so', async () => {
+  const env = await classPage({ members: [student('01FE24BCS034')] });
+  await made(env);
+  env.server.on('POST /api/classes/7/signup', [500, null]);
+  await press(byId('open-signup'));
+  assert.match(byId('code-box').textContent, /EFGH/);  // the sign up is not open: nobody else reads it
+  env.server.on('POST /api/classes/7/signup', () => {
+    env.data = { ...env.data, signup: OPEN };
+    return [200, OPEN];
+  });
+  await press(byId('open-signup'));
+  assert.doesNotMatch(env.document.body.textContent, /EFGH/);
+  assert.equal(byId('code-box').hidden, true);
+  assert.match(says(), /personal code.*taken off/);
+  await env.clock.advance(5000);
+  assert.match(says(), /personal code.*taken off/);
 });
 
 test("the panel names the address to open, and never this PC's own name for itself", async () => {
@@ -215,6 +272,15 @@ test("the question before a personal code says that the password stops working a
   assert.equal(env.server.sent('POST /api/people/01FE24BCS099/code').length, 1);
 });
 
+test('the question says what becomes of an account that waits: a member stays in the class', async () => {
+  let env = await classPage({ waiting: [waits('01FE24BCS099')] });
+  assert.match(await made(env, '01FE24BCS099'), /waits for nobody and is in no class/);
+  env = await classPage({ members: [student('01FE24BCS034', { status: 'waiting' })] });  // with another class's code
+  const asked = await made(env);
+  assert.match(asked, /waits for nobody and stays in the class/);
+  assert.doesNotMatch(asked, /no class/);
+});
+
 test('while the class code is on the screen, the question warns that everybody will see the personal one', async () => {
   let env = await classPage({ signup: OPEN, members: [student('01FE24BCS034')] });
   assert.match(await made(env), /projector/);
@@ -293,6 +359,14 @@ test('Take out asks, says that the account stays, and removes the row', async ()
   assert.equal(byId('students-table').hidden, true);
 });
 
+test('Take out tells a teacher, and no administrator, that they no longer see the account', async () => {
+  for (const [role, told] of [['faculty', true], ['administrator', false]]) {
+    await classPage({ members: [student('01FE24BCS034')] }, { role });
+    await press(button(row('student-rows'), 'Take out'));
+    assert.equal(/no longer see/.test(question().textContent), told, role);
+  }
+});
+
 test('a refresh keeps the focus on a button and an open question', async () => {
   const env = await classPage({ signup: OPEN, members: [student('01FE24BCS034'), student('01FE24BCS035')] });
   const focused = button(row('student-rows', 1), 'Take out');
@@ -310,9 +384,11 @@ test('a refresh keeps the focus on a button and an open question', async () => {
 const LIST = 'POST /api/classes/7/list';
 const ADDED = { added: 0, already: 0, new_accounts: 0, accepted: [], names_kept: [], not_in_file: [], read_as: 'UTF-8' };
 
-async function choose(size = 100) {
+const BYTES = new TextEncoder().encode('USN,Name\r\n01FE24BCS034,Asha Rao\r\n').buffer;
+
+async function choose(size = 100, read = async () => BYTES) {
   await press(byId('add-list'));
-  const file = { name: '5A.csv', size };
+  const file = { name: '5A.csv', size, arrayBuffer: read };
   byId('ask-file').files = [file];
   await yes();
   return file;
@@ -322,9 +398,9 @@ test('the class list goes as it is, and the answer says what it did', async () =
   const env = await classPage();
   env.server.on(LIST, [200, { ...ADDED, added: 58, already: 2, new_accounts: 55, accepted: ['01FE24BCS099'],
     names_kept: [{ user_id: '01FE24BCS034', name: 'Asha Rao', in_file: 'Asha R' }], not_in_file: [{ user_id: '01FE24BCS001', name: null }] }]);
-  const file = await choose();
+  await choose();
   const [sent] = env.server.sent(LIST);
-  assert.equal(sent.body === file, true);
+  assert.equal(sent.body === BYTES, true);
   assert.equal(sent.headers['content-type'], 'text/csv');
   const said = byId('list-said').textContent;
   for (const wanted of [/58 students joined/, /2 were in it already/, /55/, /01FE24BCS099/, /Asha R\b.*Asha Rao|Asha Rao.*Asha R\b/,
@@ -354,6 +430,18 @@ test('no file, one that is too large, and a bad line are said in the question', 
   env.server.on(LIST, [400, { error: 'line 3: the name of 01FE24BCS035 is missing', field: 'file' }]);
   await choose(262144);
   assert.equal(byId('ask-file-error').textContent, 'line 3: the name of 01FE24BCS035 is missing');
+});
+
+test('a file that was saved again since it was chosen has to be chosen again, and the server is not blamed', async () => {
+  const env = await classPage();
+  await choose(100, async () => { throw new DOMException('changed', 'NotReadableError'); });  // as Edge answers
+  assert.match(byId('ask-file-error').textContent, /choose it again/);
+  assert.equal(env.server.sent(LIST).length, 0);
+  assert.doesNotMatch(question().textContent, /did not answer/);
+  env.server.on(LIST, [200, { ...ADDED, added: 1, new_accounts: 1 }]);
+  byId('ask-file').files = [{ name: '5A.csv', size: 100, arrayBuffer: async () => BYTES }];
+  await yes();
+  assert.match(byId('list-said').textContent, /1 student joined/);
 });
 
 test('one student is added by USN and name', async () => {

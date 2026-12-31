@@ -75,6 +75,7 @@ export async function start() {
       }
       return;
     }
+    status.set('', 'info');  // an earlier read may have failed
     const people = done.data.people.filter((one) => one !== null && typeof one === 'object');
     const { next } = done.data;
     drawRows(document.getElementById('people-rows'), people, (one) => one.user_id, (one) => [

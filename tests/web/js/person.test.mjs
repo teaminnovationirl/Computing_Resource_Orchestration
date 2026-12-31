@@ -124,6 +124,31 @@ test("a personal code asks first, saying that the student's password ends at onc
   assert.equal(env.document.body.textContent.includes('ABCD'), false);
 });
 
+test('a personal code for an account that waits says whether it is in a class', async () => {
+  const signedUp = event('signed_up', { class_id: 9, class_name: '5B' });
+  await personPage({ status: 'waiting', classes: [], events: [signedUp] });
+  await press('make-code');
+  assert.match(byId('ask').textContent, /waits for nobody and is in no class/);
+  assert.doesNotMatch(byId('ask').textContent, /yours/);  // an administrator has no class
+  await personPage({ status: 'waiting', events: [signedUp] });
+  await press('make-code');
+  assert.match(byId('ask').textContent, /waits for nobody and stays in the class/);
+});
+
+test('a failure leaves the status line once a personal code is made', async () => {
+  const env = await personPage();
+  env.server.on(`PUT /api/people/${USN}`, [200, { user_id: USN, name: 'Asha', status: 'active' }]);
+  await press('change-name');
+  env.server.on(READ, [500, null]);
+  await yes();
+  assert.match(says(), /500/);
+  env.server.on(READ, () => [200, env.data]);
+  env.server.on(`POST /api/people/${USN}/code`, [201, { user_id: USN, code: 'ABCDEFGH2345', expires_at: '2026-12-17T10:00:00+00:00' }]);
+  await press('make-code');
+  await yes();
+  assert.equal(says(), '');
+});
+
 test("a teacher's personal code speaks of no class", async () => {
   await personPage({ user_id: 'FAC002', role: 'faculty', name: 'S. Iyer', classes: [] }, { id: 'FAC002' });
   await press('make-code');

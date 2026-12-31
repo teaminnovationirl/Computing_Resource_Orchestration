@@ -61,15 +61,17 @@ export function ask({ title, words = [], yes, fields = null, act }) {
 
 const grouped = (code) => String(code).match(/.{1,4}/g)?.join(' ') ?? '';
 
-// {node, show}: show(made, name) shows the code of POST /api/people's answer.
+// {node, show, empty}: show(made, name) shows the code of POST /api/people's answer; empty() says whether one stood there.
 export function codeBox() {
   const node = el('section', { id: 'code-box', class: 'code-box', hidden: true, tabIndex: -1, aria: { labelledby: 'code-title' } });
   const empty = () => {
+    const stood = !node.hidden;
     node.replaceChildren();
     node.hidden = true;
+    return stood;
   };
   whenLeft(empty);
-  return { node,
+  return { node, empty,
     show(made, name) {
       const done = el('button', { type: 'button', id: 'code-done', class: 'primary' }, 'Done');
       done.addEventListener('click', empty);
@@ -83,17 +85,17 @@ export function codeBox() {
     } };
 }
 
-// The question before a personal code for {user_id, name, status}. onScreen: the page may be on a projector now. then: run
-// once the code is made.
-export function askCode({ user_id: id, name, status }, { box, student = true, onScreen = false, then }) {
+// The question before a personal code for {user_id, name, status}. member: the student is in a class. onScreen: the page may
+// be on a projector now. then: run once the code is made.
+export function askCode({ user_id: id, name, status }, { box, student = true, member = false, onScreen = false, then }) {
   const whose = student ? "The student's password" : 'Their password';
   const where = student ? 'at once, in every class' : 'at once';
   ask({ title: `Make a personal code for ${whoIs(id, name)}?`, yes: 'Make the code',
     words: [
       status === 'new' ? `No password was set when this page was read. One that was set since stops working ${where}.`
         : `${whose} stops working ${where}, and they are logged out everywhere.`,
-      ...(status === 'waiting' ? ['The class code no longer opens this USN. The account then waits for nobody and is in no '
-        + 'class: add the student to yours.'] : []),
+      ...(status === 'waiting' ? ['The class code no longer opens this USN. The account then waits for nobody and '
+        + (member ? 'stays in the class it is in.' : 'is in no class until a teacher adds it to one.')] : []),
       `With the code they set a new password, once and within ${CODE_DAYS} days. A code made before this one ends.`,
       ...(onScreen ? ['The code is shown on this page. If the page is on the projector, everybody reads it: take it off first.']
         : [])],

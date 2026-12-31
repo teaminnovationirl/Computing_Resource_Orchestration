@@ -65,6 +65,17 @@ test('no answer is said', async () => {
   assert.match(byId('status').textContent, /answered 500/);
 });
 
+test('its words go once the list was read after all', async () => {
+  const env = await people({ answer: [500, null] });
+  env.server.on('GET /api/people', [200, { people: PEOPLE, next: null }]);
+  env.server.on('POST /api/people', [201, { user_id: 'FAC.NEW', code: 'ABCDEFGH2345', expires_at: '2026-12-17T10:00:00+00:00' }]);
+  byId('new-staff').click();
+  submit(byId('ask-form'));
+  await flush();
+  assert.equal(rows().length, PEOPLE.length);
+  assert.equal(byId('status').textContent, '');
+});
+
 test('a new teacher gets a personal code, shown once, and the list is read again', async () => {
   const env = await people();
   byId('new-staff').click();

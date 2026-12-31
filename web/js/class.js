@@ -21,6 +21,8 @@ const WAITING_HEADS = [['USN'], ['Name'], ['Signed up'], ['From'], ['']];
 
 const many = (n, one, more) => `${number(n)} ${n === 1 ? one : more}`;
 const objects = (list) => (Array.isArray(list) ? list.filter((item) => item !== null && typeof item === 'object') : []);
+// Who has set a password, as classes.html counts them: a blocked account without a time was blocked before it had one.
+const hasSignedUp = (row) => row.status !== 'new' && (row.status !== 'blocked' || row.at !== null);
 const labelled = (cells, heads) => cells.map((cell, n) => ({ ...(typeof cell === 'object' ? cell : { text: cell }), label: heads[n][0] }));
 const small = (text, id, press) => el('button', { type: 'button', class: 'quiet small', aria: { label: `${text}, ${id}` }, on: { click: press } }, text);
 
@@ -115,7 +117,7 @@ function build({ me, main, status }, path, first) {
       + `${waited((Date.parse(signup.ends_at) - Date.parse(data.server_now)) / 1000)}` : '');
     put(how, isOpen ? `Open ${serverAddress()} and press Set your password. Type your USN, this code and a password of your own.`
       : 'Open it to show a class code for 2 hours. With it your students set their first password.');
-    const signedUp = members.filter((row) => row.status !== 'new').length;
+    const signedUp = members.filter(hasSignedUp).length;
     const words = `${number(signedUp)} of ${number(members.length)}`;
     put(figure, words);
     fill.style.width = `${members.length === 0 ? 0 : (signedUp * 100) / members.length}%`;
@@ -139,7 +141,7 @@ function build({ me, main, status }, path, first) {
   }
 
   function drawStudents(members, here) {
-    const signedUp = members.filter((row) => row.status !== 'new').length;
+    const signedUp = members.filter(hasSignedUp).length;
     put(summary, members.length === 0 ? 'Nobody is in this class yet. Add its class list: a CSV file with the USN and the name of each student.'
       : `${many(members.length, 'student', 'students')}, ${number(signedUp)} signed up.`);
     studentsWrap.hidden = members.length === 0;
@@ -195,9 +197,14 @@ function build({ me, main, status }, path, first) {
     again();
   }
 
-  function finish(words) {
+  // What an action says, or '' for one whose own words stand elsewhere: the words of an earlier one may be untrue by now.
+  function say(words) {
     lost = false;
     status.set(words, 'info');
+  }
+
+  function finish(words) {
+    say(words);
     read();
   }
 
@@ -206,8 +213,12 @@ function build({ me, main, status }, path, first) {
   async function switchSignup(button, method, other) {
     if (button.getAttribute('aria-disabled') === 'true') return;
     attr(button, 'aria-disabled', 'true');
+    say('');
     const answer = await asking(`${path}/signup`, { method }, () => null);
     if (answer === null) {
+      if (button === open && box.empty()) {
+        say('The personal code was taken off this page, which is for the projector now. If nobody noted it, make a new one.');
+      }
       await read();
       if (!other.hidden) other.focus();  // the pressed button is gone
     } else if (answer !== false) status.set(answer.words, 'error');
@@ -234,17 +245,18 @@ function build({ me, main, status }, path, first) {
 
   function askTakeOut({ user_id: id, name }) {
     ask({ title: `Take ${whoIs(id, name)} out of ${data.name}?`, yes: 'Take out',
-      words: ['The account, its password and its jobs stay. You no longer see the account unless it is in another class of yours.',
-        'You can add the student again at any time.'],
+      words: [`The account, its password and its jobs stay.${me.role === 'administrator' ? ''
+        : ' You no longer see the account unless it is in another class of yours.'}`, 'You can add the student again at any time.'],
       act: () => asking(`${path}/members/${id}`, { method: 'DELETE' }, () => () => finish(`${whoIs(id, name)} is out of the class.`)) });
   }
 
-  const makeCode = (row) => askCode(row, { box, onScreen: data.signup !== null, then: read });
+  const makeCode = (row) => askCode(row, { box, onScreen: data.signup !== null, then: () => finish(''),
+    member: objects(data.members).some((one) => one.user_id === row.user_id) });
 
   rename.addEventListener('click', () => {
     const fields = fieldsOf([{ name: 'name', label: 'Name of the class', value: String(data.name) }], 'ask-');
     ask({ title: `Rename ${data.name}`, yes: 'Save the name', fields,
-      act: () => asking(path, { method: 'PUT', json: { name: fields.inputs.name.value } }, () => read) });
+      act: () => asking(path, { method: 'PUT', json: { name: fields.inputs.name.value } }, () => () => finish('')) });
   });
 
   addOne.addEventListener('click', () => {
@@ -263,7 +275,13 @@ function build({ me, main, status }, path, first) {
         const [file] = fields.inputs.file.files ?? [];
         if (file === undefined) return { field: 'file', words: 'choose the file first' };
         if (file.size > LIST_MAX_BYTES) return { field: 'file', words: `is larger than ${LIST_MAX_BYTES / 1024} KiB, which no class list is` };
-        return asking(`${path}/list`, { method: 'POST', raw: file, type: 'text/csv' }, (answer) => () => tellAdded(answer));
+        let bytes;
+        try {
+          bytes = await file.arrayBuffer();
+        } catch {  // the browser reads a file no more once it was saved again, and a request with it would look like no answer
+          return { field: 'file', words: 'was changed or moved since you chose it: choose it again' };
+        }
+        return asking(`${path}/list`, { method: 'POST', raw: bytes, type: 'text/csv' }, (answer) => () => tellAdded(answer));
       } });
   });
 
@@ -286,7 +304,7 @@ function build({ me, main, status }, path, first) {
       missing.length > 0 && lines(missing, (one) => whoIs(one.user_id, one.name)));
     listSaid.hidden = false;
     listSaid.focus();
-    read();
+    finish('');
   }
 
   draw();

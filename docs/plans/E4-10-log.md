@@ -187,3 +187,36 @@ The planted bugs, one at a time, each put back:
 | 9, a second way | it stays when the page is left (ask.js) | class.test.mjs 1, person.test.mjs 1, people.test.mjs 1 |
 | 10 | signup.js sends 12 characters to the sign up route | signup.test.mjs 1 |
 | 11 | a missing name is shown as "null" (words.js, isName()) | jobs.test.mjs 1, job.test.mjs 3, system.test.mjs 1, table.test.mjs 1, class.test.mjs 3, people.test.mjs 1 |
+
+The pages in Edge, on a server of their own:
+
+- shots/ (kept out of git) has every page at 1280 and 360 px: login, sign up, setup on a new server and on one that is set up, one's own account, classes, a class with 500 students, an open sign up and two waiting, every question of a class, the box with a personal code, people, a person with a name of 100 characters, with none and waiting, the job log, a job's page, the console and the monitor. No page scrolls sideways, and none logs an error.
+- A walk through the pages of a brand new server (orch_e410new), driven in Edge, every step as planned: the setup code makes the administrator; a new teacher's personal code sets their password; a list as Excel writes it (byte order mark, semicolons, a serial number) joins two students; one signs up in small letters with spaces and works at once, one on no list waits, cannot log in, is accepted with a name and logs in; a personal code ends the student's login and old password, closes the USN to the class code, stays through the 5 s refresh, goes with Done, is not there after Back, and works once; a block is said at the login; the class code is worth nothing once the sign up ends.
+
+### Code review of part 2 (pr-review-toolkit:code-reviewer, Opus 5.6, effort high, one pass over step 9b and all the pages, 7467028..12dce2e)
+
+Nothing critical, no hole, race or lock error in step 9b; 17 findings, all but one in the pages. The reviewer also noted that its brief named the older recommendation in place of D-380; the code follows D-380, and so do the records. Fixed is what tells somebody something false or opens a hole (D-368); any other is a line here.
+
+| # | Conf. | Finding | Judged | Status |
+| --- | --- | --- | --- | --- |
+| 1 | 95 | a class list corrected in Excel and sent again without choosing it again: "The server did not answer", though nothing was sent (class.js) | adopted: false | fixed |
+| 2 | 92 | the status line of a class keeps a failure or a success that a later action made untrue (class.js) | adopted, and the same after a personal code on person.html: false | fixed |
+| 3 | 92 | the question before a personal code says "in no class" of a member who waits with another class's code, and "add the student to yours" to an administrator (ask.js) | adopted: false | fixed |
+| 4 | 75 | a personal code still on the page goes on the projector when the sign up is opened (class.js) | adapted: it is taken off once the sign up is open, and the page says so, since the code may not have been noted: a hole | fixed |
+| 5 | 70 | after a lost answer the page says only "Try again", and the second try's refusal does not say that the first one worked | rejected: not false; NOTES has it for a later slice | none |
+| 6 | 85 | Take out tells an administrator that they no longer see the account | adopted: false | fixed |
+| 7 | 75 | "signed up" counts an account that was blocked before it had a password, which classes.html does not | adapted: a blocked account counts when it has a time of its own; one whose password a script set is then missing: false | fixed |
+| 8 | 75 | a 201 that breaks off shows no code | rejected: a new code can be made; nothing false is said | none |
+| 9 | 65 | Back shows a class as it was read before | rejected: a page read earlier, as everywhere; Reload reads it again | none |
+| 10 | 80 | the focus leaves a row's button when the student's state changes | rejected: no loss | none |
+| 11 | 45 | Accept does not check that it is still the sign up the question named | rejected: needs a Refuse and a new sign up of the same USN while an older question is open; a change of the route, so in NOTES | none |
+| 12 | 45 | a password change whose answer was lost: the second try refuses the old password | rejected: true, if terse | none |
+| 13 | 40 | the forms before login have no time limit of their own | rejected: older than the slice; NOTES has it under C-5a | none |
+| 14 | 40 | Cancel while a request runs: a refusal is not shown | rejected: nothing was done then, and a success is said | none |
+| 15 | 35 | a second personal code replaces one still shown | rejected: made on purpose, after a question | none |
+| 16 | 35 | a screen reader may read only the title of the code box | rejected: the code is the next thing in the box; not verified with one | none |
+| 17 | 30 | a personal code for a teacher whose account was taken leaves the sign ups open that were opened with it | for the owner: D-384 speaks of a block only | open |
+
+Gaps in the tests, found by taking pieces out (all 97 tests of the pages stayed green): the guard against a double press in ask.js and on Open and End the sign up, an older read that comes late, the 30 s limit, the focus on Cancel, the read after a personal code and after Refuse. None is a bug today. The words for an account that waits get their test with 3.
+
+The six fixes, tests first: ten tests, nine new and one adapted (the class list now goes as the file's bytes, which the page reads first), each seen red for its own finding, then Node 363 passed. The same stale line on people.html went with 2. In Edge: a list corrected and saved again asks to be chosen again, and is added once it was; the personal code leaves the page when the class code comes onto it.

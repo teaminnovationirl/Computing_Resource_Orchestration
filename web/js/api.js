@@ -107,7 +107,7 @@ async function request(path, { method = 'GET', json, form, raw, type, auth = tru
     body = form;  // the browser writes the multipart type and its boundary
   } else if (raw !== undefined) {
     headers['Content-Type'] = type;
-    body = raw;  // a chosen file, sent as it is
+    body = raw;  // a chosen file's bytes, sent as they are
   }
   let reply;
   try {
