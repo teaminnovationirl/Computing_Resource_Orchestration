@@ -574,27 +574,36 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 ## 16. Data model draft
 
 Built by: E2-7 (problems' columns, problem_tags, the seed maxima), C-3 (jobs.language, attempts.peak_ram_mib and the
-job log's indexes, already in db/schema.sql, not in the DDL below), E2-8 (the evaluation tables, jobs' columns and
-indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
+job log's indexes) and E4-10 (the accounts' tables), both already in db/schema.sql, not in the DDL below, E2-8 (the
+evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
 
 | Tables | Owner (writes) | Tag |
 | --- | --- | --- |
 | lab_sessions (extended), evaluation_problems, evaluation_languages, evaluation_roster, sittings, evaluation_events; jobs.sitting_id and jobs.rejudge_of | E2 | proposal |
 | problems (memory_limit_mib, difficulty, visibility), problem_tags | E1 | proposal |
 | jobs.language (E2), attempts.peak_ram_mib (E1) | E2, E1 | owner decision (D-317) |
+| users (name, status, a password_hash that may be empty), classes, class_members, personal_codes, account_events | E4 | owner decision (D-374, D-381) |
 | none: drafts are files under DATA_DIR/drafts, and the monitor's per-sitting fields live in memory | E4 | proposal |
 
 - E2 owns the evaluation tables because a submit locks its sitting row FOR SHARE, which needs UPDATE privilege, and a
   control and its event are one transaction, which runs as one role. (proposal)
 - Every foreign key from a new table into another engine's table is RESTRICT, never CASCADE: a cascade would write
   that engine's rows around its grants (D-138). (proposal)
-- Tables go from 15 to 21 and foreign keys from 17 to 31. The multivalued attributes (tags, languages) are relations
-  (Elmasri and Navathe step 6), so 4NF holds. BCNF holds except for four copies that foreign keys pin to their
-  source, as M2 pins allocation_audit.job_id: sittings.kind, jobs.lab_session_id and jobs.user_id beside
-  sitting_id, and evaluation_events.lab_session_id beside sitting_id. lab_sessions_kind_uk, sittings_session_uk and
-  sittings_job_uk exist only as the targets of those keys: PostgreSQL needs a unique constraint on exactly the
-  referenced columns. CLAUDE.md's table count and ownership table change with E2-7 and E2-8. (proposal; the
-  CLAUDE.md change owner decision)
+- Tables go from 15 to 21 and foreign keys from 17 to 31, and with E4-10's four tables to 25 and 38. The multivalued
+  attributes (tags, languages) are relations (Elmasri and Navathe step 6), so 4NF holds. BCNF holds except for four
+  copies that foreign keys pin to their source, as M2 pins allocation_audit.job_id: sittings.kind, jobs.lab_session_id
+  and jobs.user_id beside sitting_id, and evaluation_events.lab_session_id beside sitting_id. lab_sessions_kind_uk,
+  sittings_session_uk and sittings_job_uk exist only as the targets of those keys: PostgreSQL needs a unique
+  constraint on exactly the referenced columns. CLAUDE.md's table count and ownership table change with E2-7 and E2-8.
+  (proposal; the CLAUDE.md change owner decision)
+- Accounts (E4-10; D-374, D-375, D-381). users.status is new (staff or a class list made the account, and it has no
+  password yet), waiting (signed up without being on the list, can do nothing), active or blocked; the password is empty
+  while an account is new, and set while it waits or is active. A user ID has one spelling: users_one_spelling_uk is
+  unique over its capitals. A class has one teacher (FA001, FA002), its members are students and stay students (EV002),
+  personal_codes holds the SHA-256 of at most one code a person, and account_events is append-only (AO001) and names the
+  class of a sign up, a join and a leave. No users row is ever deleted. (owner decision)
+- require_student() and keep_student_role(), EV002's functions, exist since E4-10 for class_members: E2-8 gives the first
+  its two triggers and extends the second, in place of the CREATE FUNCTIONs of the DDL below. (proposal)
 - Triggers: EV001 an evaluation's problems and languages are fixed once it has a sitting; EV002 roster and sitting
   users are students and stay students; EV003 a problem of a lab evaluation whose cases are hidden (until 15 min
   after it closes with every sitting ended, or its release) cannot join a practice evaluation or the bank, and a lab
@@ -989,7 +998,8 @@ COMMIT;
 
 ## 17. API
 
-Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods by E2-7, E2-8, E2-9 and E1-4.
+Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, E4-10 (accounts and classes), X-1, X-3, N-1; the port methods by E2-7,
+E2-8, E2-9 and E1-4.
 
 - Each endpoint serves an owner decision of sections 6, 7 and 11 to 15; its path, fields and status codes are
   proposals. Every route has a lockdown class of section 19: always, evaluation or blocked. (proposal)
@@ -1003,11 +1013,25 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 
 | Endpoint | Who; class | Does | Answers | Slice | Tag |
 | --- | --- | --- | --- | --- | --- |
-| POST /api/auth/login | public; always | plan 10.1, throttled (section 19) | 200 {token, role, user_id}; 400 a password over 72 bytes; 401; 429 | E4-2+3 | proposal |
+| POST /api/auth/login | public; always | plan 10.1, throttled (section 19) | 200 {token, role, user_id}; 400 a password over 72 bytes; 401, an account without a password included; 403 the right password of a waiting or blocked account; 429 | E4-2+3, E4-10 | proposal |
 | POST /api/auth/logout | any; always | ends the login session | 204; 409 while a lab sitting is open | E4-2+3 | proposal |
-| GET /api/me | any; always | the user and the open sitting | 200 {user_id, role, sitting (sitting_id, lab_session_id, kind, deadline) or null, server_now} | E4-2+3, E4-8 | proposal |
+| GET /api/me | any; always | the user and the open sitting | 200 {user_id, role, name, sitting (sitting_id, lab_session_id, kind, deadline) or null, server_now} | E4-2+3, E4-8, E4-10 | proposal |
+| GET /api/setup, POST /api/setup {code, user_id, name, password} | public; always | whether the server still needs its first administrator; makes them, with the code from the server's window | 200 {needed}; 201 as login; 400; 401 wrong code; 409 an administrator or this ID exists; 429 | E4-10 | owner decision (D-357); the shape proposal |
+| POST /api/auth/signup {user_id, class_code, password} | public; always | on the class's list: works at once and is logged in; on no list: waits for the teacher | 201 {status: active, token, role, user_id} or {status: waiting, user_id}; 400; 409 taken, has a personal code, on another class's list only (D-382), or the waiting places are full; 429 | E4-10 | owner decision (D-357, D-382); the shape proposal |
+| POST /api/auth/code {user_id, code, password} | public; always | a personal code sets the password, and logs in | 200 as login; 400; 401 one text for wrong, used, expired and unknown; 429 | E4-10 | owner decision (D-357); the shape proposal |
+| PUT /api/me/password {old_password, password} | any; blocked | a new password; ends the user's other logins | 204; 400; 429 | E4-10 | owner decision (D-357); the shape proposal |
+| GET /api/classes, POST {name} | teachers their own, administrators all; making one, teachers; blocked | the classes with their counts; a new class | 200; 201; 409 the same name, or 50 classes | E4-10 | owner decision (D-357); the shape proposal |
+| GET /api/classes/{id}, PUT {name} | its teacher, administrators; blocked | its students and those who wait, each with name, state, when and from which address; rename | 200; 404; 409 | E4-10 | as above |
+| POST /api/classes/{id}/list (the CSV file itself) | as above | everybody on the list joins; nobody is taken out, no opened account is changed (section 19) | 200 {added, already, new_accounts, accepted, names_kept, not_in_file, read_as}; 400 naming the line; 409 over 500; 413 | E4-10 | as above |
+| POST /api/classes/{id}/members {user_id, name}, DELETE /api/classes/{id}/members/{user_id} | as above | one student in; one out, whose account stays | 200; 204; 404 | E4-10 | as above |
+| POST and DELETE /api/classes/{id}/signup | as above | opens the sign up with a new class code for 2 hours; ends it | 200 {class_code, ends_at}; 204 | E4-10 | as above |
+| GET /api/people?q=&role=&status=&after=, POST /api/people {user_id, name, role} | administrators; blocked | the accounts, 50 a page by ID; a new teacher or administrator with a personal code to hand over, also under an ID that only a sign up holds (D-376) | 200; 201 {user_id, code, expires_at}; 409 with the reason | E4-10 | as above |
+| GET /api/people/{user_id}, PUT {name} | a teacher of one of their classes, administrators; blocked | the account, its classes and its last 50 events, a teacher without what belongs to another teacher's class (D-380); a corrected name | 200; 404 | E4-10 | owner decision (D-380) |
+| POST /api/people/{user_id}/accept {name?}, /refuse | the teacher of the class whose code was used, administrators; blocked | in the class and active; or new again, without a password | 200; 400 the name is missing; 404; 409 not waiting | E4-10 | owner decision (D-357, D-375) |
+| POST /api/people/{user_id}/code | a teacher of one of their classes or, while they wait, of the class whose code was used (D-383), administrators; never for oneself; blocked | a personal code, shown this once; the old password and every login end at once | 201 {code, expires_at}; 409 blocked | E4-10 | owner decision (D-375, D-383) |
+| POST /api/people/{user_id}/block, /unblock | administrators; blocked | ends every login, live page and open code, and a teacher's open sign ups (D-384); back to active or new | 200; 409 waiting, or the last administrator | E4-10 | owner decision (D-375, D-384) |
 | POST /api/jobs | any; blocked, evaluation with sitting_id | e2.active_job before any file part is read (409 at once), then e2.submit; multipart: workload_type before the file parts, problem_id, sitting_id, source, input_1 to input_5 (files), sample_1 to sample_5, ml_profile, and the optional cpu_millicores, ram_mib, vram_mib, time_limit_s | 201 {job_id, state, need_class}; 400; 403; 409 {error, job_id} for an active job; 409 ended, locked or past the deadline, or over 30 Submits for the problem in a lab sitting; 429 over the per-user rate; 503 when python_ml validations are busy or E2's lock waits over 3 s | E4-2+3, E4-8 | proposal |
-| GET /api/jobs?owner=me or all&before= and the filters user_id, language, problem_id, state, since, until | own; faculty and administrators all; blocked | 50 a page, newest first, each with its language, problem title, outcome, times, resources, peak memory and why its last attempt ended; an unknown or malformed parameter is refused (D-324) | 200; 400; 403 owner=all for a student | E4-2+3, C-3 | owner decision (D-316); the shape proposal |
+| GET /api/jobs?owner=me or all&before= and the filters user_id, language, problem_id, state, since, until | own; faculty and administrators all; blocked | 50 a page, newest first, each with its language, problem title, outcome, times, resources, peak memory and why its last attempt ended, for staff with its student's name (E4-10); an unknown or malformed parameter is refused (D-324) | 200; 400; 403 owner=all for a student | E4-2+3, C-3 | owner decision (D-316); the shape proposal |
 | GET /api/jobs.csv with the same filters | faculty and administrators; blocked | the jobs the filters match, newest first, as a file (D-326) | 200 text/csv; 400 over 10,000 jobs; 403; 503 with Retry-After while another export runs | C-3 | owner decision (D-316); the caps proposal |
 | GET /api/jobs/{id} | owner, faculty, administrators; evaluation for the open sitting's jobs | the job with history, attempts, case verdicts and compile log | 200; 404 | E4-2+3 | proposal |
 | GET /api/jobs/{id}/first_failing | the job's owner; blocked | for the owner's own bank job outside a sitting that was not accepted: the first failing case and the program's output, from the job's own test results, each cut at 4 KiB | 200; 404 | E4-9 | proposal |
@@ -1062,11 +1086,16 @@ Built by: E4-2+3, E4-4 (WebSocket), E4-8, E4-9, X-1, X-3, N-1; the port methods 
 
 ## 18. Pages
 
-Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-2 shows the administrators' in a native window.
+Built by: C-5a, C-5b, C-2, C-3, C-6, X-3, N-1, N-2; W-2 shows the administrators' in a native window.
 
 | Page | Users | What | Slice | Tag |
 | --- | --- | --- | --- | --- |
 | index.html, login | everyone | user_id and password; the token in sessionStorage, in localStorage while a lab sitting is open (section 19); students go to their open sitting or the evaluation list, faculty and administrators to their evaluations | C-5a | owner decision; the storage proposal |
+| signup.html | public | USN, code and a new password twice; one field for both codes: 8 characters sign up with the class's code, 12 are a personal code. Then the playground, or "your teacher has to accept this account" | C-6 | owner decision (D-357); the one field proposal |
+| setup.html | public | the first administrator, with the code from the server's window; says so once the server is set up | C-6 | owner decision (D-357) |
+| account.html | everyone | name, ID and role; a new password, which ends the other logins | C-6 | owner decision (D-357) |
+| classes.html, class.html?id= | teachers their own, administrators all | the classes with how many have signed up and who waits; one class: its code across the panel for the projector over a bar that fills with sign ups, read again every 5 s while it is open; who waits, with Accept and Refuse; the students with state, time and address; the class list, one student in or out, a personal code | C-6 | owner decision (D-357); the panel proposal |
+| people.html, person.html?id= | administrators; person.html also a teacher for the students of their classes | every account by ID, name, role and state, and a new teacher or administrator; one account with its classes and history, its name, a personal code, block and unblock | C-6 | owner decision (D-357, D-380) |
 | evaluations.html | everyone | students: the published evaluations they may join or start; faculty and administrators: their evaluations with monitor links | C-5a | owner decision |
 | exam.html?sitting= | the sitting's student | problem tabs; statement; editor with server drafts; Run with samples and custom inputs; Submit; results per input and per case; the server's countdown; announcements; end early after a confirmation; the summary; offline and "not saved" banners; a warning 2 minutes before the deadline; the Submits left for each problem | C-5a | owner decision; the banners and the warning proposal |
 | monitor.html?evaluation= | its faculty, administrators | rows with each student's active job and its age, solve counts, queue wait, jobs still judging, the board's age, and every control of section 13, each with a confirmation naming the new deadline and the sittings it touches | C-5b | owner decision; the ages and the confirmation's content proposal |
@@ -1088,6 +1117,9 @@ Built by: C-5a, C-5b, C-2, C-3, X-3, N-1, N-2; W-2 shows the administrators' in 
   15); a page reads the sitting once when its countdown reaches zero, and a job once when it has no result by its
   derived limit plus 10 s, never periodically. (owner decision)
 - Every input has a label; state changes go through an aria-live region. (proposal)
+- Accept, Refuse, Take out, Block and a personal code each ask first, naming the account and what ends. A personal code
+  is shown once, in a box that Done, leaving the page and Back all empty (D-310). The student's name stands beside the
+  USN in the job log, a job's page, the console and the monitor, in one piece under it where both do not fit. (proposal)
 
 ## 19. Access rules
 
@@ -1112,27 +1144,36 @@ text as text: C-5a, C-5b, C-2, C-3, C-6.
   results_held, which change only through their controls (publish, release, hold). The owner of a problem may fix
   its cases during an evaluation and then rejudge it; nobody else may. (proposal)
 
-**Accounts** (D-357; the rules are owner decisions, their numbers and mechanisms proposals for E4-10's plan)
+**Accounts** (built by E4-10 and C-6; D-357, D-374 to D-384; the rules are owner decisions, their numbers and mechanisms
+proposals)
 
 - Sign in stays as it is built: a user ID, the USN for a student, and a password. There is no email, since a lab may
-  have no Internet.
+  have no Internet. An ID counts in capitals and without spaces around it everywhere (D-376).
 - Only students sign up. An administrator makes every teacher's and administrator's account.
 - A teacher makes a class, gives it the class list (a CSV file of USN and name) and opens its sign up, which shows a
   class code for the projector. It ends after 2 hours, or when the teacher ends it.
 - To sign up, a student gives the USN, the class code and a password of their own, of 8 characters to 72 bytes. A USN
-  on the class list gets a working account at once, with the list's name. Any other waits until a teacher of the class
-  or an administrator accepts it, and can do nothing until then.
+  on the class list gets a working account at once, with the list's name. One on no list waits until the teacher of the
+  class or an administrator accepts it, or a new list of that class names it, and can do nothing until then. One that
+  only another class's list names is refused, and told to use its own class's code (D-382).
+- The class list makes the accounts, without a password, so the teacher sees who is still missing. It never takes anybody
+  out and never changes an account that somebody has opened (D-375).
 - A sign up never takes over a USN that has an account. The teacher sees who signed up, when and from which address, so
-  a classmate who took someone's USN is found, and the account reset.
+  a classmate who took someone's USN is found, and the account reset. An administrator can give an ID that only a sign
+  up holds to a new teacher (D-376).
 - A personal code, for one student and one use, covers the rest: a forgotten password, a taken USN, and a class whose
-  teacher wants something stricter than one code for all. Staff never see or choose a student's password.
+  teacher wants something stricter than one code for all. Staff never see or choose a student's password. A teacher makes
+  one for the students of their classes and for who waits for them (D-375, D-383); it ends the old password and every
+  login when it is made, works for 7 days, and while it is unused the class code does not open that USN (D-378).
 - A change of password asks for the old one and ends the user's other login sessions. Blocking an account ends all of
-  them; its jobs and marks stay.
-- What staff do to an account is kept: who, what, to whom and when.
+  them; its jobs and marks stay. Only administrators block, never the last of them, and a blocked teacher's open sign ups
+  end (D-384).
+- What staff do to an account is kept: who, what, to whom, when and from which address, joining and leaving a class
+  included (D-381). A teacher sees of it only what concerns their own classes, and no address of staff (D-380).
 - While no administrator exists, the server shows a one-time setup code in its own window only, and the setup page asks
   for it. So nobody on the network can claim a new server first.
-- Sign up is public, so it gets its own rows in section 21 with E4-10: 300 students behind one address can sign up
-  within a few minutes; its password hashes share the login's 4 places; waiting accounts have a cap.
+- Sign up is public, so it has its own rows in section 21: 300 students behind one address can sign up within a few
+  minutes; its password hashes share the login's 4 places; waiting accounts have a cap.
 
 **Login and request limits**
 
@@ -1155,10 +1196,10 @@ text as text: C-5a, C-5b, C-2, C-3, C-6.
 - One access dependency loads the user, the role and the user's open lab sitting (evaluation, binding, IP range) in
   the same indexed query that checks the token, and returns the caller's scope (sitting_id, lab_session_id), which
   every evaluation query takes as a bound parameter. (proposal)
-- Every route declares a class: always (login, logout, me, joining), evaluation (served inside the open lab sitting,
-  scoped to it) or blocked (the default); a test walks app.routes and fails on a route without one, and a
-  table-driven test runs every route in five contexts: no sitting, a practice sitting, a bound lab sitting, a second
-  device, a request from outside the IP range. (proposal)
+- Every route declares a class: always (login, logout, me, sign up, setup, a personal code, joining), evaluation
+  (served inside the open lab sitting, scoped to it) or blocked (the default); a test walks app.routes and fails on a
+  route without one, and a table-driven test runs every route in five contexts: no sitting, a practice sitting, a
+  bound lab sitting, a second device, a request from outside the IP range. (proposal)
 - While a student's lab sitting is open, blocked routes answer 403 {"error": "a lab evaluation is in progress"} and
   evaluation routes serve only that evaluation: its problems, private ones included (GET /api/problems/{id} serves
   no other problem then), and the sitting's jobs, drafts and summary; earlier submissions are not served. (owner
@@ -1304,6 +1345,12 @@ failure.
 | python_ml archive | PYTHON_ML_UPLOAD_MAX_BYTES (1 GiB) | removed after the COMMIT that ends the job, so at most 1 GiB live a student (2 GiB while a released one waits for its requeue) | whoever ends the job: E2 (E2-7), E1-2, X-1 | E2-7, E1-2, X-1 | owner decision (D-199) |
 | Draft save | 64 KiB a file, 5 MiB a sitting, the evaluation's problems and languages only, one save per 5 s a student | 5 MiB a sitting; at most 13 KiB/s a student | caps and rate before the write; write and rename | E4-8 | proposal |
 | Login | 5 failures per user and address, then a doubling delay; 20 failures a minute an address, then only accounts that already failed from it wait; 4 bcrypt checks at once; passwords of at most 72 bytes | 4 x about 0.25 s of CPU at once; a spray from one address gets one quick guess at each account, then 20 a minute, and alerts staff | the limiter and the semaphore before bcrypt | E4-2+3 | proposal; the per-address rule and the alert owner decisions (D-226) |
+| Sign up | 4 KiB a body; a password of 8 characters to 72 bytes; 100 waiting accounts a class | a wrong code, a taken USN or a full class: one read, no hash; else one hash of about 0.25 s, so 300 students behind one address need about 20 s of the four places | the code and the USN are checked before the hash; the login's 4 places and 8 waiters, then 429 with Retry-After, which the page retries | E4-10 | proposal (D-377) |
+| Personal code, setup code, old password | 12 characters; one open code a person, for 7 days | a wrong code: one read, no hash; a wrong old password: one hash | codes have a throttle of their own by ID and address (D-379), the old password the login's: 5, then the doubling delay | E4-10 | proposal (D-377, D-379) |
+| Class list | 256 KiB; 500 rows; 500 students a class; 50 classes a teacher | one parse of 256 KiB; 9 statements for 500 rows as for 1; no Submit waits for its locks (D-376) | the token and the role before the first byte; the cap at the edge and the 10 s of a JSON body; work linear in the bytes | E4-10 | proposal (D-377) |
+| Names, the search for people | 100 characters; 64 characters, 50 a page | one pass over users (10,000 rows, a few ms), administrators only | the CHECK and the query model | E4-10 | proposal |
+| A class's page | 500 students and 100 waiting | about 60 KB, read every 5 s while its sign up is open | the caps above | E4-10, C-6 | proposal |
+| Account events | no row that a student can repeat | one row a staff action, a join, a leave, a sign up or a used code | a change of one's own password writes a log line, no row | E4-10 | proposal |
 | Run and Submit requests | 1 per 2 s a student (staff exempt), a burst of 3, 2 in flight; 30 Submits per problem in a lab sitting | O(1) a refused request | the token bucket before any lock; one indexed count for the cap | E4-2+3, E2-8 | owner decision for the 30 Submits and for students only (D-226); the rest proposal |
 | WebSocket connections | 3 a user, 20 unauthenticated an address, 8 KiB a frame (uvicorn --ws-max-size) | 3 sockets a user | caps before the auth message is read | E4-4, C-1 | proposal |
 | Connections | 3,000 an address, 4,000 in all; 64 more being told 503 | about 100 KiB each, 400 MiB in all | O(1) admission: the one that has waited or paused longest is taken, never a request being handled, an upload's body or a live socket the hub keeps | C-1a | owner decision (D-346, D-351, D-353) |
@@ -1360,7 +1407,7 @@ failure.
 
 | # | Baseline | Change | Reason | Decision | Tag |
 | --- | --- | --- | --- | --- | --- |
-| 1 | context section 11: 15 tables, 17 foreign keys; CLAUDE.md's 15 tables and ownership table | 21 tables, 31 foreign keys; CLAUDE.md follows when the schema changes (pre-approved) | evaluations and sittings need rows of their own, and multivalued attributes map to relations | D-161, D-178 | owner decision (the tables of the evaluation); proposal (problem_tags, evaluation_languages) |
+| 1 | context section 11: 15 tables, 17 foreign keys; CLAUDE.md's 15 tables and ownership table | 21 tables, 31 foreign keys, and with row 13 25 tables and 38 foreign keys; CLAUDE.md follows when the schema changes (pre-approved) | evaluations and sittings need rows of their own, and multivalued attributes map to relations | D-161, D-178 | owner decision (the tables of the evaluation); proposal (problem_tags, evaluation_languages) |
 | 2 | context section 11: lab sessions are exam or lab sessions | kind is exam or practice; 'lab' is retired | the modes of section 11 | D-178 | owner decision |
 | 3 | context sections 7, 11 and 12: an open exam session named by the request gives class 1; code_eval's default class 2 | the class comes from the sitting (1 lab, 2 practice), else 3 | D-86's gap: anyone naming an open exam got class 1 | D-174 | owner decision; the seed proposal |
 | 4 | FR-01 and its acceptance: no job overtaken past 60 s; the administrator switches the policy | while a lab evaluation is live, classes 2 and 3 may be overtaken past 60 s and the policy is need | a large ML job at the FIFO head would stop exam jobs | D-175 | owner decision |
@@ -1372,6 +1419,7 @@ failure.
 | 10 | FR-12 and NFR-08: a worker is lost after 6 s without heartbeats | after a stall of the sweep or of the database, the sweep marks nobody lost for LOST_AFTER_S more | a stall would otherwise mark every running worker lost at once and spend their retries | D-184 | proposal |
 | 11 | FR-02: any user submits any workload type | students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and administrators keep them for the KPI runs | a student's benchmark job takes up to the whole server for 10 to 30 minutes, outside the per-student limits (E2-7's security review) | D-207 | owner decision |
 | 12 | context section 11: jobs has no language, attempts no measured memory | jobs.language NOT NULL and attempts.peak_ram_mib (section 16) | the job log shows every job's language and its booked against its used memory, and no table held either | D-317 | owner decision |
+| 13 | context section 11: users holds user_id, role and password_hash, with 15 tables | users gains name and status, and password_hash may be empty; classes, class_members, personal_codes and account_events are new | a product needs names, classes and accounts that people open themselves | D-357, D-374, D-381 | owner decision |
 
 ## 24. Bonus, after the demo
 
