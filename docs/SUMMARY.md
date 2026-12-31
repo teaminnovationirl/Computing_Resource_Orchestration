@@ -39,7 +39,7 @@ All on main, in merge order, each with its merge commit.
 - C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
 - C-1c (174200a): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
 - E1-4 (0201769): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
-- E4-10 with C-6 (ready to merge, not yet on main): accounts with names and states, classes and class lists, sign up, personal codes, the first administrator's setup, and their pages; the demo data apart from the seed.
+- E4-10 with C-6 (40a9299): accounts with names and states, classes and class lists, sign up, personal codes, the first administrator's setup, and their pages; the demo data apart from the seed.
 
 ## Code map
 
