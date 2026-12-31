@@ -3,6 +3,7 @@ an unknown or foreign id answers 404); the owner's focus 1 and 2 of 2026-12-02. 
 with auth.declare() (E4-4); its checks are tests/e4/test_hub_socket.py's."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -13,10 +14,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 from starlette.routing import Mount
 
+from app.common.db import tx
 from app.common.types import SubmitResult
 from app.config import Config
-from app.e4_monitoring.auth import (ACCESS_MARK, ADMINISTRATORS, ANYONE, PUBLIC, STAFF, Access, Caller, RouteClass,
-                                    access)
+from app.e4_monitoring.auth import (ACCESS_MARK, ADMINISTRATORS, ANYONE, PUBLIC, STAFF, TEACHERS, Access, Caller,
+                                    RouteClass, access)
 from app.main import create_app
 from tests.e4.support import (bearer, make_account, make_bank, multipart, session_for, store_attempt, store_job,
                               write_tree)
@@ -26,8 +28,31 @@ ALWAYS, EVALUATION, BLOCKED = RouteClass.ALWAYS, RouteClass.EVALUATION, RouteCla
 ADDRESS = "10.0.0.1"  # the client address of conftest's client
 DECLARED = {
     ("POST", "/api/auth/login"): (ALWAYS, PUBLIC),
+    ("GET", "/api/setup"): (ALWAYS, PUBLIC),
+    ("POST", "/api/setup"): (ALWAYS, PUBLIC),
     ("POST", "/api/auth/logout"): (ALWAYS, ANYONE),
     ("GET", "/api/me"): (ALWAYS, ANYONE),
+    ("POST", "/api/auth/signup"): (ALWAYS, PUBLIC),
+    ("POST", "/api/auth/code"): (ALWAYS, PUBLIC),
+    ("PUT", "/api/me/password"): (BLOCKED, ANYONE),
+    ("GET", "/api/classes"): (BLOCKED, STAFF),
+    ("POST", "/api/classes"): (BLOCKED, TEACHERS),
+    ("GET", "/api/classes/{class_id}"): (BLOCKED, STAFF),
+    ("PUT", "/api/classes/{class_id}"): (BLOCKED, STAFF),
+    ("POST", "/api/classes/{class_id}/list"): (BLOCKED, STAFF),
+    ("POST", "/api/classes/{class_id}/members"): (BLOCKED, STAFF),
+    ("DELETE", "/api/classes/{class_id}/members/{user_id}"): (BLOCKED, STAFF),
+    ("POST", "/api/classes/{class_id}/signup"): (BLOCKED, STAFF),
+    ("DELETE", "/api/classes/{class_id}/signup"): (BLOCKED, STAFF),
+    ("GET", "/api/people"): (BLOCKED, ADMINISTRATORS),
+    ("POST", "/api/people"): (BLOCKED, ADMINISTRATORS),
+    ("GET", "/api/people/{user_id}"): (BLOCKED, STAFF),
+    ("PUT", "/api/people/{user_id}"): (BLOCKED, STAFF),
+    ("POST", "/api/people/{user_id}/accept"): (BLOCKED, STAFF),
+    ("POST", "/api/people/{user_id}/refuse"): (BLOCKED, STAFF),
+    ("POST", "/api/people/{user_id}/code"): (BLOCKED, STAFF),
+    ("POST", "/api/people/{user_id}/block"): (BLOCKED, ADMINISTRATORS),
+    ("POST", "/api/people/{user_id}/unblock"): (BLOCKED, ADMINISTRATORS),
     ("POST", "/api/jobs"): (BLOCKED, ANYONE),
     ("GET", "/api/jobs"): (BLOCKED, ANYONE),
     ("GET", "/api/jobs.csv"): (BLOCKED, STAFF),
@@ -114,9 +139,10 @@ def test_create_apps_app_serves_the_declared_routes_with_one_static_mount_last(d
     assert (page.status_code, page.text) == (200, "<p>page</p>")
     for method, path in DECLARED:
         if method != "WS":
-            reply = client.request(method, path.replace("{job_id}", "1").replace("{problem_id}", "1"))
+            reply = client.request(method, re.sub(r"\{[a-z_]+\}", "1", path))
             assert reply.headers["content-type"] == "application/json", (method, path, reply.status_code)
-            assert reply.status_code in (400, 401), (method, path, reply.status_code)  # login's empty body: 400
+            open_to_all = (method, path) == ("GET", "/api/setup")  # the login page asks it before anybody has a token
+            assert reply.status_code in ((200,) if open_to_all else (400, 401)), (method, path, reply.status_code)  # no body: 400
 
 
 def test_the_walk_fails_on_a_route_without_access(app):
@@ -169,7 +195,11 @@ def world(client: TestClient, db, data_dir):
     for job in (own, foreign):
         store_attempt(job, verdict="Exited 0")
         write_tree(data_dir / "runs" / str(job) / "a1", {"result.json": b'{"compiled": null, "runs": []}'})
-    return {"tokens": tokens, "own": own, "foreign": foreign, "bank": bank, "private": private, "student": student, "other": other}
+    with tx("E4") as t:
+        row = t.execute("INSERT INTO classes (faculty_id, name) VALUES (%s, '5A') RETURNING class_id", (faculty[0],)).fetchone()
+        assert row is not None
+    return {"tokens": tokens, "own": own, "foreign": foreign, "bank": bank, "private": private, "student": student, "other": other,
+            "class": row[0]}
 
 
 CALLERS = ("student", "faculty", "administrator", None)
@@ -187,8 +217,28 @@ def test_the_role_matrix(client, db, world):
     db.stubs.e2.submit_results = [SubmitResult(1042 + n, "queued", 3) for n in range(3)]
     content_type, body = multipart([("workload_type", "code_run")], [("source", "a.py", b"print(1)\n")])
     own, foreign, bank, private = world["own"], world["foreign"], world["bank"], world["private"]
-    other = world["other"][0]
+    other, a_class = world["other"][0], f"/api/classes/{world['class']}"
+    student = {"json": {"user_id": "01FE24BCS034", "name": "Asha Rao"}}
     matrix = [
+        ("GET", "/api/classes", {}, (403, 200, 200, 401)),
+        ("POST", "/api/classes", {"json": {"name": "5B"}}, (403, 201, 403, 401)),
+        ("GET", a_class, {}, (403, 200, 200, 401)),
+        ("PUT", a_class, {"json": {"name": "5C"}}, (403, 200, 200, 401)),
+        ("POST", f"{a_class}/list", {"content": b"01FE24BCS035,Ravi K"}, (403, 200, 200, 401)),
+        ("POST", f"{a_class}/members", student, (403, 200, 200, 401)),
+        ("DELETE", f"{a_class}/members/01FE24BCS034", {}, (403, 204, 404, 401)),  # 404: the teacher took the student out
+        ("GET", "/api/people", {}, (403, 403, 200, 401)),
+        ("POST", "/api/people", {"json": {"user_id": "FAC010", "name": "Dr. Ten", "role": "faculty"}}, (403, 403, 201, 401)),
+        # 01FE24BCS035 came with the list. Accept and Refuse: 409, it does not wait. Each action's own rules: test_people.py
+        ("GET", "/api/people/01FE24BCS035", {}, (403, 200, 200, 401)),
+        ("PUT", "/api/people/01FE24BCS035", {"json": {"name": "Ravi"}}, (403, 200, 200, 401)),
+        ("POST", "/api/people/01FE24BCS035/accept", {"json": {"name": "Ravi"}}, (403, 409, 409, 401)),
+        ("POST", "/api/people/01FE24BCS035/refuse", {}, (403, 409, 409, 401)),
+        ("POST", "/api/people/01FE24BCS035/code", {}, (403, 201, 201, 401)),
+        ("POST", "/api/people/01FE24BCS035/block", {}, (403, 403, 200, 401)),
+        ("POST", "/api/people/01FE24BCS035/unblock", {}, (403, 403, 200, 401)),
+        ("POST", f"{a_class}/signup", {}, (403, 200, 200, 401)),
+        ("DELETE", f"{a_class}/signup", {}, (403, 204, 204, 401)),
         ("POST", "/api/jobs", {"content": body, "headers": {"Content-Type": content_type}}, (201, 201, 201, 401)),
         ("GET", "/api/jobs", {}, (200, 200, 200, 401)),
         ("GET", "/api/jobs?owner=all", {}, (403, 200, 200, 401)),
@@ -212,12 +262,14 @@ def test_the_role_matrix(client, db, world):
         ("POST", f"/api/jobs/{foreign}/cancel", {}, (404, 403, 202, 401)),
         ("POST", f"/api/jobs/{own}/cancel", {}, (202, 403, 202, 401)),
         ("GET", "/api/me", {}, (200, 200, 200, 401)),
+        ("PUT", "/api/me/password", {"json": {"old_password": "not this one", "password": "a new password"}}, (400, 400, 400, 401)),
         ("POST", "/api/auth/logout", {}, (204, 204, 204, 401)),
     ]
     seen = {(method, path.split("?")[0]) for method, path, _, _ in matrix}
     covered = {(m, p) for (m, p) in DECLARED if any(_matches(p, path) and m == method for method, path in seen)}
-    # Login takes no token; the WebSocket route's roles are test_hub_socket's (each role's hello, 4401 without a token)
-    assert covered == set(DECLARED) - {("POST", "/api/auth/login"), ("WS", "/ws/events")}, "a route has no row in the matrix"
+    # The public routes take no token; the WebSocket route's roles are test_hub_socket's (each role's hello, 4401 without a token)
+    public = {route for route, (_, roles) in DECLARED.items() if roles == PUBLIC}
+    assert covered == set(DECLARED) - public - {("WS", "/ws/events")}, "a route has no row in the matrix"
     for method, path, kwargs, expected in matrix:
         got = tuple(_call(client, method, path, None if who is None else world["tokens"][who], db, **dict(kwargs))
                     .status_code for who in CALLERS)

@@ -15,7 +15,7 @@ from app.e2_scheduling.queue import JobQueue
 T0 = datetime(2026, 11, 22, 9, 0, tzinfo=UTC)
 GUARD_S = 60.0
 FREE = Snapshot(cpu_free=1000, ram_free=4096, gpu_free={0: 2048})
-S0_MOST = Vector(28800, 117964, 14745)  # S0's total - reserved per kind (db/seed.sql)
+S0_MOST = Vector(28800, 117964, 14745)  # S0's total - reserved per kind (db/demo.sql)
 
 
 def job(job_id: int, need_class: int = 3, at_s: float = 0.0, cpu: int = 100, vram: int = 0) -> QueueEntry:

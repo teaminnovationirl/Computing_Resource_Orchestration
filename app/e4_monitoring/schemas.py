@@ -29,9 +29,9 @@ def _at(value: datetime | None) -> str | None:
 
 def job_summary(row: Sequence[Any]) -> dict[str, object]:
     """One item of GET /api/jobs, from joblog.read_jobs()'s columns; outcome is how the job last ended (D-320)."""
-    (job_id, user_id, type_code, language, problem_id, problem_title, state, outcome, need_class, submitted_at,
+    (job_id, user_id, name, type_code, language, problem_id, problem_title, state, outcome, need_class, submitted_at,
      started_at, ended_at, cpu, ram, vram, peak, end_reason, verdict) = row
-    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "language": language,
+    return {"job_id": job_id, "user_id": user_id, "name": name, "type_code": type_code, "language": language,
             "problem_id": problem_id, "problem_title": problem_title, "state": state, "outcome": outcome,
             "need_class": need_class, "submitted_at": _at(submitted_at), "started_at": _at(started_at),
             "ended_at": _at(ended_at), "cpu_millicores": cpu, "ram_mib": ram, "vram_mib": vram, "peak_ram_mib": peak,
@@ -41,7 +41,7 @@ def job_summary(row: Sequence[Any]) -> dict[str, object]:
 def job_detail(row: Sequence[Any], history: Sequence[Sequence[Any]], attempts: Sequence[Sequence[Any]],
                cases: Sequence[Sequence[Any]], compile_log: str, compile_log_truncated: bool) -> dict[str, object]:
     """GET /api/jobs/{id} (plan 10.2's sample), from JOB's, HISTORY's, ATTEMPTS' and CASES' columns."""
-    (job_id, user_id, type_code, language, problem_id, problem_title, lab_session_id, cpu, ram, vram, time_limit_s,
+    (job_id, user_id, name, type_code, language, problem_id, problem_title, lab_session_id, cpu, ram, vram, time_limit_s,
      need_class, state, retry_count, submitted_at) = row
     by_attempt: dict[int, list[dict[str, object]]] = {}
     for attempt_id, case_no, verdict, time_ms in cases:
@@ -52,7 +52,7 @@ def job_detail(row: Sequence[Any], history: Sequence[Sequence[Any]], attempts: S
              for attempt_id, attempt_no, started_at, ended_at, end_reason, verdict, peak in attempts]
     # How the job last ended, as the list's outcome (D-320); none while it waits again after a lost worker
     endings = [to_state for _, to_state, *_ in history if to_state in ENDED] if state in (*ENDED, "released") else []
-    return {"job_id": job_id, "user_id": user_id, "type_code": type_code, "language": language,
+    return {"job_id": job_id, "user_id": user_id, "name": name, "type_code": type_code, "language": language,
             "problem_id": problem_id, "problem_title": problem_title, "outcome": endings[-1] if endings else None,
             "lab_session_id": lab_session_id, "cpu_millicores": cpu, "ram_mib": ram, "vram_mib": vram,
             "time_limit_s": time_limit_s, "need_class": need_class, "state": state, "retry_count": retry_count,
@@ -76,10 +76,11 @@ def resource(row: Sequence[Any]) -> dict[str, object]:
             "allocated": allocated, "free": total - reserved - allocated}
 
 
-def queue_entry(entry: QueueEntry, position: int, now: float, show_user: bool) -> dict[str, object]:
-    """One item of GET /api/queue: position from 1 and the wait so far (D-126); another user's user_id is hidden
-    from a student (plan 10.2)."""
+def queue_entry(entry: QueueEntry, name: str | None, position: int, now: float, show_user: bool) -> dict[str, object]:
+    """One item of GET /api/queue: position from 1 and the wait so far (D-126); another user's user_id and name are
+    hidden from a student (plan 10.2)."""
     return {"position": position, "job_id": entry.job_id, "user_id": entry.user_id if show_user else None,
+            "name": name if show_user else None,
             "need_class": entry.need_class, "submitted_at": _at(entry.submitted_at),
             "wait_s": max(0.0, round(now - entry.submitted_at.timestamp(), 1)),
             "cpu_millicores": entry.vector.cpu_millicores, "ram_mib": entry.vector.ram_mib,

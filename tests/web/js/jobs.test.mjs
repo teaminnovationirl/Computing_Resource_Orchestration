@@ -214,10 +214,18 @@ test('an address with a space or a sign in a value still gets its links and its 
   assert.equal(focused(env), 'results-title');
 });
 
+test('the name stands beside the USN, and a missing one is never "null"', async () => {
+  const env = await log('', { reply: [200, [JOB(4, { name: 'Asha Rao' }), JOB(3, { name: null }), JOB(2), JOB(1, { name: '' })]] });
+  assert.deepEqual([0, 1, 2, 3].map((row) => texts(row)[1]), ['01FE24BCS901 Asha Rao', '01FE24BCS901', '01FE24BCS901', '01FE24BCS901']);
+  assert.deepEqual(tagged(env.document.body, 'span').filter((one) => one.className === 'whole').map((one) => one.textContent), ['Asha Rao']);
+  assert.equal(env.document.body.textContent.includes('null'), false);
+  assert.equal(env.document.body.textContent.includes('undefined'), false);
+});
+
 test('an empty list says what to do', async () => {
   await log('?user_id=01fe24bcs901', { reply: [200, []] });
   assert.equal(heading(), 'No job matches these filters');
-  assert.equal(summary(), 'Student IDs are matched exactly, capitals included.');
+  assert.equal(summary(), 'Change a filter, or clear them all.');  // the server matches an ID in any capitals (D-376)
   assert.equal(byId('export').hidden, true);
   await log('?state=failed', { reply: [200, []] });
   assert.equal(summary(), 'Change a filter, or clear them all.');
@@ -295,7 +303,7 @@ test('a list the server did not give is said, and no older one is claimed', asyn
 
 test('hostile titles, IDs and addresses are text', async () => {
   const hostile = '<img src=x onerror=alert(1)>';
-  const job = JOB(7, { user_id: hostile, problem_title: hostile, verdict: hostile, type_code: hostile, language: hostile });
+  const job = JOB(7, { user_id: hostile, name: hostile, problem_title: hostile, verdict: hostile, type_code: hostile, language: hostile });
   const env = await log(`?user_id=${encodeURIComponent(hostile)}`, { reply: [200, [job, JOB(hostile)]] });
   assert.equal(tagged(env.document.body, 'img').length, 0);
   assert.equal(texts()[4], `12 ${hostile}`);

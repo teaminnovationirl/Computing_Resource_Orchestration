@@ -9,6 +9,7 @@ from pathlib import Path
 import bcrypt
 import psycopg
 import pytest
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from app.common.clock import FakeClock
@@ -24,11 +25,18 @@ PASSWORD_B = "battery, staple 2"  # noqa: S105 (a test account's; a comma, quote
 
 @pytest.fixture
 def made(urls) -> Iterator[list[str]]:
-    """user_ids a test creates on orch_test, deleted afterwards (their sessions go with them)."""
+    """user_ids a test creates on orch_test, deleted afterwards (their sessions go with them, and their events, which
+    only the owner without triggers can delete)."""
     ids: list[str] = []
     yield ids
-    with psycopg.connect(urls.owner, autocommit=True) as conn:
-        conn.execute("DELETE FROM users WHERE user_id = ANY(%s)", (ids,))
+    with psycopg.connect(urls.owner, autocommit=True) as conn, conn.transaction():
+        conn.execute("SET LOCAL session_replication_role = replica")
+        for table in ("account_events", "personal_codes", "login_sessions", "users"):
+            conn.execute(sql.SQL("DELETE FROM {} WHERE user_id = ANY(%s)").format(sql.Identifier(table)), (ids,))
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(3).upper()}"
 
 
 def _file(tmp_path: Path, text: str | bytes) -> Path:
@@ -46,7 +54,7 @@ def _users(urls, ids: list[str]) -> list[tuple[str, str, str]]:
 def test_writes_every_account_through_e4_and_never_prints_a_password(urls, made, tmp_path, capsys):
     """Catches a missing SET LOCAL ROLE e4_role (orch_app alone cannot write users), a password stored or printed,
     and a CSV quote read as part of a password."""
-    ids = [f"stu_{secrets.token_hex(3)}", f"fac_{secrets.token_hex(3)}", f"adm_{secrets.token_hex(3)}"]
+    ids = [_new_id("STU"), _new_id("FAC"), _new_id("ADM")]
     made.extend(ids)
     path = _file(tmp_path, f'user_id,role,password\n{ids[0]},student,{PASSWORD_A}\n{ids[1]},faculty,"{PASSWORD_B}"\n'
                            f"\n{ids[2]},administrator,{PASSWORD_A}\n")
@@ -69,7 +77,7 @@ def test_the_default_cost_is_12():
 
 def test_a_written_account_can_log_in(urls, made, tmp_path):
     """Catches a hash login cannot check, such as one of a different encoding of the password."""
-    user_id = f"stu_{secrets.token_hex(3)}"
+    user_id = _new_id("STU")
     made.append(user_id)
     path = _file(tmp_path, f"user_id,role,password\n{user_id},student,päss €\n")
     assert add_users.main([str(path)], env={"DATABASE_URL": urls.app}, cost=CHEAP_COST) == 0
@@ -83,7 +91,7 @@ def test_a_written_account_can_log_in(urls, made, tmp_path):
 
 def test_an_existing_user_refuses_the_whole_file(urls, made, tmp_path, capsys):
     """Catches a partial write, or a silent overwrite of an existing account's role and password."""
-    existing, new = f"stu_{secrets.token_hex(3)}", f"stu_{secrets.token_hex(3)}"
+    existing, new = _new_id("STU"), _new_id("STU")
     made.extend([existing, new])
     with psycopg.connect(urls.owner, autocommit=True) as conn:
         conn.execute("INSERT INTO users VALUES (%s, 'student', %s)", (existing, "$2b$12$" + "." * 53))
@@ -136,7 +144,7 @@ def test_a_bad_file_is_refused_in_one_line_before_anything_is_hashed(urls, tmp_p
 def test_reset_gives_existing_accounts_new_passwords_and_ends_their_sessions(urls, made, tmp_path, capsys):
     """Catches a runbook that cannot replace the demo's passwords (plan 16.1, security review of E4-2): --reset
     changes only the passwords of the accounts named, and their sessions end."""
-    ids = [f"stu_{secrets.token_hex(3)}", f"fac_{secrets.token_hex(3)}"]
+    ids = [_new_id("STU"), _new_id("FAC")]
     made.extend(ids)
     first = _file(tmp_path, f"user_id,role,password\n{ids[0]},student,old-one\n{ids[1]},faculty,old-two\n")
     assert add_users.main([str(first)], env={"DATABASE_URL": urls.app}, cost=CHEAP_COST) == 0
@@ -157,12 +165,12 @@ def test_reset_gives_existing_accounts_new_passwords_and_ends_their_sessions(url
 @pytest.mark.parametrize("case", ["unknown", "another role"])
 def test_reset_refuses_an_unknown_account_or_another_role_and_changes_nothing(urls, made, tmp_path, capsys, case):
     """Catches --reset creating an account, or changing a role (FA002 guards faculty, and a role is not this tool's)."""
-    user_id = f"stu_{secrets.token_hex(3)}"
+    user_id = _new_id("STU")
     made.append(user_id)
     first = _file(tmp_path, f"user_id,role,password\n{user_id},student,old-one\n")
     assert add_users.main([str(first)], env={"DATABASE_URL": urls.app}, cost=CHEAP_COST) == 0
     before = _users(urls, [user_id])
-    other = f"stu_{secrets.token_hex(3)}"
+    other = _new_id("STU")
     made.append(other)
     lines = (f"{user_id},student,new-one\n{other},student,new-two\n" if case == "unknown"
              else f"{user_id},administrator,new-one\n")
@@ -174,9 +182,8 @@ def test_reset_refuses_an_unknown_account_or_another_role_and_changes_nothing(ur
 
 
 def test_shared_passwords_are_named_in_a_warning_without_the_password(urls, made, tmp_path, capsys):
-    """Catches a shared default password nobody notices: students cannot change theirs, and a guess at a fresh account
-    is never held (D-226)."""
-    ids = [f"stu_{secrets.token_hex(3)}" for _ in range(3)]
+    """Catches a shared default password nobody notices: a guess at a fresh account is never held (D-226)."""
+    ids = [_new_id("STU") for _ in range(3)]
     made.extend(ids)
     path = _file(tmp_path, f"user_id,role,password\n{ids[0]},student,lab-2026\n{ids[1]},student,own-one\n"
                            f"{ids[2]},student,lab-2026\n")
@@ -184,6 +191,7 @@ def test_shared_passwords_are_named_in_a_warning_without_the_password(urls, made
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "2 accounts share one password" in err
     assert ids[0] in err and ids[2] in err and ids[1] not in err and "lab-2026" not in err
+    assert "cannot change" not in err  # everybody can since E4-10
 
 
 def test_an_unexpected_database_error_is_one_line(urls, tmp_path, capsys, monkeypatch):
@@ -221,3 +229,69 @@ def test_a_refused_connection_is_one_line(urls, tmp_path, capsys):
     assert add_users.main([str(path)], env={"DATABASE_URL": refused}, cost=CHEAP_COST) == 1
     err = capsys.readouterr().err
     assert "database orch_test" in err and err.count("\n") == 1, err
+
+
+# --- E4-10: one spelling, states and events -------------------------------------------------------------------------
+
+def _run(urls, tmp_path: Path, lines: str, *flags: str) -> int:
+    path = _file(tmp_path, "user_id,role,password\n" + lines)
+    return add_users.main([*flags, str(path)], env={"DATABASE_URL": urls.app}, cost=CHEAP_COST)
+
+
+def _events(urls, user_id: str) -> list[tuple[str, str | None, str]]:
+    with psycopg.connect(urls.owner) as conn:
+        return conn.execute("SELECT kind, actor_id, address FROM account_events WHERE user_id = %s ORDER BY event_id",
+                            (user_id,)).fetchall()
+
+
+def test_an_id_typed_in_small_letters_is_stored_in_capitals_and_leaves_an_event(urls, made, tmp_path):
+    """Catches a script that makes the account 01fe24bcs034, which the class list would then make again."""
+    user_id = _new_id("STU")
+    made.append(user_id)
+    assert _run(urls, tmp_path, f"{user_id.lower()},student,{PASSWORD_A}\n") == 0
+    assert [row[:2] for row in _users(urls, [user_id, user_id.lower()])] == [(user_id, "student")]
+    assert _events(urls, user_id) == [("created", None, "server")]
+
+
+def test_another_spelling_of_an_existing_account_refuses_the_file(urls, made, tmp_path, capsys):
+    user_id = _new_id("STU")
+    made.extend([user_id, user_id.lower()])
+    with psycopg.connect(urls.owner, autocommit=True) as conn:  # an account of before E4-10
+        conn.execute("INSERT INTO users (user_id, role, password_hash) VALUES (%s, 'student', %s)",
+                     (user_id.lower(), "$2b$12$" + "." * 53))
+    assert _run(urls, tmp_path, f"{user_id},student,{PASSWORD_A}\n") == 1
+    assert f"user {user_id.lower()} already exists" in capsys.readouterr().err
+    assert [row[0] for row in _users(urls, [user_id, user_id.lower()])] == [user_id.lower()]
+
+
+def test_two_spellings_in_one_file_are_one_account_twice(urls, tmp_path, capsys):
+    assert _run(urls, tmp_path, "stu_x01,student,aaaaaaaa\nSTU_X01,student,bbbbbbbb\n") == 2
+    assert "line 3: user STU_X01 appears twice" in capsys.readouterr().err
+
+
+def test_a_password_that_is_the_user_id_in_another_spelling_is_refused(urls, tmp_path, capsys):
+    assert _run(urls, tmp_path, "STU_X01,student,stu_x01\n") == 2
+    assert "line 2: the password must not be the user_id" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("status", "after"), [("new", "active"), ("waiting", "active"), ("active", "active"),
+                                               ("blocked", "blocked")])
+def test_reset_opens_an_account_unless_it_is_blocked(urls, made, tmp_path, capsys, status, after):
+    """The one way back in for a server whose only administrator forgot the password (docs/plans/E4-10.md section 3). It
+    ends a personal code too, which would let its holder replace the new password; a block is an administrator's."""
+    user_id = _new_id("ADM")
+    made.append(user_id)
+    with psycopg.connect(urls.owner, autocommit=True) as conn:
+        conn.execute("INSERT INTO users (user_id, role, password_hash, status) VALUES (%s, 'administrator', %s, %s)",
+                     (user_id, None if status == "new" else "$2b$12$" + "." * 53, status))
+        conn.execute("INSERT INTO personal_codes VALUES (%s, %s, clock_timestamp() + interval '1 day')",
+                     (user_id, "ab" * 32))
+    assert _run(urls, tmp_path, f"{user_id.lower()},administrator,{PASSWORD_A}\n", "--reset") == 0
+    [(_, _, hashed)] = _users(urls, [user_id])
+    assert bcrypt.checkpw(PASSWORD_A.encode(), hashed.encode())
+    with psycopg.connect(urls.owner) as conn:
+        assert conn.execute("SELECT status FROM users WHERE user_id = %s", (user_id,)).fetchone() == (after,)
+        assert conn.execute("SELECT count(*) FROM personal_codes WHERE user_id = %s", (user_id,)).fetchone() == (0,)
+    assert _events(urls, user_id) == [("password_reset", None, "server")]
+    warned = f"add_users.py: warning: still blocked, so the new password does not open it yet: {user_id}\n"
+    assert capsys.readouterr().err == (warned if status == "blocked" else "")

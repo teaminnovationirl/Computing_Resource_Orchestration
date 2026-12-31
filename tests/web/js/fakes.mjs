@@ -251,6 +251,18 @@ export class FakeElement extends FakeNode {
     this.ownerDocument.activeElement = this;
   }
 
+  // A <dialog>: over the page until it is closed, which its close event tells
+  showModal() {
+    if (this.tagName !== 'DIALOG' || !this.ownerDocument.body.contains(this)) throw new Error('InvalidStateError');
+    this.open = true;
+  }
+
+  close() {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatchEvent(new FakeEvent('close'));
+  }
+
   closest(tag) {
     for (let at = this; at !== null; at = at.parentNode) if (at.tagName === tag) return at;
     return null;

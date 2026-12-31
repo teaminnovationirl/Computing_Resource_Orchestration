@@ -36,6 +36,15 @@ const facts = (root) => {
 const rows = (id) => tagged(byId(id), 'tr').map((row) => row.children.map((cell) => cell.textContent));
 const title = () => tagged(document.body, 'h1')[0].textContent;
 
+test("the student's name stands beside the USN, and a missing one is never \"null\"", async () => {
+  await job('?id=1234', { reply: [200, { ...DETAIL, name: 'Asha Rao' }] });
+  assert.equal(facts(byId('facts')).Student, '01FE24BCS901 Asha Rao');
+  assert.deepEqual(tagged(byId('facts'), 'span').filter((one) => one.className === 'whole').map((one) => one.textContent), ['Asha Rao']);
+  assert.equal(findAll(byId('facts'), (node) => node.tagName === 'A')[0].textContent, '01FE24BCS901');
+  await job('?id=1234', { reply: [200, { ...DETAIL, name: null }] });
+  assert.equal(facts(byId('facts')).Student, '01FE24BCS901');
+});
+
 test('the facts of a job, with links to the jobs of its student and of its problem', async () => {
   const env = await job();
   assert.equal(title(), 'Job 1234');

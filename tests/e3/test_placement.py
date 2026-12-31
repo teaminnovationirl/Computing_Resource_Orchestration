@@ -13,7 +13,7 @@ import pytest
 from app.common.types import Snapshot, Vector
 from app.e3_allocation.placement import Kind, Row, fit, snapshot_of
 
-# The S0 rows of db/seed.sql: resource_id, kind, gpu_index, total, reserved, allocated.
+# The S0 rows of db/demo.sql: resource_id, kind, gpu_index, total, reserved, allocated.
 CPU = Row(1, "cpu", None, 32000, 3200, 0)    # 28,800 millicores free
 RAM = Row(2, "ram", None, 131072, 13108, 0)  # 117,964 MiB free
 GPU0 = Row(3, "gpu", 0, 16384, 1639, 0)      # 14,745 MiB free

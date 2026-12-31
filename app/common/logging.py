@@ -190,6 +190,15 @@ class _Window(logging.Handler):
             self._lines.append(line)
             self._changed.notify()
 
+    def show(self, text: str) -> bool:
+        """text as a line of its own, in its turn, and in no log; False once the window is closed."""
+        with self._changed:
+            if self._ended:
+                return False
+            self._lines.append(text)
+            self._changed.notify()
+        return True
+
     def close(self) -> None:
         """Lets the writer write what waits, WINDOW_STOP_S at most. A second call returns at once: configure() and a stop
         close it for each logger that has it."""
@@ -326,6 +335,7 @@ class FailedRequests(Repeats):
 
 
 _file: _PrivateLog | None = None  # the server.log that configure() opened last
+_window: _Window | None = None    # and its window, None without one
 
 
 def to_stderr() -> None:
@@ -366,7 +376,7 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
     own (_Window), and to data_dir/logs/server.log as JSON lines, the file rotated past LOG_MAX_BYTES and uvicorn's per-peer
     lines held back on clock (real time unless given); main.py calls this once at startup. Calling it again replaces the
     handlers and the filter."""
-    global _file
+    global _file, _window
     used, root = clock if clock is not None else RealClock(), logging.getLogger()
     log_dir = data_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -384,8 +394,9 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
     formatter = _JsonLines()
     _file = _PrivateLog(log_dir / "server.log", used)
     handlers: list[logging.Handler] = [_file]
-    if sys.stdout is not None:  # a program without a window (pythonw) has none
-        handlers.append(_Window(sys.stdout))
+    _window = _Window(sys.stdout) if sys.stdout is not None else None  # a program without a window (pythonw) has none
+    if _window is not None:
+        handlers.append(_window)
     for handler in handlers:
         handler.setFormatter(formatter)
         for logger in ROUTED:
@@ -397,6 +408,12 @@ def configure(data_dir: Path, clock: Clock | None = None) -> None:
         logger.setLevel(logging.WARNING)
     for logger in ROUTED:
         logger.propagate = False
+
+
+def to_window(text: str) -> bool:
+    """Shows text in the server's window and writes it to no file: for the setup code alone (E4-10). False when there is no
+    window to show it in."""
+    return _window is not None and _window.show(text)
 
 
 def unwritten() -> tuple[int, str]:

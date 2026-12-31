@@ -8,10 +8,19 @@ export const LANGUAGES = { c: 'C', cpp: 'C++', java: 'Java', py: 'Python' };
 export const ENDINGS = { completed: 'completed', timeout: 'time limit', memory_limit: 'memory limit', crash: 'crash',
   cancelled: 'cancelled', worker_lost: 'worker lost', not_started: 'never started' };
 export const CASES = { AC: 'accepted', WA: 'wrong answer', TLE: 'time limit', RE: 'runtime error' };
+// An account's state (users.status), and what happened to it (account_events.kind; tests/web/test_pages.py compares them)
+export const ACCOUNTS = { new: 'no password yet', waiting: 'waiting', active: 'active', blocked: 'blocked' };
+export const EVENTS = { created: 'Account made', signed_up: 'Signed up', accepted: 'Accepted', refused: 'Refused',
+  named: 'Name changed', blocked: 'Blocked', unblocked: 'Unblocked', code_made: 'Personal code made',
+  code_used: 'Personal code used', password_reset: 'Password reset', joined: 'Joined', left: 'Left' };
 const TIME_LIMIT = 'Time Limit Exceeded';  // the judge's words for it, before the count of cases passed
 const WAITING = { admitted: 'queued', allocated: 'running' };
 
 export const named = (table, key) => (Object.hasOwn(table, key) ? table[key] : String(key ?? ''));
+// A person as a page names them: nobody has given a name to every account.
+export const isName = (name) => typeof name === 'string' && name !== '';
+export const nameOf = (name) => (isName(name) ? name : 'no name yet');
+export const whoIs = (id, name) => (isName(name) ? `${name}, ${id}` : String(id));
 export const number = (n) => (Number.isFinite(n) ? n.toLocaleString('en-US') : String(n ?? ''));
 
 // The state as the job log and its filters name it (D-320): how the job last ended, else where it is.

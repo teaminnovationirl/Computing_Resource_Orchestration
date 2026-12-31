@@ -191,6 +191,40 @@ test('pressing Log in during the wait sends at once, and only once', async () =>
   assert.equal(env.server.sent('POST /api/auth/login').length, 2);
 });
 
+const links = (env) => tagged(env.document.body, 'a').filter((link) => {
+  for (let at = link; at !== null; at = at.parentNode) if (at.hidden) return false;
+  return true;
+}).map((link) => link.href);
+
+test('who has no password yet finds the page to set one', async () => {
+  const env = await loginPage();
+  assert.deepEqual(links(env), ['/signup.html']);
+  assert.match(byId('main').textContent, /First time here\?/);
+});
+
+test('a new server leads to its setup, and any other says nothing of it', async () => {
+  for (const [reply, wanted] of [[[200, { needed: true }], ['/signup.html', '/setup.html']],
+    [[200, { needed: false }], ['/signup.html']], ['fail', ['/signup.html']], [[500, null], ['/signup.html']]]) {
+    const env = install({ path: '/' });
+    env.server.on('GET /api/setup', reply);
+    await start();
+    await flush();
+    assert.deepEqual(links(env), wanted);
+    assert.equal(byId('status').textContent, '');
+    assert.equal(env.document.activeElement.id, 'user_id');
+  }
+});
+
+test('an account that waits or is blocked is told so', async () => {
+  const env = await loginPage();
+  env.server.on('POST /api/auth/login', [403, { error: 'your teacher has to accept this account first' }]);
+  fill();
+  submit(byId('login-form'));
+  await flush();
+  assert.equal(byId('status').textContent, 'your teacher has to accept this account first');
+  assert.equal(token(), null);
+});
+
 test('status 0 says the server did not answer', async () => {
   const env = await loginPage();
   env.server.on('POST /api/auth/login', 'fail');

@@ -1,9 +1,15 @@
-"""Login, sessions and access (plan 10.1, PRODUCT_SPEC section 19; slice E4-2).
+"""Login, sessions and access (plan 10.1, PRODUCT_SPEC section 19; slices E4-2 and E4-10).
 
 POST /api/auth/login checks a password with bcrypt and returns a token of which only the SHA-256 is stored, in
 login_sessions with an expiry; every route declares access(route_class, roles), one dependency that loads the caller
 from the token's hash in one indexed query and refuses a role or a class it does not admit. The hub runs the same query
 (Access.load) for a socket's auth message and again every 60 s, and a logout closes the token's sockets.
+
+A user ID counts in capitals and without the spaces around it (canonical(), D-376), here, in the throttle and wherever else
+one is typed; the answers name the account as it is stored. Only an active account logs in, and its state is read again with
+every token. One without a password (nobody opened it yet) answers as an unknown user does, after the same check. A
+session is written only while the account's row still says what the password was checked against (start_session()), so no
+login outlives a block or a new password that came between the two.
 
 The login throttle lives in this process's memory (section 19, the owner's answers of D-226):
 - per user_id and address, FAILURES_PER_KEY failures, then a delay that doubles from FIRST_DELAY_S;
@@ -11,7 +17,7 @@ The login throttle lives in this process's memory (section 19, the owner's answe
   that address wait, so one student's failures never make a lab behind one gateway wait; past that number, an ERROR
   line login_failures and a staff alert, at most once an address every ALERT_EVERY_S;
 - an attempt in progress counts with the failures, so a concurrent burst cannot pass a limit;
-- at most CHECKS_AT_ONCE bcrypt checks at once: a login waits at most SLOT_WAIT_S for a slot, else 429 with
+- at most CHECKS_AT_ONCE bcrypt checks and new hashes at once: a login waits at most SLOT_WAIT_S for a slot, else 429 with
   Retry-After, which the login page retries by itself (C-5a, D-226).
 Successes never count. A correct password is refused (429) only while its account is in its delay, while it has
 failed from an address over that address's limit, or when no slot frees in time; an account that never failed from
@@ -27,7 +33,8 @@ import re
 import secrets
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -39,7 +46,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from app.common.clock import Clock
-from app.common.db import retrying, tx
+from app.common.db import Tx, retrying, tx
 from app.common.errors import ApiError
 from app.common.logging import log
 from app.common.ports import engines
@@ -65,6 +72,7 @@ WAITERS_MAX: Final = 8
 BUSY_RETRY_AFTER_S: Final = 1
 BCRYPT_COST: Final = 12              # scripts/add_users.py's, and the dummy hash's, so an unknown user costs the same
 PASSWORD_MAX_BYTES: Final = 72       # bcrypt 5.0 raises ValueError for a longer password
+PASSWORD_MIN: Final = 8              # characters of a password that a person chooses (D-377)
 SESSIONS_MAX: Final = 10             # live login sessions a user; a login drops the oldest beyond it
 TOKEN_BYTES: Final = 32
 USER_ID: Final = re.compile(r"[A-Za-z0-9._-]{3,32}")  # users' CHECK
@@ -75,8 +83,15 @@ THROTTLED: Final = "too many failed logins: try again later"
 LOGIN_REQUIRED: Final = "login required"
 ROLE_REFUSED: Final = "not allowed for your role"
 LAB_IN_PROGRESS: Final = "a lab evaluation is in progress"
+ACTIVE: Final = "active"
+WAITING: Final = "your teacher has to accept this account first"
+BLOCKED: Final = "this account is blocked: ask an administrator"
 
-_USER: Final = "SELECT role, password_hash FROM users WHERE user_id = %s"
+# By users_one_spelling_uk's expression, compared with canonical()'s
+_USER: Final = 'SELECT user_id, role, password_hash, status FROM users WHERE upper(user_id COLLATE "C") = %s'
+# FOR SHARE waits for a change to the account under way, then sees it (a block, a new password), and holds up no job:
+# the foreign key of E2's insert takes KEY SHARE
+_STILL: Final = "SELECT 1 FROM users WHERE user_id = %s AND status = 'active' AND password_hash = %s FOR SHARE"
 _EXPIRED: Final = "DELETE FROM login_sessions WHERE user_id = %s AND expires_at <= clock_timestamp()"
 _INSERT: Final = ("INSERT INTO login_sessions (token_hash, user_id, expires_at) "
                   "VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))")
@@ -85,13 +100,52 @@ _INSERT: Final = ("INSERT INTO login_sessions (token_hash, user_id, expires_at) 
 _BEYOND: Final = ("DELETE FROM login_sessions WHERE token_hash IN (SELECT token_hash FROM login_sessions "
                   "WHERE user_id = %s AND token_hash <> %s ORDER BY expires_at DESC, token_hash OFFSET %s)")
 _LOGOUT: Final = "DELETE FROM login_sessions WHERE token_hash = %s"
-_CALLER: Final = ("SELECT u.user_id, u.role, clock_timestamp() FROM login_sessions s JOIN users u USING (user_id) "
-                  "WHERE s.token_hash = %s AND s.expires_at > clock_timestamp()")
+_CALLER: Final = ("SELECT u.user_id, u.role, clock_timestamp(), u.name FROM login_sessions s JOIN users u USING (user_id) "
+                  "WHERE s.token_hash = %s AND s.expires_at > clock_timestamp() AND u.status = 'active'")
 
 
 def token_hash(token: str) -> str:
     """The SHA-256 of a token in hex: all that login_sessions keeps of it."""
     return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def canonical(typed: str) -> str:
+    """A user ID as the server counts it (D-376): without the spaces and tabs around it, a to z in capitals. Any other
+    letter stays as it is, and USER_ID then refuses it: Python would turn a few of them into ASCII ones."""
+    cut = typed.strip(" \t\u00a0")
+    return cut.upper() if cut.isascii() else cut
+
+
+def typed_id(user_id: str) -> str:
+    """A typed user ID as canonical() counts it; ApiError 400 for one outside users' pattern."""
+    typed = canonical(user_id)
+    if USER_ID.fullmatch(typed) is None:
+        raise ApiError(400, "must be 3 to 32 letters, digits, dots, dashes or underscores", "user_id")
+    return typed
+
+
+def typed_secret(password: str, field: str = "password") -> bytes:
+    """A typed password's bytes; ApiError 400 on field for one that is not text or that bcrypt does not take."""
+    try:
+        secret = password.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate from JSON
+        raise ApiError(400, "must be text", field) from None
+    if len(secret) > PASSWORD_MAX_BYTES:
+        raise ApiError(400, f"must be at most {PASSWORD_MAX_BYTES} bytes", field)
+    return secret
+
+
+def new_password(password: str, user_id: str) -> bytes:
+    """The bytes of a password that user_id chooses: PASSWORD_MIN characters to PASSWORD_MAX_BYTES bytes, no NUL, not the
+    user ID in any spelling; ApiError 400 on the field password for any other."""
+    secret = typed_secret(password)
+    if len(password) < PASSWORD_MIN:
+        raise ApiError(400, f"must be at least {PASSWORD_MIN} characters", "password")
+    if "\x00" in password:
+        raise ApiError(400, "must not hold a NUL character", "password")
+    if canonical(password) == canonical(user_id):
+        raise ApiError(400, "must not be your user ID", "password")
+    return secret
 
 
 # --- the throttle ---------------------------------------------------------------------------------------------------
@@ -147,7 +201,8 @@ def address_key(address: str) -> str:
 
 class Throttle:
     """Section 19's login limits as D-226 sets them, in memory, behind one lock; time from clock.monotonic(). Every
-    address is first turned into its key (address_key())."""
+    address is first turned into its key (address_key()), and every user ID into the one it counts as (canonical()):
+    each spelling of a USN would be five fresh guesses."""
 
     def __init__(self, clock: Clock, keys_max: int = KEYS_MAX) -> None:
         self._clock = clock
@@ -159,14 +214,14 @@ class Throttle:
     def refusal(self, user_id: str, address: str) -> float | None:
         """The seconds a login of user_id from address must wait, None when it may run now. Counts nothing: the cheap
         check before a bcrypt slot is taken."""
-        address = address_key(address)
+        user_id, address = canonical(user_id), address_key(address)
         with self._lock:
             return self._wait(user_id, address, self._clock.monotonic())
 
     def admit(self, user_id: str, address: str) -> Attempt | float:
         """As refusal(), but a login that may run is counted as in progress until finish(): the check that decides,
         made once a bcrypt slot is held."""
-        address = address_key(address)
+        user_id, address = canonical(user_id), address_key(address)
         with self._lock:
             now = self._clock.monotonic()
             wait = self._wait(user_id, address, now)
@@ -288,24 +343,56 @@ class Login:
     user_id: str
 
 
+@dataclass
+class Trial:
+    """One counted attempt (Auth.trial()): outcome is what its caller found, True, False or None for no verdict; finished
+    is what the throttle made of it, once the attempt ended."""
+    outcome: bool | None = None
+    finished: Finished = field(default_factory=Finished)
+
+
+class _Stored(NamedTuple):
+    """An account as the login reads it: its ID as it is stored, and no hash while nobody has set a password."""
+    user_id: str
+    role: str
+    password_hash: str | None
+    status: str
+
+
+class Confirmed(NamedTuple):
+    """An account whose password was just given, and the hash it was checked against."""
+    user_id: str
+    role: str
+    password_hash: str
+    status: str
+
+
+def _hashed(secret: bytes) -> bytes:
+    return bcrypt.hashpw(secret, bcrypt.gensalt(BCRYPT_COST))
+
+
 class Auth:
-    """E4's logins for one process: the throttle and the bcrypt slots. check and dummy_hash are bcrypt's and a hash
-    at BCRYPT_COST unless a test passes others; the dummy is what an unknown user's password is checked against."""
+    """E4's logins for one process: the throttle and the bcrypt slots, which new passwords share. check, make and
+    dummy_hash are bcrypt's and a hash at BCRYPT_COST unless a test passes others; the dummy is what the password for an
+    unknown user, and for an account without one, is checked against."""
 
     def __init__(self, config: Config, clock: Clock, *, dummy_hash: bytes | None = None,
-                 check: Callable[[bytes, bytes], bool] = bcrypt.checkpw, checks_at_once: int = CHECKS_AT_ONCE,
-                 slot_wait_s: float = SLOT_WAIT_S, waiters_max: int = WAITERS_MAX) -> None:
-        self._ttl_s = config.token_ttl_s
+                 check: Callable[[bytes, bytes], bool] = bcrypt.checkpw, make: Callable[[bytes], bytes] = _hashed,
+                 checks_at_once: int = CHECKS_AT_ONCE, slot_wait_s: float = SLOT_WAIT_S,
+                 waiters_max: int = WAITERS_MAX) -> None:
+        self.ttl_s = config.token_ttl_s
         self.throttle = Throttle(clock)
+        # Personal and setup codes: a wrong one costs no hash, so it must not push the login's keys out (D-379)
+        self.codes = Throttle(clock)
         self._check = check
+        self._make = make
         self._slots = threading.BoundedSemaphore(checks_at_once)
         self._slot_wait_s = slot_wait_s
         self._waiters_max = waiters_max
         self._waiting_lock = threading.Lock()
         self.waiting = 0   # logins waiting for a slot now, for tests
         self.waited = 0    # logins that ever waited for a slot, for tests
-        self._dummy = (dummy_hash if dummy_hash is not None
-                       else bcrypt.hashpw(secrets.token_urlsafe(16).encode(), bcrypt.gensalt(BCRYPT_COST)))
+        self._dummy = dummy_hash if dummy_hash is not None else _hashed(secrets.token_urlsafe(16).encode())
 
     def _slot(self) -> bool:
         """A bcrypt slot: a free one at once, else a wait of at most the slot wait; False at once when WAITERS_MAX
@@ -323,55 +410,85 @@ class Auth:
             with self._waiting_lock:
                 self.waiting -= 1
 
-    def login(self, user_id: str, password: str, address: str) -> Login:
-        """A new login session for user_id, checked from address. ApiError: 400 for a user_id outside the users
-        pattern or a password that is not text or is over PASSWORD_MAX_BYTES; 429 with retry_after_s while the
-        throttle refuses, or when no bcrypt slot frees within the wait; 401 for a wrong password and for an unknown
-        user alike, each after one bcrypt check. A database error is raised as it is, and counts no failure."""
-        if not USER_ID.fullmatch(user_id):
-            raise ApiError(400, "must be 3 to 32 letters, digits, dots, dashes or underscores", "user_id")
-        try:
-            secret = password.encode("utf-8")
-        except UnicodeEncodeError:  # a lone surrogate from JSON
-            raise ApiError(400, "must be text", "password") from None
-        if len(secret) > PASSWORD_MAX_BYTES:
-            raise ApiError(400, f"must be at most {PASSWORD_MAX_BYTES} bytes", "password")
-        wait = self.throttle.refusal(user_id, address)
-        if wait is not None:
-            raise _throttled(address, wait)
+    @contextmanager
+    def _place(self, address: str) -> Iterator[None]:
+        """One of the bcrypt slots while the block runs; ApiError 429 with Retry-After when none frees in time."""
         if not self._slot():
             log.debug("login_busy", engine="E4", address=address)  # debug: a flood must not become a log flood
             raise ApiError(429, BUSY, retry_after_s=BUSY_RETRY_AFTER_S)
-        found: tuple[str, str] | None = None
-        outcome: bool | None = None
-        finished = Finished()
         try:
-            admitted = self.throttle.admit(user_id, address)
-            if not isinstance(admitted, Attempt):
-                raise _throttled(address, admitted)
-            try:
-                found = _read_user(user_id)
-                matched = self._check(secret, found[1].encode() if found is not None else self._dummy)
-                outcome = matched and found is not None
-            finally:
-                finished = self.throttle.finish(admitted, outcome)
+            yield
         finally:
             self._slots.release()
-        if finished.alert is not None:
-            _alert_failures(address_key(address), finished.alert)
-        if not outcome or found is None:
-            if found is None:
-                log.info("login_failed", engine="E4", known=False, address=address)
-            else:
-                log.info("login_failed", engine="E4", known=True, user_id=user_id, address=address)
-                if finished.delay_s is not None:  # a known account only: a typed password must not be logged
-                    log.warning("login_delayed", engine="E4", user_id=user_id, address=address,
-                                delay_s=finished.delay_s)
+
+    def hash(self, secret: bytes, address: str) -> str:
+        """The hash of a new password (new_password()'s bytes), made in one of the login's places."""
+        with self._place(address):
+            return self._make(secret).decode("ascii")
+
+    @contextmanager
+    def trial(self, throttle: Throttle, user_id: str, address: str) -> Iterator[Trial]:
+        """One attempt to get into user_id's account from address, which throttle counts by the outcome that the block
+        sets; ApiError 429 with Retry-After while it refuses. report() then tells of a failure, outside every slot."""
+        admitted = throttle.admit(user_id, address)
+        if not isinstance(admitted, Attempt):
+            raise _throttled(address, admitted)
+        seen = Trial()
+        try:
+            yield seen
+        finally:
+            seen.finished = throttle.finish(admitted, seen.outcome)
+
+    @staticmethod
+    def report(seen: Trial, stored_id: str | None, address: str, event: str = "login_failed") -> None:
+        """A failed attempt's log lines and its alert. stored_id names a known account only: a password typed into the
+        user_id box must not reach the log. A wrong personal code for nobody's ID is DEBUG: it costs neither a login nor a
+        hash, and a new ID each time would turn server.log over. A wrong setup code stays a line: somebody tried to claim
+        the server."""
+        if seen.finished.alert is not None:
+            _alert_failures(address_key(address), seen.finished.alert)
+        if stored_id is None:
+            (log.debug if event == "code_failed" else log.info)(event, engine="E4", known=False, address=address)
+            return
+        log.info(event, engine="E4", known=True, user_id=stored_id, address=address)
+        if seen.finished.delay_s is not None:
+            log.warning("login_delayed", engine="E4", user_id=stored_id, address=address,
+                        delay_s=seen.finished.delay_s)
+
+    def confirm(self, typed: str, secret: bytes, address: str) -> Confirmed | None:
+        """The account of a typed_id() whose password secret is, in any state; None after a failure, which is counted and
+        logged. ApiError 429 while the throttle refuses, or when no slot frees. One bcrypt check in every case."""
+        wait = self.throttle.refusal(typed, address)
+        if wait is not None:
+            raise _throttled(address, wait)
+        with self._place(address), self.trial(self.throttle, typed, address) as seen:
+            found = _read_user(typed)
+            hashed = None if found is None else found.password_hash
+            matched = self._check(secret, self._dummy if hashed is None else hashed.encode())
+            seen.outcome = matched and hashed is not None
+        if seen.outcome and found is not None and hashed is not None:
+            return Confirmed(found.user_id, found.role, hashed, found.status)
+        self.report(seen, None if found is None else found.user_id, address)
+        return None
+
+    def login(self, user_id: str, password: str, address: str) -> Login:
+        """A new login session for user_id, checked from address. ApiError: 400 for a user_id outside the users
+        pattern or a password that is not text or is over PASSWORD_MAX_BYTES; 429 with retry_after_s while the
+        throttle refuses, or when no bcrypt slot frees within the wait; 401 for a wrong password, for an unknown
+        user and for an account without a password alike, each after one bcrypt check; 403 for the right password of an
+        account that waits or is blocked. A database error is raised as it is, and counts no failure."""
+        found = self.confirm(typed_id(user_id), typed_secret(password), address)
+        if found is None:
             raise ApiError(401, LOGIN_FAILED)
+        if found.status != ACTIVE:
+            log.info("login_refused", engine="E4", user_id=found.user_id, status=found.status, address=address)
+            raise ApiError(403, WAITING if found.status == "waiting" else BLOCKED)
         token = secrets.token_urlsafe(TOKEN_BYTES)
-        retrying(partial(_start_session, token_hash(token), user_id, self._ttl_s))
-        log.info("login", engine="E4", user_id=user_id, address=address, role=found[0])
-        return Login(token, found[0], user_id)
+        if not retrying(partial(_open_session, token_hash(token), found.user_id, self.ttl_s, found.password_hash)):
+            log.info("login_overtaken", engine="E4", user_id=found.user_id, address=address)
+            raise ApiError(401, LOGIN_FAILED)  # blocked, or given a new password, since the check
+        log.info("login", engine="E4", user_id=found.user_id, address=address, role=found.role)
+        return Login(token, found.role, found.user_id)
 
 
 def _throttled(address: str, wait: float) -> ApiError:
@@ -389,19 +506,28 @@ def _alert_failures(address: str, failures: int) -> None:
         log.exception("alert_failed", engine="E4", kind="login_failures", address=address)
 
 
-def _read_user(user_id: str) -> tuple[str, str] | None:
+def _read_user(typed: str) -> _Stored | None:
+    """The account of a user ID as canonical() gives it, whatever its stored spelling."""
     with tx("E4") as t:
-        row = t.execute(_USER, (user_id,)).fetchone()
-    return None if row is None else (row[0], row[1])
+        row = t.execute(_USER, (typed,)).fetchone()
+    return None if row is None else _Stored(*row)
 
 
-def _start_session(hashed: str, user_id: str, ttl_s: float) -> None:
-    """The user's expired sessions deleted, the new one written, and the others beyond SESSIONS_MAX - 1 dropped, the
-    earliest to expire first, in one transaction: the new session always stays."""
+def start_session(t: Tx, hashed: str, user_id: str, ttl_s: float, password_hash: str) -> bool:
+    """In t: the user's expired sessions deleted, the new one written, and the others beyond SESSIONS_MAX - 1 dropped, the
+    earliest to expire first: the new session always stays. False, and nothing written, unless the account is still
+    active with password_hash. user_id is the stored one."""
+    if t.execute(_STILL, (user_id, password_hash)).fetchone() is None:
+        return False
+    t.execute(_EXPIRED, (user_id,))
+    t.execute(_INSERT, (hashed, user_id, ttl_s))
+    t.execute(_BEYOND, (user_id, hashed, SESSIONS_MAX - 1))
+    return True
+
+
+def _open_session(hashed: str, user_id: str, ttl_s: float, password_hash: str) -> bool:
     with tx("E4") as t:
-        t.execute(_EXPIRED, (user_id,))
-        t.execute(_INSERT, (hashed, user_id, ttl_s))
-        t.execute(_BEYOND, (user_id, hashed, SESSIONS_MAX - 1))
+        return start_session(t, hashed, user_id, ttl_s, password_hash)
 
 
 def end_session(hashed: str) -> None:
@@ -425,6 +551,7 @@ ROLES: Final = frozenset({"student", "faculty", "administrator"})
 PUBLIC: Final = frozenset({"public"})
 ANYONE: Final = ROLES
 STAFF: Final = frozenset({"faculty", "administrator"})
+TEACHERS: Final = frozenset({"faculty"})
 ADMINISTRATORS: Final = frozenset({"administrator"})
 
 
@@ -440,12 +567,13 @@ class Scope:
 @dataclass(frozen=True)
 class Caller:
     """Who calls: the user (None on a public route), the TCP peer's address, the token's hash, the database's
-    clock_timestamp() of the token's check, and the scope."""
+    clock_timestamp() of the token's check, the scope, and the user's name when they have one."""
     user: User | None
     address: str
     token_hash: str | None = None
     now: datetime | None = None
     scope: Scope = field(default_factory=Scope)
+    name: str | None = None
 
 
 def check_class(route_class: RouteClass, scope: Scope) -> None:
@@ -474,7 +602,8 @@ class Access:
     def load(self, hashed: str | None, address: str) -> Caller:
         """The caller of a token's hash, connected from address: one indexed query, the same for a route's header and
         for the hub's auth message and its re-check every 60 s (section 19). ApiError 401 for a missing, unknown or
-        expired token, 403 for a role or a class this access refuses. A PUBLIC access has no caller to load."""
+        expired token and for one whose account is no longer active, 403 for a role or a class this access refuses. A
+        PUBLIC access has no caller to load."""
         if self.roles == PUBLIC:
             raise ValueError("Access.load(): a PUBLIC access loads no caller")
         row = None if hashed is None else _read_caller(hashed)
@@ -485,7 +614,7 @@ class Access:
             raise ApiError(403, ROLE_REFUSED)
         scope = Scope()  # E4-8 reads the open sitting with the token
         check_class(self.route_class, scope)
-        return Caller(user, address, hashed, row[2], scope)
+        return Caller(user, address, hashed, row[2], scope, row[3])
 
 
 def access(route_class: RouteClass, roles: frozenset[str]) -> Any:
@@ -527,10 +656,10 @@ def _bearer(header: str | None) -> str | None:
     return token_hash(token)
 
 
-def _read_caller(hashed: str) -> tuple[str, str, datetime] | None:
+def _read_caller(hashed: str) -> tuple[str, str, datetime, str | None] | None:
     with tx("E4") as t:
         row = t.execute(_CALLER, (hashed,)).fetchone()
-    return None if row is None else (row[0], row[1], row[2])
+    return None if row is None else (row[0], row[1], row[2], row[3])
 
 
 # --- routes: login, logout, me --------------------------------------------------------------------------------------
@@ -549,11 +678,15 @@ def auth_of(request: Request) -> Auth:
     return cast(Auth, request.app.state.auth)
 
 
+def logged_in(done: Login) -> dict[str, str]:
+    """The body that every route answers which logs somebody in."""
+    return {"token": done.token, "role": done.role, "user_id": done.user_id}
+
+
 @router.post("/auth/login")
 def login(body: LoginBody, request: Request,
           caller: Annotated[Caller, access(RouteClass.ALWAYS, PUBLIC)]) -> dict[str, str]:
-    done = auth_of(request).login(body.user_id, body.password, caller.address)
-    return {"token": done.token, "role": done.role, "user_id": done.user_id}
+    return logged_in(auth_of(request).login(body.user_id, body.password, caller.address))
 
 
 def signed_in(caller: Caller) -> User:
@@ -576,5 +709,5 @@ def logout(request: Request, caller: Annotated[Caller, access(RouteClass.ALWAYS,
 @router.get("/me")
 def me(caller: Annotated[Caller, access(RouteClass.ALWAYS, ANYONE)]) -> dict[str, object]:
     user = signed_in(caller)
-    return {"user_id": user.user_id, "role": user.role, "sitting": None,
+    return {"user_id": user.user_id, "name": caller.name, "role": user.role, "sitting": None,
             "server_now": None if caller.now is None else caller.now.isoformat()}

@@ -72,7 +72,15 @@ a { color: var(--use); text-underline-offset: 0.2em; }
 .site nav a:hover { border-bottom-color: var(--line); }
 .site nav a[aria-current="page"] { border-bottom-color: var(--use); }
 .who { display: flex; flex-wrap: wrap; gap: 0 0.5rem; align-items: baseline; margin: 0 0 0 auto; }
-.who-user { font-weight: 600; overflow-wrap: anywhere; }
+.who-user {                               /* a name of 100 characters is cut; the account's page has it whole */
+  max-width: 16rem;
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.who-user[aria-current="page"] { text-decoration-color: var(--use); text-decoration-thickness: 4px; }
 .who-role { color: var(--ink-2); }
 
 /* The one status line: live, reconnecting, waiting for you, the page's messages */
@@ -117,6 +125,10 @@ input[type="text"], input[type="password"], input[type="date"], textarea, select
 }
 [aria-invalid="true"] { border-color: var(--bad); }
 .field-error { min-height: 1.5em; margin: 0.3rem 0 0; color: var(--bad); }
+.tight .field-error:empty, .ask .field-error:empty { min-height: 0; margin: 0; }  /* several fields: the button in sight */
+.hint { margin: 0 0 0.35rem; color: var(--ink-2); }
+.beside { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.words { max-width: 40rem; }              /* a line that is read, not scanned */
 
 button {
   padding: 0.55rem 1.3rem;
@@ -280,6 +292,9 @@ table { width: 100%; border-collapse: collapse; }
 th, td { padding: 0.45rem 1rem 0.45rem 0; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
 th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink); }
 .num { text-align: right; }
+.student { min-width: 10.5rem; white-space: normal; overflow-wrap: anywhere; }
+/* A name beside a USN: all of it on the next line when it does not fit, and wrapped only when wider than its column */
+.whole { display: inline-block; max-width: 100%; }
 
 /* The console: the monitor with its alerts first, its running jobs in full beside the workers, and under them the queue,
    so that its growth moves only the events, of which there are at most 50 (one column in the same order under 960 px) */
@@ -402,9 +417,70 @@ th { color: var(--ink-2); font-weight: 600; border-bottom: 2px solid var(--ink);
   .history .reason { grid-column: 2 / -1; min-width: 0; color: var(--ink-2); }
 }
 
+/* Accounts and classes (C-6): people in tables that become a block each on a narrow window, and the class page's panel for
+   the projector: the class code across its whole width, over the bar that fills as students sign up. */
+.part { margin-top: 2rem; padding-top: 1.25rem; border-top: 3px solid var(--ink); }
+.part h2 { margin-bottom: 0.4em; }
+.title-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.5rem 1.5rem; margin-bottom: 0.75rem; }
+.title-row h1, .title-row h2, .title-row .actions { margin: 0; }
+.title-row h1 { min-width: 0; overflow-wrap: anywhere; }
+.small { padding: 0.15rem 0.7rem; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+
+.signup { container-type: inline-size; margin: 1.25rem 0 0; padding: 1rem 1.25rem 1.25rem; border: 3px solid var(--ink); }
+.signup > :last-child { margin-bottom: 0; }
+.signup .meter { margin-bottom: 1.25rem; }
+.signup .meter-name, .signup .meter-figure { font-size: var(--step-1); }
+.signup-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 1.5rem; }
+.signup-ends { margin: 0 0 0.4rem; font-size: var(--step-1); }
+.class-code { display: flex; gap: 3cqi; margin: 0 0 1rem; font-size: 12cqi; font-weight: 600; line-height: 1.25; }
+.code-group { display: grid; flex: 1; grid-template-columns: repeat(4, 1fr); border: 3px solid var(--ink); text-align: center; }
+.code-group span + span { border-left: 1px solid var(--line); }
+
+.roll td { vertical-align: top; }
+.roll .name { width: 100%; min-width: 9rem; white-space: normal; overflow-wrap: anywhere; }
+.people .id { font-weight: 600; }
+.people .acts { width: 1%; padding-right: 0; }
+.people .state-note { max-width: 15rem; white-space: normal; }
+.account-waiting, .waits { color: var(--wait); font-weight: 600; }
+.account-blocked { color: var(--bad); font-weight: 600; }
+.account-new { color: var(--ink-2); }
+@media (min-width: 1100px) { .people .row-actions { flex-wrap: nowrap; } }
+@media (max-width: 1099.98px) {
+  .roll table, .roll tbody { display: block; }
+  .roll thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .roll tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: 0.15rem 1rem; padding: 0.75rem 0; border-bottom: 1px solid var(--ink-2); }
+  .roll tr:first-child { border-top: 2px solid var(--ink); }
+  .roll td { width: auto; min-width: 0; padding: 0; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .roll td::before { content: attr(data-label); margin-right: 0.5em; color: var(--ink-2); font-weight: 400; }
+  .roll td:first-child, .roll .name { grid-column: 1 / -1; width: auto; }
+  .roll td:first-child::before, .roll .name::before, .roll .acts::before { content: none; }
+  .roll td:first-child { font-weight: 600; }
+  .roll .acts { grid-column: 1 / -1; width: auto; margin-top: 0.4rem; }
+}
+
+.plain-list { margin: 0 0 0.75em; padding: 0; list-style: none; }
+
+/* A question before what ends something, and the one place that shows a personal code: small, never for the back row */
+.ask { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); padding: 1.25rem; border: 3px solid var(--ink); color: var(--ink); overflow: auto; }
+.ask::backdrop { background: rgb(23 32 42 / 0.55); }
+.ask h2 { overflow-wrap: anywhere; }
+.ask .field { max-width: none; }
+.ask input[type="file"] { width: 100%; padding: 0.5rem 0; font: inherit; }
+.ask ::file-selector-button { margin-right: 0.75rem; padding: 0.35rem 0.9rem; border: 2px solid var(--ink-2); border-radius: 3px; background: var(--paper); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+.ask .actions { margin: 0.5rem 0 0; }
+.code-box { max-width: 44rem; margin: 1.25rem 0; padding: 1rem 1.25rem 1.25rem; border: 3px solid var(--use); }
+.code-box h2 { overflow-wrap: anywhere; }
+.personal-code { font-size: var(--step-2); font-weight: 600; letter-spacing: 0.04em; }
+.list-said { max-width: 44rem; margin: 0 0 1.25rem; padding: 0.75rem 1rem; border-left: 6px solid var(--use); background: var(--wash); }
+.list-said > :last-child { margin-bottom: 0; }
+.list-said ul { max-height: 14rem; margin: 0 0 0.75em; padding-left: 1.25rem; overflow: auto; }
+.list-said li { overflow-wrap: anywhere; }
+
 @media (max-width: 480px) {
   :root { --gap: 1rem; }
-  .who { margin-left: 0; }
+  .who { margin-left: 0; min-width: 0; }
   .run { width: 100%; }
   .bar { height: 2.5rem; }
+  .actions { column-gap: 0.75rem; }
 }

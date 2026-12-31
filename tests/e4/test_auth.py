@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
@@ -16,11 +18,11 @@ from fastapi.testclient import TestClient
 from app.common.errors import ApiError
 from app.e4_monitoring import auth as auth_module
 from app.e4_monitoring.api import install
-from app.e4_monitoring.auth import (ANYONE, BCRYPT_COST, LAB_IN_PROGRESS, LOGIN_FAILED, LOGIN_REQUIRED, PUBLIC,
+from app.e4_monitoring.auth import (ANYONE, BCRYPT_COST, BUSY, LAB_IN_PROGRESS, LOGIN_FAILED, LOGIN_REQUIRED, PUBLIC,
                                     ROLE_REFUSED, SESSIONS_MAX, STAFF, Access, Auth, Caller, RouteClass, Scope,
-                                    access, check_class)
-from tests.e4.support import CHEAP_COST, Checks, bearer, drive, make_account
-from tests.helpers import TempDb
+                                    access, check_class, new_password)
+from tests.e4.support import CHEAP_COST, CHEAP_DUMMY, Checks, Hashes, bearer, drive, make_account, make_person
+from tests.helpers import TempDb, wait_until_waiting
 
 SESSIONS = "SELECT token_hash, user_id, expires_at FROM login_sessions WHERE user_id = %s ORDER BY expires_at"
 
@@ -276,3 +278,129 @@ def test_a_database_error_during_login_is_a_500_and_counts_no_failure(client, au
     assert all("secret" not in r.text for r in replies)
     assert auth.throttle.refusal(user_id, "10.0.0.1") is None
     assert client.post("/api/auth/login", json={"user_id": user_id, "password": password}).status_code == 200
+
+
+# --- E4-10: accounts in four states, and passwords people choose ----------------------------------------------------
+
+RIGHT = "a long password"
+STATES = {"waiting": auth_module.WAITING, "blocked": auth_module.BLOCKED}
+
+
+def _try(client: TestClient, user_id: str, password: str) -> tuple[int, dict[str, object], dict[str, str]]:
+    reply = client.post("/api/auth/login", json={"user_id": user_id, "password": password})
+    return reply.status_code, reply.json(), {k: v for k, v in reply.headers.items() if k != "date"}
+
+
+@pytest.mark.parametrize("status", STATES)
+def test_the_right_password_of_an_account_that_may_not_log_in_is_told_why(client, db, status):
+    """Catches a login that works while an account waits or is blocked, one that says only "login failed" to its owner,
+    and one that tells a stranger with a wrong password that the account exists."""
+    user_id = make_person("01FE24BCS034", status=status, password=RIGHT)
+    assert _try(client, user_id, RIGHT)[:2] == (403, {"error": STATES[status]})
+    assert _try(client, user_id, "wrong")[:2] == (401, {"error": LOGIN_FAILED})
+    with _owner(db) as conn:
+        assert conn.execute(SESSIONS, (user_id,)).fetchall() == []
+
+
+def test_an_account_without_a_password_answers_as_an_unknown_user_does(client, checks: Checks, db):
+    """R5: catches a 500 or another text for a USN that a class list named and nobody opened yet, and an answer without a
+    bcrypt check, whose timing would say which USNs are free to take."""
+    make_person("01FE24BCS034", status="new")
+    make_person("01FE24BCS035", status="blocked")
+    answers = [_try(client, user_id, RIGHT) for user_id in ("01FE24BCS034", "01FE24BCS035", "01FE24BCS099")]
+    assert answers[0] == answers[1] == answers[2]
+    assert answers[0][:2] == (401, {"error": LOGIN_FAILED})
+    assert checks.against == [CHEAP_DUMMY] * 3
+
+
+def test_even_the_dummys_own_password_opens_no_account(client, db):
+    """Catches a login that takes the dummy's check for the account's own."""
+    make_person("01FE24BCS034", status="new")
+    assert _try(client, "01FE24BCS034", "the dummy matches no password")[0] == 401
+
+
+@pytest.mark.parametrize("status", ["waiting", "blocked", "new"])
+def test_a_token_ends_with_its_account(client, db, status):
+    """Catches a block that a login session already open outlives, should its row ever be left behind: the state is read
+    with the token, and the hub reads the same every 60 s."""
+    user_id, password = make_account()
+    token = _login(client, user_id, password)
+    with _owner(db) as conn:
+        conn.execute("UPDATE users SET status = %s, password_hash = CASE WHEN %s <> 'new' THEN password_hash END "
+                     "WHERE user_id = %s", (status, status, user_id))
+    reply = client.get("/api/me", headers=bearer(token))
+    assert (reply.status_code, reply.json()) == (401, {"error": LOGIN_REQUIRED})
+
+
+@pytest.mark.parametrize("name", ["Asha Rao", None])
+def test_me_gives_the_name_an_account_has(client, db, name):
+    user_id = make_person("01FE24BCS034", name=name, password=RIGHT)
+    me = client.get("/api/me", headers=bearer(_login(client, user_id, RIGHT))).json()
+    assert me["name"] == name
+
+
+@pytest.mark.parametrize("change", ["UPDATE users SET status = 'blocked' WHERE user_id = %s",
+                                    "UPDATE users SET password_hash = '$2b$12$' || repeat('.', 53) WHERE user_id = %s"],
+                         ids=["blocked", "a new password"])
+def test_a_login_waits_for_a_change_to_its_account_and_then_fails(client, db, change):
+    """Catches a login that checked the password just before the account was blocked, or its password replaced, and writes
+    its session just after: the block would have ended every login but this one. The session's transaction reads the
+    account's row FOR SHARE, so it waits for the change and sees it."""
+    user_id, password = make_account()
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(db.owner_url) as staff:
+        staff.execute(change, (user_id,))
+        staff.execute("DELETE FROM login_sessions WHERE user_id = %s", (user_id,))
+        login = pool.submit(_try, client, user_id, password)
+        wait_until_waiting(db, 1, [login])
+        assert not login.done(), "the login did not wait for the account's row"
+        staff.commit()
+        assert login.result(timeout=30)[:2] == (401, {"error": LOGIN_FAILED})
+        assert staff.execute(SESSIONS, (user_id,)).fetchall() == []
+
+
+@pytest.mark.parametrize(("password", "error"), [
+    ("1234567", "must be at least 8 characters"), ("", "must be at least 8 characters"),
+    ("a" * 73, "must be at most 72 bytes"), ("€" * 25, "must be at most 72 bytes"),
+    ("eight\x00characters", "must not hold a NUL character"), ("\ud800" * 8, "must be text"),
+    ("01FE24BCS034", "must not be your user ID"), (" 01fe24bcs034 ", "must not be your user ID"),
+])
+def test_a_password_that_a_person_may_not_choose(password, error):
+    with pytest.raises(ApiError) as refused:
+        new_password(password, "01FE24BCS034")
+    assert (refused.value.status, refused.value.field, refused.value.error) == (400, "password", error)
+
+
+@pytest.mark.parametrize("password", ["12345678", "a" * 72, "ಕನ್ನಡ ಪದ", "€" * 24, "01FE24BCS034x"])
+def test_a_password_that_a_person_may_choose(password):
+    assert new_password(password, "01FE24BCS034") == password.encode()
+
+
+def test_a_new_password_is_hashed_at_the_users_cost_and_logs_in(config, clock, monkeypatch):
+    """Catches cheap hashes: a stolen table would be quick to break."""
+    rounds: list[int] = []
+    real = bcrypt.gensalt
+
+    def recording(rounds_: int = 12, prefix: bytes = b"2b") -> bytes:
+        rounds.append(rounds_)
+        return real(CHEAP_COST, prefix)
+
+    monkeypatch.setattr(auth_module.bcrypt, "gensalt", recording)
+    auth = Auth(config, clock, dummy_hash=CHEAP_DUMMY)
+    hashed = auth.hash(b"a long password", "10.0.0.1")
+    assert bcrypt.checkpw(b"a long password", hashed.encode()) and rounds == [BCRYPT_COST]
+
+
+def test_new_passwords_share_the_logins_places(config, clock, hashes: Hashes):
+    """Catches a hash outside the four places: 300 students signing up would take every request thread and every core."""
+    auth = Auth(config, clock, dummy_hash=CHEAP_DUMMY, make=hashes.make, checks_at_once=1, slot_wait_s=0.05,
+                waiters_max=1)
+    hashes.gate = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(auth.hash, b"a long password", "10.0.0.1")
+        assert hashes.started.wait(10)
+        with pytest.raises(ApiError) as busy:
+            auth.hash(b"another password", "10.0.0.1")
+        assert (busy.value.status, busy.value.error, busy.value.retry_after_s) == (429, BUSY, 1)
+        hashes.gate.set()
+        assert first.result(timeout=10).startswith("$2b$")
+    assert auth.hash(b"a third password", "10.0.0.1").startswith("$2b$")  # the place was given back

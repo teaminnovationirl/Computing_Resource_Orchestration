@@ -143,6 +143,17 @@ test(`the queue is shown in the server's order, never re-sorted; a hidden user i
   assert.deepEqual(rows[0].children.map((cell) => cell.textContent).slice(3), ['1', '13 s', '1,000', '512']);
 });
 
+test('names stand beside the USNs in the queue and the running jobs; a hidden user has none, a missing name is no "null"', async () => {
+  const env = await monitor('administrator', { routes: { 'GET /api/jobs': [200, [{ ...SUMMARY(12, 'running'), name: 'Asha Rao' },
+    { ...SUMMARY(11, 'running'), name: null }]], 'GET /api/queue': [200, [{ ...QUEUE[0], name: 'Ravi Nair' }, { ...QUEUE[1], name: null },
+    { ...QUEUE[2], name: null }]] } });
+  const column = (id, n) => tagged(byId(id), 'tr').map((row) => row.children[n].textContent);
+  assert.deepEqual(column('queue-rows', 2), ['01FE24BCS903 Ravi Nair', 'another user', '01FE24BCS905']);
+  assert.deepEqual(column('running-rows', 1), ['01FE24BCS904 Asha Rao', '01FE24BCS904']);
+  assert.deepEqual(['queue-rows', 'running-rows'].map((id) => tagged(byId(id), 'span').filter((one) => one.className === 'whole').map((one) => one.textContent)), [['Ravi Nair'], ['Asha Rao']]);
+  assert.equal(env.document.body.textContent.includes('null'), false);
+});
+
 test('staff read every job and the admission status; a student reads their own and no status', async () => {
   const student = await monitor('student');
   assert.deepEqual(student.server.sent('GET /api/jobs').map((sent) => sent.query.owner), ['me', 'me']);

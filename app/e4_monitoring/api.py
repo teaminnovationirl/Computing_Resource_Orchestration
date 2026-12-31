@@ -1,7 +1,7 @@
 """The REST API (plan 10.2, PRODUCT_SPEC sections 17 and 19; slices E4-2 and E4-3).
 
 install(app, config, clock) puts E4's routes under /api, behind an edge middleware that adds section 19's headers to
-every answer and caps every request body (JSON_BODY_MAX, POST /api/jobs the largest upload), with the error map: an
+every answer and caps every request body (JSON_BODY_MAX, POST /api/jobs the largest upload, a class list its own), with the error map: an
 ApiError answers {error, field, job_id} (the last two when set) with its status, Retry-After for its retry_after_s and
 WWW-Authenticate for a 401; every validation error answers 400 {field, error} instead of FastAPI's 422; Starlette's
 own refusals answer a fixed text with their headers; NotFound answers 404 and IllegalTransition 409; anything else
@@ -37,12 +37,18 @@ from app.common.ports import engines
 from app.common.types import QueueEntry, RunInput, SubmitRequest, User
 from app.config import Config
 from app.e4_monitoring import joblog, schemas
+from app.e4_monitoring.accounts import router as accounts_router
 from app.e4_monitoring.auth import ADMINISTRATORS, ANYONE, STAFF, Auth, Caller, RouteClass, access, signed_in
 from app.e4_monitoring.auth import router as auth_router
+from app.e4_monitoring.classes import is_class_list
+from app.e4_monitoring.classes import router as classes_router
+from app.e4_monitoring.classlist import LIST_MAX_BYTES
 from app.e4_monitoring.hub import Hub
 from app.e4_monitoring.hub import router as hub_router
 from app.e4_monitoring.joblog import MAX_ID, JobFilter, JobPage, read_jobs
 from app.e4_monitoring.schemas import ENDED
+from app.e4_monitoring.setup import Setup
+from app.e4_monitoring.setup import router as setup_router
 from app.e4_monitoring.uploads import (BODY_OVERHEAD, DISK_FULL, TOO_LARGE, UPLOAD_S, Caps, MlSlots, Places, RateLimit,
                                        Spool, disk_error, is_upload, length_of, read_upload)
 
@@ -76,7 +82,7 @@ _SECURITY_RAW: Final = [(name.encode(), value.encode()) for name, value in SECUR
 _SECURITY_NAMES: Final = frozenset(name.encode() for name, _ in SECURITY_HEADERS)
 _NO_STORE_RAW: Final = (NO_STORE[0].encode(), NO_STORE[1].encode())
 _CLOSE_RAW: Final = (b"connection", b"close")
-JSON_BODY_MAX: Final = 4096          # every body but POST /api/jobs's (proposal)
+JSON_BODY_MAX: Final = 4096          # every body but POST /api/jobs's and a class list's (proposal)
 JOBS_PAGE: Final = 50
 ML: Final = "python_ml"
 CODE_RUN: Final = "code_run"
@@ -117,9 +123,11 @@ _BINARY: Final = getattr(os, "O_BINARY", 0)
 _REPARSE: Final = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 _IS_BANK: Final = "SELECT visibility = 'bank' FROM problems WHERE problem_id = %s"
-_JOB: Final = ("SELECT j.job_id, j.user_id, j.type_code, j.language, j.problem_id, p.title, j.lab_session_id, "
+_JOB: Final = ("SELECT j.job_id, j.user_id, u.name, j.type_code, j.language, j.problem_id, p.title, j.lab_session_id, "
                "j.cpu_millicores, j.ram_mib, j.vram_mib, j.time_limit_s, j.need_class, j.state, j.retry_count, "
-               "j.submitted_at FROM jobs j LEFT JOIN problems p ON p.problem_id = j.problem_id WHERE j.job_id = %s")
+               "j.submitted_at FROM jobs j LEFT JOIN users u ON u.user_id = j.user_id "
+               "LEFT JOIN problems p ON p.problem_id = j.problem_id WHERE j.job_id = %s")
+_NAMES: Final = "SELECT user_id, name FROM users WHERE user_id = ANY(%s)"
 _HISTORY: Final = ("SELECT from_state, to_state, actor, reason, at FROM job_state_history WHERE job_id = %s "
                    "ORDER BY event_id")
 _ATTEMPTS: Final = ("SELECT attempt_id, attempt_no, started_at, ended_at, end_reason, verdict, peak_ram_mib "
@@ -148,18 +156,21 @@ WORKERS: Final = (
 
 # --- state, install ------------------------------------------------------------------------------------------------
 
+Waiting = tuple[QueueEntry, str | None]  # a queued job and its student's name
+
+
 class QueueView:
-    """E2's queue_view(), read at most once every QUEUE_EVERY_S and shared, so callers take E2's lock at most once a
-    second; while one caller refreshes, the others get the last view (503 before the first)."""
+    """E2's queue_view() with the students' names, read at most once every QUEUE_EVERY_S and shared, so callers take E2's
+    lock at most once a second; while one caller refreshes, the others get the last view (503 before the first)."""
 
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._lock = threading.Lock()
-        self._entries: list[QueueEntry] | None = None
+        self._entries: list[Waiting] | None = None
         self._at = 0.0
         self._refreshing = False
 
-    def get(self) -> list[QueueEntry]:
+    def get(self) -> list[Waiting]:
         with self._lock:
             fresh = self._entries is not None and self._clock.monotonic() - self._at < QUEUE_EVERY_S
             if fresh or self._refreshing:
@@ -168,7 +179,7 @@ class QueueView:
                 return self._entries
             self._refreshing = True
         try:
-            entries = engines().e2.queue_view()
+            entries = _named(engines().e2.queue_view())
         except BaseException:
             with self._lock:
                 self._refreshing = False
@@ -176,6 +187,14 @@ class QueueView:
         with self._lock:
             self._entries, self._at, self._refreshing = entries, self._clock.monotonic(), False
         return entries
+
+
+def _named(queue: list[QueueEntry]) -> list[Waiting]:
+    if not queue:
+        return []
+    with tx("E4") as t:
+        names: dict[str, str | None] = dict(t.execute(_NAMES, (list({entry.user_id for entry in queue}),)).fetchall())
+    return [(entry, names.get(entry.user_id)) for entry in queue]
 
 
 @dataclass
@@ -229,6 +248,7 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.state.e4 = state
     app.state.auth = state.auth
     app.state.hub = state.hub
+    app.state.setup = Setup(None)  # app/main.py's start gives one with a code while there is no administrator
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _invalid)
     app.add_exception_handler(StarletteHTTPException, _refused)
@@ -237,6 +257,9 @@ def install(app: FastAPI, config: Config, clock: Clock, *, auth: Auth | None = N
     app.add_exception_handler(Exception, _failed)
     app.add_middleware(EdgeMiddleware, upload_cap=body_cap)
     app.include_router(auth_router, prefix="/api")
+    app.include_router(accounts_router, prefix="/api")
+    app.include_router(classes_router, prefix="/api")
+    app.include_router(setup_router, prefix="/api")
     app.include_router(router, prefix="/api")
     app.include_router(hub_router)
 
@@ -252,8 +275,8 @@ class EdgeMiddleware:
     """Pure ASGI, so no body is buffered: section 19's headers on every answer it carries, and every request body
     capped: Content-Length over the cap answers 413 before the app runs; a body without one is counted as it is
     pulled, and passing the cap raises Starlette's 413. Either way the rest of the body is never read, so the answer
-    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A query
-    string over QUERY_MAX answers 400 the same way, whoever sends it."""
+    closes the connection. POST /api/jobs gets the largest upload's cap; its own caps are read_upload()'s. A class list
+    gets LIST_MAX_BYTES. A query string over QUERY_MAX answers 400 the same way, whoever sends it."""
 
     def __init__(self, app: ASGIApp, upload_cap: int) -> None:
         self.app = app
@@ -263,7 +286,7 @@ class EdgeMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        cap = self.upload_cap if is_upload(scope) else JSON_BODY_MAX
+        cap = self.upload_cap if is_upload(scope) else LIST_MAX_BYTES if is_class_list(scope) else JSON_BODY_MAX
         no_store = scope["path"].startswith("/api/")
         seen = 0
         # Set once the counted body passes the cap: whatever the app answers then closes the connection, or uvicorn's
@@ -744,15 +767,15 @@ def get_resources(caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)])
 @router.get("/queue")
 def get_queue(request: Request, caller: Annotated[Caller, access(RouteClass.BLOCKED, ANYONE)]
               ) -> list[dict[str, object]]:
-    """The queue in the order the next cycles try it (D-126), from the shared view; another user's user_id hidden
-    from a student."""
+    """The queue in the order the next cycles try it (D-126), from the shared view; another user's user_id and name
+    hidden from a student."""
     user = signed_in(caller)
     state = state_of(request)
     entries = state.queue.get()
     now = state.clock.time()
     staff = user.role in STAFF
-    return [schemas.queue_entry(entry, n, now, staff or entry.user_id == user.user_id)
-            for n, entry in enumerate(entries, 1)]
+    return [schemas.queue_entry(entry, name, n, now, staff or entry.user_id == user.user_id)
+            for n, (entry, name) in enumerate(entries, 1)]
 
 
 @router.put("/admin/policy")

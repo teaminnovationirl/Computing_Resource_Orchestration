@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { FakeEvent, byId, find, flush, install, tagged } from './fakes.mjs';
 import { api, dropToken, keepToken, token } from '../../../web/js/api.js';
 import { attr, el, setText } from '../../../web/js/dom.js';
-import { liveText, startPage, statusLine } from '../../../web/js/page.js';
+import { liveText, startPage, statusLine, whenLeft } from '../../../web/js/page.js';
 
 const ME = { sitting: null, server_now: '2026-12-10T10:00:00+00:00' };
 
@@ -99,16 +99,37 @@ test('the header names the user and role as text, marks the current page and off
   assert.equal(tagged(env.document.body, 'img').length, 0);
   const links = tagged(header, 'a');
   assert.deepEqual(links.map((a) => [a.href, a.textContent, a.getAttribute('aria-current')]),
-    [['/playground.html', 'Playground', 'page'], ['/system.html', 'System monitor', null]]);
+    [['/playground.html', 'Playground', 'page'], ['/system.html', 'System monitor', null],
+      ['/account.html', hostile, null]]);
   assert.ok(byId('logout') && byId('status'));
   assert.ok(env.document.body.contains(page.main));
   assert.equal(page.main.tagName, 'MAIN');
 });
 
+test("the header has the user's name, the user ID where there is none, and leads to the account", async () => {
+  for (const [name, shown] of [['Asha Rao', 'Asha Rao'], [null, '01FE24BCS034'], [undefined, '01FE24BCS034']]) {
+    const env = install({ path: '/account.html', token: 't' });
+    env.server.on('GET /api/me', [200, { user_id: '01FE24BCS034', name, role: 'student', ...ME }]);
+    await startPage('account');
+    const link = tagged(tagged(env.document.body, 'header')[0], 'a').at(-1);
+    assert.deepEqual([link.textContent, link.href, link.getAttribute('aria-current')], [shown, '/account.html', 'page']);
+  }
+});
+
+test('a page that holds a secret forgets it when it is left', async () => {
+  const env = install({ path: '/account.html', token: 't' });
+  let left = 0;
+  whenLeft(() => { left += 1; });
+  assert.equal(left, 0);
+  env.window.dispatchEvent(new FakeEvent('pagehide', { persisted: true }));
+  assert.equal(left, 1);
+});
+
 const menu = (env) => tagged(tagged(env.document.body, 'nav')[0], 'a').map((a) => [a.textContent, a.href]);
 const EVERYONE = [['Playground', '/playground.html'], ['System monitor', '/system.html']];
-const STAFF = [['Job log', '/jobs.html'], ...EVERYONE];
-const MENUS = { student: EVERYONE, faculty: STAFF, administrator: [['Console', '/admin.html'], ...STAFF],
+const STAFF = [['Classes', '/classes.html'], ['Job log', '/jobs.html'], ...EVERYONE];
+const MENUS = { student: EVERYONE, faculty: STAFF,
+  administrator: [['Console', '/admin.html'], ['People', '/people.html'], ...STAFF],
   'a role to come': EVERYONE };
 
 test("each role's menu has the pages it may use", async () => {

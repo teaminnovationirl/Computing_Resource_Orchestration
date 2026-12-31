@@ -4,7 +4,7 @@ from the locked rows, the lock order, and a stress run that never deadlocks.
 Threads call allocate() on separate pooled connections, and every transaction commits. A race starts at
 a Barrier while a gate holds the CPU row, the first row allocate() locks: every racer reads the rows
 without a lock and then waits on the gate, so the stale read happens every run, never by luck. S0
-(db/seed.sql): resources 1 cpu, 2 ram, 3 gpu 0, 4 gpu 1, with 28,800 millicores, 117,964 MiB and
+(db/demo.sql): resources 1 cpu, 2 ram, 3 gpu 0, 4 gpu 1, with 28,800 millicores, 117,964 MiB and
 14,745 MiB per GPU outside the reserve; new GPU rows get ids from 5. Each docstring names the bug the
 test catches.
 """

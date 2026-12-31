@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { install, tagged } from './fakes.mjs';
-import { drawRows, table } from '../../../web/js/table.js';
+import { drawRows, studentCell, table } from '../../../web/js/table.js';
 
 const cellsOf = (job) => [{ text: job.id, class: 'num', href: `/job.html?id=${job.id}`, label: 'Job' }, job.user];
 const keyOf = (job) => job.id;
@@ -69,6 +69,27 @@ test('an unchanged text is left alone, so a selection in it stays', () => {
   const before = body.children.map((row) => row.children[1].firstChild);
   drawRows(body, [JOB(1), JOB(2, 'u9')], keyOf, cellsOf);
   assert.deepEqual(body.children.map((row, n) => row.children[1].firstChild === before[n]), [true, false]);
+});
+
+test('the name of a student is one piece beside the USN, and is left alone while it stays', () => {
+  const { body } = drawn();
+  const draw = (id, name) => drawRows(body, [{ id: 1 }], keyOf, () => [studentCell(id, name)]);
+  const cell = () => body.children[0].children[0];
+  draw('1RV23CS056', 'Farhan Hegde');
+  assert.equal(cell().textContent, '1RV23CS056 Farhan Hegde');
+  assert.equal(cell().className, 'student');
+  const [name] = cell().children;
+  assert.deepEqual([name.className, name.textContent], ['whole', 'Farhan Hegde']);  // app.css keeps .whole in one piece
+  draw('1RV23CS056', 'Farhan Hegde');
+  assert.equal(cell().children[0], name);
+  draw('1RV23CS056', 'Farhan S Hegde');
+  assert.equal(cell().textContent, '1RV23CS056 Farhan S Hegde');
+  for (const none of [null, undefined, '', 7]) {
+    draw('1RV23CS056', none);
+    assert.deepEqual([cell().textContent, cell().children.length], ['1RV23CS056', 0]);
+  }
+  draw(null, undefined);
+  assert.equal(cell().textContent, '');
 });
 
 test('a key that comes twice makes two rows, and neither outlives its item', () => {

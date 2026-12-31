@@ -49,14 +49,18 @@ Example: `$env:DATA_DIR = "D:\orch\data"`
 ## 4. The database
 
     docker compose up -d db
-    powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1
+    powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1 -Demo
 
-Success: `Database orch rebuilt from db\roles.sql, db\schema.sql and db\seed.sql.`, then
+-Demo adds the demo's accounts, lab sessions and problem 12, which steps 5 to 8 and docs/DEMO.md use. Their passwords
+are in the repository, so leave it out on a server for students: that database holds no account, and the server's
+window shows a setup code with which its first administrator is made (slice E4-10).
+
+Success: `Database orch rebuilt from db\roles.sql, db\schema.sql, db\seed.sql and db\demo.sql.`, then
 `Data folders ready under <DATA_DIR>, with the problems of seed_data\problems.`, then the capacity rows written. On
 Docker the server replaces those rows from docker info at each start (step 7).
 
-A database made before slice C-3 (2026-12-24) must be rebuilt once with the same two commands: it lacks the columns for
-a job's language and its peak memory. Until then the server refuses to start, and server.log's schema_mismatch line ends
+A database made before slice E4-10 (December 2026) must be rebuilt once with the same two commands: it lacks the names,
+states and classes of the accounts. Until then the server refuses to start, and server.log's schema_mismatch line ends
 with `rebuild it with scripts/reset_db`. The rebuild deletes every account and every job: make the demo students of
 docs/DEMO.md again afterwards.
 

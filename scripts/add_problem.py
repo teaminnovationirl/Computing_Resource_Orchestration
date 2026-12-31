@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         print(f"Windows line endings were stored as Linux ones in {', '.join(problem.converted[:10])}"
               f"{' and others' if len(problem.converted) > 10 else ''}.")
     if added.same_title:
-        print(f"{args.owner} already has a problem with this title: {', '.join(map(str, added.same_title))}.")
+        print(f"{added.owner} already has a problem with this title: {', '.join(map(str, added.same_title))}.")
     return 0
 
 

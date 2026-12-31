@@ -1,6 +1,6 @@
 # Summary
 
-The current state of the build on 2026-12-26. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
+The current state of the build on 2026-12-31. Updated once, when a slice closes, and kept under 15 KB (CLAUDE.md, Planning and records).
 
 - Where work stands: docs/HANDOFF.md. Open notes, by the slice that needs them: docs/NOTES.md. Decisions, by number: docs/decisions.md.
 - The long version of 2026-12-11 (step records, a detailed code map, the decisions by status): docs/archive/SUMMARY-2026-12-11.md. Where a comment or an older document cites a SUMMARY note, look in docs/NOTES.md, then there.
@@ -38,7 +38,8 @@ All on main, in merge order, each with its merge commit.
 - C-3 (4868a57): the admin console, the job log with its CSV export, a job's page, each role on its own page; a job's language and its peak memory are stored.
 - C-1a (29fbb3e): the edge: deadlines, caps and budgets on every connection, answers in pieces, and an accept loop on Windows that no client's reset can end.
 - C-1c (174200a): the watchdog and its 30 checks, the alerts in words for staff, the console's alerts, event delays and Resume.
-- E1-4 (ready to merge, not yet on main): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
+- E1-4 (0201769): the 20 reference programs, statements and samples of problems 12 and 13, scripts/add_problem.py, E1Port.publish_problems().
+- E4-10 with C-6 (ready to merge, not yet on main): accounts with names and states, classes and class lists, sign up, personal codes, the first administrator's setup, and their pages; the demo data apart from the seed.
 
 ## Code map
 
@@ -86,7 +87,11 @@ app/e3_allocation/
 
 app/e4_monitoring/
 - `state.py`: transition(), the only way to change a job's state.
-- `auth.py`: login, sessions, the login throttle, access() on every route.
+- `auth.py`: login, sessions, the throttles, canonical() (one spelling of an ID), access() on every route.
+- `accounts.py`: sign up, personal codes, one's own password, the people routes; lock_accounts(), the one place that locks accounts.
+- `classes.py`: classes, their sign up, the import and the single add, add_members().
+- `classlist.py`: parse(), a teacher's CSV file read into USNs and names.
+- `setup.py`: the setup code and the first administrator.
 - `alerts.py`: WORDS, what each kind of alert says and what to do; AlertBoard, the list that staff pages get.
 - `api.py`: the REST routes, the error map, the edge middleware.
 - `uploads.py`: the streamed upload into the spool, the request rate.
@@ -97,14 +102,17 @@ app/e4_monitoring/
 - `recovery.py`: recover(), the 30 s pass, reconcile() at startup.
 
 web/
-- `index.html`, `playground.html`, `system.html`, `jobs.html`, `job.html`, `admin.html`: a head, a noscript line and one module script each.
+- `index.html` (login), `signup.html`, `setup.html`, `account.html`, `classes.html`, `class.html`, `people.html`, `person.html`, `playground.html`, `system.html`, `jobs.html`, `job.html`, `admin.html`: a head, a noscript line and one module script each.
 - `js/api.js`: every request and download, the token, landing(role).
 - `js/dom.js`: the one element builder, text only.
 - `js/page.js`: the frame of every page after login, and which roles each page is for.
 - `js/words.js`: the words, numbers and times the pages share.
-- `js/table.js`: every table, a job's number as a link, the memory gauge.
+- `js/table.js`: every table, a job's number as a link, a student's USN and name, the memory gauge.
+- `js/form.js`: a form that sends itself, with the retry of a 429 and a refusal beside its field.
+- `js/ask.js`: the question before what ends something, and the one box that shows a personal code.
 - `js/live.js`: the live socket, its reconnects, its silence, and the server's time.
-- `js/login.js`: the login page.
+- `js/login.js`, `js/signup.js`, `js/setup.js`: the pages before login. `js/account.js`: one's own account.
+- `js/classes.js`, `js/class.js`: the classes, and one with its code for the projector. `js/people.js`, `js/person.js`: every account, and one.
 - `js/playground.js`: a Run with one input.
 - `js/board.js`: the live board: capacity, admission with the policy switch and Resume, the queue, the running jobs, the workers.
 - `js/alerts.js`: the console's alerts, how long ago the server checked itself, and the last events with their delay.
@@ -114,8 +122,8 @@ web/
 
 db/, seed_data/ and sandbox/
 - `db/roles.sql`: the engine roles and the login orch_app.
-- `db/schema.sql`: the 16 tables, checks, triggers and grants. A database older than C-3 is refused at the start: rebuild it.
-- `db/seed.sql`: workload types, demo users, lab sessions 7 and 8, problem 12, the S0 capacity.
+- `db/schema.sql`: the 20 tables, checks, triggers and grants. A database older than E4-10 is refused at the start: rebuild it.
+- `db/seed.sql`: what every install needs, the workload types. `db/demo.sql`: the demo's accounts, lab sessions 7 and 8, problem 12, the S0 capacity; loaded with -Demo and by the tests.
 - `db/invariants.sql`: the invariants and leaks queries; each row is a violation.
 - `seed_data/problems/12/`: "Sum of N integers": the statement, 2 samples, 10 cases. `13/`: "Maximum of N integers": the statement and samples; E2-8 adds the rest.
 - `bench/r1/`: the 20 reference programs for problem 12 and `expected.json`, what each case of each must get.
@@ -167,7 +175,7 @@ PowerShell, from the repository root. Docker Desktop must run for the database a
 ```
 python -m venv .venv; .venv\Scripts\python -m pip install -r requirements-dev.txt
 docker compose up -d db
-powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1      # database orch, data folders, capacity
+powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1 -Demo # database orch with the demo's accounts, data folders, capacity; without -Demo a new install
 docker build -t judge-c:1 sandbox/                                 # the judge image, about 2 min
 .venv\Scripts\python -m app.main --host 127.0.0.1 --port 8000      # the server on Docker
 $env:SANDBOX_BACKEND = "fake"                                      # set first: FakeRunner instead, loopback only
@@ -184,17 +192,17 @@ Get-Content -Raw db\invariants.sql | docker compose exec -T db psql -U postgres 
 
 The demo students, the burst and the review's walk: docs/DEMO.md. Linux: `. .venv/bin/activate` and `./scripts/reset_db.sh`; the suite has not run there yet (C-4).
 
-Last full results (2026-12-26, slice E1-4 at its close, ac2f69b, Python 3.13.5, PostgreSQL 16.16):
-- `pytest -q`: 2900 passed, 15 skipped, 88 deselected in 1321 s.
-- `pytest -q -m docker tests/system`: 8 passed in 116 s; R1: 20 of 20 in each of four runs, 44 s the last. All of E1's other Docker tests last ran at C-3's close. Node: 267 of 267.
+Last full results (2026-12-31, slice E4-10 with C-6 at its close, Python 3.13.5, PostgreSQL 16.16):
+- `pytest -q` at 79ff78b: 3365 passed, 1 failed, 15 skipped, 88 deselected in 1592 s. The one was a race in test_edge.py's test of the unread answers' budget, fixed in 70c8a3a; its file and test_connections.py then: 125 passed. The full suite was not run again.
+- `pytest -q -m docker tests/system`: 8 passed in 123 s. E1's other Docker tests last ran at C-3's close, R1 at E1-4's (20 of 20). Node: 363 of 363.
 - pyright and ruff: 0. db/invariants.sql on the clean checkout's database after the smoke: 0 rows.
-- A clean checkout: reset_db.ps1, the server on Docker, smoke.py, and add_problem.py taking a folder and refusing one with a misspelt name.
+- A clean checkout of 70c8a3a: reset_db.ps1 -Demo, the server on Docker, smoke.py's five steps, all 13 pages.
 
 ## Build order
 
 D-369, the owner's order of 2026-12-26; docs/plans/lean-build.md has the kind of each slice (D-368) and what is dropped. A slice starts only when its Needs (PRODUCT_SPEC section 9) are merged.
 
-1. E4-10 with C-6 (accounts and their pages), E2-8, E4-8, C-5a, C-5b, E2-9: a whole evaluation.
+1. E2-8, E4-8, C-5a, C-5b, E2-9: a whole evaluation.
 2. C-4 (the lab PC), X-3 (teachers make problems), X-1 with X-2, E4-9 with C-2, K-1 (the starter problems), B-5 (the copy check).
 3. I-1 (the live terminal), E1-3b with X-7 (the ML image, zips, the GPU), N-1 with N-2 (the notebook).
 4. X-5 with C-1d (HTTPS, the limits on requests and log lines), O-1 (backup, restore, updates), W-2, R-1 (the release).

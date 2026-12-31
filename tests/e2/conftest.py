@@ -12,16 +12,16 @@ import app.e3_allocation as e3
 from app.common.ports import Engines, install
 from app.config import Config
 from app.e2_scheduling import E2Service
-from tests.helpers import ROOT, OffsetClock, TempDb, spooled
+from tests.helpers import OffsetClock, TempDb, load_seed, spooled
 
 
 @pytest.fixture
 def seeded(db: TempDb) -> TempDb:
-    """A fresh database with db/seed.sql loaded: the six workload types, students 01FE24BCS901 and 902,
+    """A fresh database with db/seed.sql and db/demo.sql loaded: the six workload types, students 01FE24BCS901 and 902,
     FAC001, ADM001, lab sessions 7 (exam) and 8 (lab), both open, problem 12 and the S0 capacity; job
     ids start at 1042."""
     with psycopg.connect(db.owner_url, autocommit=True) as conn:
-        conn.execute((ROOT / "db" / "seed.sql").read_bytes())
+        load_seed(conn)
     return db
 
 

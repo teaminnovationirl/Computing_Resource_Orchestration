@@ -1,5 +1,5 @@
 """Fixtures of the system tests (plan 12.3, slice C-1b): a fresh database copied from orch_template with db/seed.sql
-loaded, a DATA_DIR with its five folders and seed_data's problems, and serve(), which starts the real server on them and
+and db/demo.sql loaded, a DATA_DIR with its five folders and seed_data's problems, and serve(), which starts the real server on them and
 stops it afterwards; docker_serve() does the same on SANDBOX_BACKEND=docker (E1-3a). No stub is installed and no pool is
 opened here: the server's lifespan installs the real engines and opens the process's pool itself.
 """
@@ -21,7 +21,7 @@ from app.common.db import close_pool
 from app.config import Config
 from app.main import FOLDERS
 from tests.e1.boxes import Boxes
-from tests.helpers import ROOT, reset_logging
+from tests.helpers import ROOT, load_seed, reset_logging
 from tests.system.support import Served, SysDb, copy_problems
 
 
@@ -38,7 +38,7 @@ def sysdb(admin_url: str, template: str, cfg: Config, monkeypatch: pytest.Monkey
     made = SysDb(name, make_conninfo(admin_url, dbname=name), make_conninfo(cfg.database_url, dbname=name))
     try:
         with psycopg.connect(made.owner_url, autocommit=True) as conn:
-            conn.execute((ROOT / "db" / "seed.sql").read_bytes())
+            load_seed(conn)
         yield made
     finally:
         close_pool()  # a test that failed while its server ran

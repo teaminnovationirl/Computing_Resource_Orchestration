@@ -698,11 +698,29 @@ def test_a_client_that_leaves_halfway_holds_nothing_more():
         assert edged.stats.paused_cut == 0
 
 
+def all_stuck(edged: Edged, paused_s: float) -> bool:
+    """Whether every open connection's answer has waited 0.1 s for the same piece to be read: a pause begins anew with each
+    piece, and so does its deadline."""
+    def look() -> bool:
+        assert edged.app.loop is not None
+        begun = edged.app.loop.time() - 0.1 + paused_s
+        ends = [cast(EdgeTransport, cast(CappedHttp, peer).transport) for peer in edged.server.server_state.connections]
+        return all(end._write_timer is not None and end._write_timer.when() <= begun for end in ends)
+
+    return edged.on_loop(look)
+
+
 def test_unread_answers_stay_within_their_budget():
     """14. Catches a budget that counts the transports' buffers alone, or is not checked: 12 clients that never read hold
-    12 answers of 2 MiB. An honest reader among them gets its whole answer."""
+    12 answers of 2 MiB. An honest reader among them gets its whole answer.
+
+    Each asks once the answers before it are stuck. Until the kernel is full an answer is between two pieces now and then,
+    waits for no one and cannot be cut: on a busy machine three were at once when the next one came, 64 KiB too many."""
     with serving(paused_max=6 * MIB, paused_s=30) as edged:
-        stuck = [Peer(edged).send(ask(f"/size/{2 * MIB}")) for _ in range(12)]
+        stuck = []
+        for _ in range(12):
+            stuck.append(Peer(edged).send(ask(f"/size/{2 * MIB}")))
+            wait_for(lambda: len(edged.app.paths) == len(stuck) and all_stuck(edged, 30), 10, "the answer to be stuck")
         with Peer(edged) as honest:
             assert honest.send(ask(f"/size/{2 * MIB}")).reply()[2] == big(2 * MIB)
         assert edged.stats.buffer_cut >= 8

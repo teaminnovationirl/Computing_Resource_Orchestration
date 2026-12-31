@@ -5,9 +5,12 @@ Input: a count N on the first line, then N integers. Expected output: their sum,
 """
 from pathlib import Path
 
+import psycopg
 import pytest
+from psycopg import sql
 
 from app.e1_execution import problems
+from tests.helpers import TempDb, load_seed
 
 ROOT = Path(__file__).resolve().parents[2]
 SEED = ROOT / "seed_data"
@@ -43,7 +46,7 @@ def test_cases_cover_the_edges():
 
 
 def test_seed_paths_name_the_case_files(owner_tx):
-    """Catches drift between db/seed.sql and the files, such as 1.in against 01.in, and stray files."""
+    """Catches drift between db/demo.sql and the files, such as 1.in against 01.in, and stray files."""
     rows = owner_tx.all("SELECT input_path, expected_path FROM test_cases WHERE problem_id = 12")
     paths = sorted(path for row in rows for path in row)
     assert len(paths) == 20
@@ -75,3 +78,30 @@ def test_problem_12_warns_that_the_sum_needs_64_bits():
     statement, samples = problems.read_shown(CASES)
     assert b"32 bits" in statement
     assert any(int(expected) not in INT32 for _, expected in samples)
+
+
+def _count(conn: psycopg.Connection, table: str) -> int:
+    row = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_a_new_install_has_the_workload_types_and_nobody_in_it(db: TempDb):
+    """E4-10 (D-377): a college's server starts without an account whose password is in the repository, without a demo
+    session or problem; its capacity comes from scripts/capacity.py."""
+    with psycopg.connect(db.owner_url, autocommit=True) as conn:
+        conn.execute((ROOT / "db" / "seed.sql").read_bytes())
+        assert _count(conn, "workload_types") == 7
+        assert {table: _count(conn, table) for table in ("users", "lab_sessions", "problems", "resources")} == {
+            "users": 0, "lab_sessions": 0, "problems": 0, "resources": 0}
+
+
+def test_the_demo_adds_its_people_with_names_and_problem_12(db: TempDb):
+    with psycopg.connect(db.owner_url, autocommit=True) as conn:
+        load_seed(conn)
+        people = conn.execute("SELECT user_id, role, status, name FROM users ORDER BY user_id").fetchall()
+        assert [row[:3] for row in people] == [
+            ("01FE24BCS901", "student", "active"), ("01FE24BCS902", "student", "active"),
+            ("ADM001", "administrator", "active"), ("FAC001", "faculty", "active")]
+        assert all(row[3] for row in people)
+        assert (_count(conn, "workload_types"), _count(conn, "lab_sessions"), _count(conn, "problems")) == (7, 2, 1)

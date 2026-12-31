@@ -78,6 +78,13 @@ class TempDb:
     stubs: Stubs
 
 
+def load_seed(conn: psycopg.Connection[Any]) -> None:
+    """db/seed.sql, which every install has, then db/demo.sql: the demo's four accounts, lab sessions 7 and 8, problem 12
+    and the S0 capacity, with job ids from 1042. conn is the owner's, on autocommit."""
+    for name in ("seed.sql", "demo.sql"):
+        conn.execute((ROOT / "db" / name).read_bytes())
+
+
 def invariant_queries() -> dict[str, bytes]:
     """The named queries of db/invariants.sql, split at their '-- name:' lines."""
     queries: dict[str, list[str]] = {}
@@ -221,7 +228,7 @@ def _allocate(job_id: int, vector: Vector) -> None:
 # Races (E3-2, E3-3). Real threads call the engine on separate pooled connections; a gate holds the CPU
 # row, the first resource row every allocate() and release() locks (every job holds CPU), so each
 # interleaving happens every run, never by luck.
-CPU: Final = 1  # the cpu row of S0 (db/seed.sql)
+CPU: Final = 1  # the cpu row of S0 (db/demo.sql)
 T = TypeVar("T")
 
 

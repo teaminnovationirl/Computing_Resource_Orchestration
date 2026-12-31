@@ -38,12 +38,12 @@ from tests.helpers import assert_invariants
 
 HOST: Final = "127.0.0.1"
 LIFECYCLE: Final = ("queued", "admitted", "allocated", "running", "completed", "released")
-PROBLEM: Final = 12  # db/seed.sql's problem, its ten cases in seed_data/problems/12
-STUDENT: Final = "01FE24BCS901"  # db/seed.sql's students, password demo-student
+PROBLEM: Final = 12  # db/demo.sql's problem, its ten cases in seed_data/problems/12
+STUDENT: Final = "01FE24BCS901"  # db/demo.sql's students, password demo-student
 OTHER_STUDENT: Final = "01FE24BCS902"
-STUDENT_PASSWORD: Final = "demo-student"  # noqa: S105 (db/seed.sql's documented demo password)
+STUDENT_PASSWORD: Final = "demo-student"  # noqa: S105 (db/demo.sql's documented demo password)
 ADMIN: Final = "ADM001"
-ADMIN_PASSWORD: Final = "demo-admin"  # noqa: S105 (db/seed.sql's documented demo password)
+ADMIN_PASSWORD: Final = "demo-admin"  # noqa: S105 (db/demo.sql's documented demo password)
 RUNNING: Final = re.compile(r"Uvicorn running on http://127\.0\.0\.1:(\d+)")  # uvicorn's line once a server is up
 # FakeRunner programs (its markers): every case's expected output, so Accepted 10/10; the input echoed; a long sleep.
 ACCEPTED_C: Final = b"// fake: print-expected\nint main(void) { return 0; }\n"
