@@ -6,7 +6,7 @@ ROLES = ["e1_role", "e2_role", "e3_role", "e4_role", "orch_app"]
 # Table ownership from CLAUDE.md. allocation_audit is append-only, so E3 may only INSERT there.
 OWNED = {
     "e1_role": {"attempts", "problems", "problem_tags", "test_cases", "test_results"},
-    "e2_role": {"jobs", "workload_types", "lab_sessions"},
+    "e2_role": {"jobs", "workload_types", "lab_sessions", "evaluation_problems", "evaluation_languages", "evaluation_classes"},
     "e3_role": {"resources", "allocations", "allocation_items"},
     "e4_role": {"users", "login_sessions", "worker_liveness", "personal_codes"},
 }
@@ -20,6 +20,13 @@ GRANTED_WRITES |= {("e4_role", "classes", "INSERT"), ("e4_role", "classes", "UPD
                    ("e4_role", "class_members", "INSERT"), ("e4_role", "class_members", "DELETE"),
                    ("e4_role", "account_events", "INSERT")}
 GRANTED_WRITES |= {(role, "jobs", "UPDATE") for role in ("e1_role", "e3_role", "e4_role")}  # column state only
+# E2-8 (D-388): a sitting is never deleted and an event never changed, and each is written by column (below)
+GRANTED_WRITES |= {("e2_role", "sittings", "INSERT"), ("e2_role", "sittings", "UPDATE"), ("e2_role", "evaluation_events", "INSERT")}
+BY_COLUMN = {
+    ("sittings", "INSERT"): ["bound_token_hash", "client_ip", "kind", "lab_session_id", "user_id"],
+    ("sittings", "UPDATE"): ["bound_token_hash", "client_ip", "deadline", "end_reason", "ended_at", "locked_at"],
+    ("evaluation_events", "INSERT"): ["actor_id", "detail", "kind", "lab_session_id", "request_id", "sitting_id"],
+}
 
 NEW_TYPE = "INSERT INTO workload_types VALUES ('extra_type', 3, 60)"
 NEW_PROBLEM = "INSERT INTO problems (created_by, title, time_limit_ms) VALUES ('FAC001', 'Echo', 1000)"
@@ -72,6 +79,16 @@ def test_write_privileges_match_table_ownership(owner_tx):
         SELECT count(*) FROM pg_roles r CROSS JOIN pg_class c
         WHERE r.rolname = ANY(%s) AND c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
           AND NOT has_table_privilege(r.oid, c.oid, 'SELECT')""", (ROLES,)) == (0,)  # reads are open
+
+
+def test_e2_writes_sittings_and_events_by_column(owner_tx):
+    """Catches a grant on the whole table: E2 could then start a sitting earlier than now, or write an event into the past
+    or into another evaluation's sitting (E2-8)."""
+    for (table, privilege), columns in BY_COLUMN.items():
+        assert owner_tx.one("""
+            SELECT array_agg(a.attname::text ORDER BY a.attname) FROM pg_attribute a
+            WHERE a.attrelid = %s::regclass AND a.attnum > 0 AND NOT a.attisdropped
+              AND has_column_privilege('e2_role', a.attrelid, a.attnum, %s)""", (table, privilege)) == (columns,)
 
 
 def test_engines_write_only_their_own_tables(app_tx):

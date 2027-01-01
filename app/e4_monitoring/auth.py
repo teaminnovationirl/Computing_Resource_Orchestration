@@ -96,9 +96,12 @@ _EXPIRED: Final = "DELETE FROM login_sessions WHERE user_id = %s AND expires_at 
 _INSERT: Final = ("INSERT INTO login_sessions (token_hash, user_id, expires_at) "
                   "VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))")
 # The user's sessions beyond the newest SESSIONS_MAX - 1 others, the new one never among them: ranked by expires_at, a
-# session made under a longer TOKEN_TTL_S would outrank it (code review of E4-2)
-_BEYOND: Final = ("DELETE FROM login_sessions WHERE token_hash IN (SELECT token_hash FROM login_sessions "
-                  "WHERE user_id = %s AND token_hash <> %s ORDER BY expires_at DESC, token_hash OFFSET %s)")
+# session made under a longer TOKEN_TTL_S would outrank it (code review of E4-2). The one that an open lab sitting is bound to
+# comes first among the others: it expires soon after the deadline, and dropping it would free the sitting for any PC (D-390)
+_BEYOND: Final = ("DELETE FROM login_sessions WHERE token_hash IN (SELECT token_hash FROM login_sessions l "
+                  "WHERE user_id = %s AND token_hash <> %s ORDER BY EXISTS (SELECT 1 FROM sittings s WHERE s.user_id = l.user_id "
+                  "AND s.bound_token_hash = l.token_hash AND s.ended_at IS NULL AND s.deadline > clock_timestamp()) DESC, "
+                  "expires_at DESC, token_hash OFFSET %s)")
 _LOGOUT: Final = "DELETE FROM login_sessions WHERE token_hash = %s"
 _CALLER: Final = ("SELECT u.user_id, u.role, clock_timestamp(), u.name FROM login_sessions s JOIN users u USING (user_id) "
                   "WHERE s.token_hash = %s AND s.expires_at > clock_timestamp() AND u.status = 'active'")

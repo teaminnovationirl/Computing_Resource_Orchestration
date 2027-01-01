@@ -27,6 +27,7 @@ from app.config import Config
 from app.e1_execution.fake_runner import FakeRunner
 from app.e1_execution.service import E1Service
 from app.e2_scheduling.loop import AdmissionLoop
+from app.e2_scheduling.sweep import SittingSweep
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring import recovery as recovery_module
 from app.e4_monitoring.hub import Hub
@@ -44,7 +45,7 @@ STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool
            "liveness", "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops", "watchdog"]
 # On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
 STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
-STOPPED = ["watchdog", "admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
+STOPPED = ["watchdog", "admission", "sittings", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
            "data_dir_lock"]
 
 Serve = Callable[..., Served]
@@ -143,7 +144,7 @@ def test_a_missing_table_is_refused(serve: Serve, sysdb: SysDb, data_dir: Path):
 
 
 @pytest.mark.parametrize(("table", "column"), [("jobs", "language"), ("attempts", "peak_ram_mib"),
-                                               ("users", "name"), ("users", "status")])
+                                               ("users", "name"), ("users", "status"), ("jobs", "sitting_id")])
 def test_a_database_made_before_a_column_is_refused_and_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path, table: str,
                                                                column: str):
     """D-321: catches a server that starts on an older database and then fails every submit, or every ending."""
@@ -160,7 +161,7 @@ def test_a_database_made_before_a_column_is_refused_and_told_the_fix(serve: Serv
 def test_a_database_made_before_the_accounts_slice_is_told_the_fix(serve: Serve, sysdb: SysDb, data_dir: Path):
     """E4-10: catches the owner's own database answered with a list of missing tables and no word on what to do."""
     with psycopg.connect(sysdb.owner_url, autocommit=True) as conn:
-        conn.execute("DROP TABLE account_events, personal_codes, class_members, classes")
+        conn.execute("DROP TABLE account_events, personal_codes, class_members, classes CASCADE")
         conn.execute("ALTER TABLE users DROP COLUMN name, DROP COLUMN status CASCADE")
     with pytest.raises(StartFailed):
         serve()
@@ -301,7 +302,8 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     monkeypatch.setattr(main_module, "reconcile", held_reconcile)
     for name, owner, attribute in (("hub", Hub, "start"), ("sandboxes", E1Service, "remove_leftovers"),
                                    ("rebuild", E2Service, "rebuild"), ("admission", AdmissionLoop, "start"),
-                                   ("sweep", LivenessSweep, "start"), ("watchdog", Watchdog, "start")):
+                                   ("sittings", SittingSweep, "start"), ("sweep", LivenessSweep, "start"),
+                                   ("watchdog", Watchdog, "start")):
         monkeypatch.setattr(owner, attribute, record(name, getattr(owner, attribute)))
     port = free_port()
     served = serve(start=False, port=port)
@@ -313,7 +315,7 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     wait_for(lambda: served.server.started, 60, "the end of the startup")
     socket.create_connection(("127.0.0.1", port), timeout=10).close()
     assert calls == ["pool", "schema", "instance_lock", "liveness_pool", "install", "hub", "reconcile", "sandboxes",
-                     "rebuild", "admission", "sweep", "watchdog"]
+                     "rebuild", "admission", "sittings", "sweep", "watchdog"]
     [started] = logged(server_log(data_dir), "server_started")
     assert list(started["steps"]) == STARTED
     unchecked = logged(server_log(data_dir), "data_dir_owner_unchecked")
@@ -334,8 +336,8 @@ def test_a_failed_step_is_undone_in_reverse(serve: Serve, sysdb: SysDb, data_dir
         served.start()
     [failed] = logged(server_log(data_dir), "start_failed")
     assert failed["step"] == "loops" and "the sweep cannot start" in failed["error"]
-    assert undone(data_dir) == ["admission", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
-                                "data_dir_lock"]
+    assert undone(data_dir) == ["admission", "sittings", "recovery", "e1", "hub", "liveness_pool", "instance_lock",
+                                "pool", "data_dir_lock"]
     running = served.running
     assert running.admission is not None and not running.admission.is_alive()
     assert running.recovery.kept() == {} and not running.recovery.submit_pass(lambda: None)  # closed
@@ -566,8 +568,8 @@ def test_the_watchdog_finds_nothing_on_a_server_that_works(serve: Serve, sysdb: 
         wait_for(lambda: finished(job_id), 60, "the job's end")
         wait_for(lambda: dog.last_look() >= started + 5, 30, "five looks")
         status = client.get("/api/admin/status", headers=bearer(login(client, ADMIN, ADMIN_PASSWORD))).json()
-    # the start's own word about the seed's open sessions, and nothing else
-    assert {entry["kind"] for entry in status["alerts"]["alerts"]} == {"restart_during_evaluation"}
+    # nor does the start: of the demo's evaluations exam 7 is a draft and nobody sits practice evaluation 8 (E2-8)
+    assert status["alerts"]["alerts"] == []
     assert status["watchdog_s"] < 3
     served.stop()
     log = server_log(data_dir)
@@ -600,7 +602,7 @@ def test_the_watchdog_goes_on_looking_while_e2s_lock_is_held(serve: Serve, sysdb
             assert {one.result(30).status_code for one in asked} == {200}
         assert len(looks) >= 9
         shown = client.get("/api/admin/status", headers=admin).json()["alerts"]["alerts"]
-    kinds = {entry["kind"] for entry in shown} - {"restart_during_evaluation"}  # the seed's open sessions
+    kinds = {entry["kind"] for entry in shown}
     # what waited is not told yet: a wait counts from 12 s after the start on (_recent_counts())
     assert kinds == {"e2_lock_held", "requests_waiting"}
     served.stop()

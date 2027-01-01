@@ -4,7 +4,7 @@ Product: Computing Resource Allocation & Utilization Orchestration System (Team 
 where students submit C, C++, Java and Python programs that are judged in a LeetCode-style workspace or run with their
 own input, and Python ML/DL jobs from a Colab-style notebook on CPU or GPU, all competing for limited CPU, RAM and GPU
 memory. Its faces are the browser version (desktop and phone) and one Windows program, the server, as
-docs/PRODUCT_SPEC.md defines. One FastAPI process with four engine modules, one PostgreSQL 16 database of 20 tables, one
+docs/PRODUCT_SPEC.md defines. One FastAPI process with four engine modules, one PostgreSQL 16 database of 25 tables, one
 Docker container per job under cgroups v2.
 
 ## Session start and documents
@@ -54,7 +54,7 @@ Docker container per job under cgroups v2.
 | Engine        | Package            | Writes only                                         |
 |---------------|--------------------|-----------------------------------------------------|
 | E1 execution  | app/e1_execution   | attempts, problems, problem_tags, test_cases, test_results |
-| E2 scheduling | app/e2_scheduling  | jobs, workload_types, lab_sessions                  |
+| E2 scheduling | app/e2_scheduling  | jobs, workload_types, lab_sessions, evaluation_problems, evaluation_languages, evaluation_classes, sittings, evaluation_events |
 | E3 allocation | app/e3_allocation  | resources, allocations, allocation_items, allocation_audit |
 | E4 monitoring | app/e4_monitoring  | users, login_sessions, classes, class_members, personal_codes, account_events, worker_liveness |
 job_state_history is written only by the state trigger. The one cross-table

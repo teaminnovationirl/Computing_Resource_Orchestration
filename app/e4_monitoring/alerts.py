@@ -81,6 +81,13 @@ WORDS: Final[dict[str, Words]] = {
     "uploads_full": Words(
         "All places for sending programs are taken, so others cannot send theirs.",
         "It is usually over in seconds. If it holds, look for an alert that names an address.", True),
+    "sitting_sweep_died": Words(
+        "Evaluations are no longer looked after: a sitting whose time is up stays open, and hidden cases do not come out.",
+        "Restart the server program. Nobody loses time: a Submit after the deadline is refused all the same.", True),
+    "sitting_sweep_failing": Words(
+        "Ending the sittings whose time is up keeps failing.",
+        "If the database alert is here too, start the database. Otherwise restart the server program and keep "
+        "server.log.", True),
     "liveness_sweep_died": _SWEEP,
     "sweep_silent": _SWEEP,
     "sweep_failing": Words(
@@ -142,6 +149,15 @@ WORDS: Final[dict[str, Words]] = {
         "A Run or a Submit may or may not have been accepted.", "Look at the job list before it is sent again."),
     "queue_resync": Words(
         "Jobs were missing from the queue and are back.", "Nothing. If this comes often, keep server.log."),
+    "evaluation_downtime": Words(
+        "The server was gone during an evaluation, so its students lost time.",
+        "Give the time back on the evaluation's page. Its hidden cases stay hidden until then."),
+    "evaluation_ended_now": Words(
+        "A teacher ended an evaluation with End now.",
+        "If it was a mistake, undo it on the evaluation's page before its hidden cases come out."),
+    "evaluation_extended": Words(
+        "An evaluation got over 30 minutes more.",
+        "If it was a mistake, extend it by a negative time on its page."),
     # the start's
     "server_restarted": Words(
         "The server program started again and found jobs that were cut off.",

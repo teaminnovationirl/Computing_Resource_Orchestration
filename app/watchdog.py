@@ -458,6 +458,7 @@ class Parts:
     """What the checks read; app/main.py fills it in. Each is asked at every look, from the watchdog's thread, and
     answers at once."""
     admission: Turning                              # E2's loop
+    sittings: Turning                               # E2's SittingSweep
     sweep: Sweeping                                 # E4's
     recovery: Recovering                            # E4's
     uploads: Slots                                  # E4's places for uploads
@@ -525,7 +526,7 @@ class _Checks:
     def __init__(self, parts: Parts) -> None:
         self._parts = parts
         self._loop = _EventLoop(parts)
-        self._cycles_fail, self._sweeps_fail = Held(), Held()
+        self._cycles_fail, self._sittings_fail, self._sweeps_fail = Held(), Held(), Held()
         self._doubt, self._paused, self._standing = Held(), Held(), Held()
         self._doubted: int | None = None
         self._uploads_full, self._apart, self._threads_busy = Held(), Held(), Held()
@@ -602,6 +603,15 @@ class _Checks:
         held = self._uploads_full(look, self._parts.uploads.free <= 0)
         if self._uploads_full.over(look, UPLOADS_FULL_S, "uploads_full"):
             yield Found("uploads_full", f"all {self._parts.uploads.most} {_for(held)}")
+
+    def sitting_sweep_died(self, _look: Look) -> Iterable[Found]:
+        if not self._parts.sittings.is_alive():
+            yield Found("sitting_sweep_died")
+
+    def sitting_sweep_failing(self, look: Look) -> Iterable[Found]:
+        held = self._sittings_fail(look, _fails(look, self._parts.sittings.failing()))
+        if self._sittings_fail.over(look, FAILING_S, "sitting_sweep_failing"):
+            yield Found("sitting_sweep_failing", _for(held))
 
     # --- E4's sweep and recovery ---
 

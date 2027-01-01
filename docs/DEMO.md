@@ -10,9 +10,7 @@ console. The menu holds only the pages of that role; another page's address says
 ## Before (once)
 
 1. docs/NEW_MACHINE.md steps 1 to 7: Docker with cgroup v2, the judge image, the settings, the database (with -Demo), the tests,
-   EXEC_ALLOWANCE_S and the server. Leave the server of step 7 running. For 12 hours after a database reset, each
-   start writes two restart_during_evaluation ERROR lines to server.log: the demo data opens lab sessions 7 and 8, and a
-   restart during an open session is logged (decision 8). They are expected and change nothing in this demo.
+   EXEC_ALLOWANCE_S and the server. Leave the server of step 7 running.
 2. In a second terminal, with the settings of step 3, make the demo students once (it needs DATABASE_URL, as
    scripts.add_users does). Keep the single quotes: in double quotes PowerShell replaces a `$` and the word after it.
 

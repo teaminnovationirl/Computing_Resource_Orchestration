@@ -317,7 +317,10 @@ def submitted(reply: httpx.Response) -> int:
 
 
 def publish_problem(problem_id: int = PROBLEM) -> None:
-    """problem_id into the bank, so a student may submit it outside a sitting (sittings come with E2-8 and E4-8)."""
+    """problem_id into the bank, so a student may submit it outside a sitting (E4-8 brings the sittings' requests). The
+    demo's draft exam, for which problem 12 waits unseen (EV003), is cancelled first."""
+    with tx("E2") as t:
+        t.execute("UPDATE lab_sessions SET status = 'cancelled' WHERE lab_session_id = 7")
     with tx("E1") as t:
         t.execute("UPDATE problems SET visibility = 'bank' WHERE problem_id = %s", (problem_id,))
 

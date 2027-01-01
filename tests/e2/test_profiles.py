@@ -3,7 +3,8 @@ profile, through validate() and submit() (D-163, D-165, D-166, D-193 to D-197).
 
 The oracle is section 12's table and its worked numbers, and E1's LANGUAGES for the factors, never the code under
 test: problem 12 (10 cases of 1,000 ms, 256 MiB) derives 48 s for a Python or a Java Submit and 28 s for C and C++;
-a playground Run of 5 inputs derives 90 s in Python, 76 s in Java and 40 s in C and C++.
+a playground Run of 5 inputs derives 90 s in Python, 76 s in Java and 40 s in C and C++. A playground Run has the memory
+of one judge slot of the server (D-335, E2-8): S0 has 28 slots of 1,000 millicores, so 117,964 / 28 = 4,213 MiB.
 """
 from __future__ import annotations
 
@@ -31,10 +32,10 @@ from tests.helpers import TempDb, assert_invariants
 Spool = Callable[[bytes], Path]
 
 DEFAULTS = Config()
-TYPES = {"code_eval": WorkloadType(2, 300), "code_run": WorkloadType(3, 300), "python_ml": WorkloadType(3, 3600),
+TYPES = {"code_eval": WorkloadType(3, 300), "code_run": WorkloadType(3, 300), "python_ml": WorkloadType(3, 3600),
          "cpu_bound": WorkloadType(3, 600)}
 PROBLEM_12 = Problem(time_limit_ms=1000, memory_limit_mib=256, cases=10)
-S0 = Refs(types=TYPES, problem=PROBLEM_12, session=None, cpu_max=28800, ram_max=117964, vram_max=14745)
+S0 = Refs(types=TYPES, problem=PROBLEM_12, sitting=None, cpu_max=28800, ram_max=117964, vram_max=14745)
 C_SOURCE = b"int main(void) { return 0; }\n"
 SUBMIT = SubmitRequest("code_eval", problem_id=12, source_name="a.c")
 RUN = SubmitRequest("code_run", source_name="a.py")
@@ -75,30 +76,49 @@ def test_the_factors_and_steps_are_e1s():
 
 
 @pytest.mark.parametrize(("req", "inputs", "expected"), [
-    (SUBMIT, 0, Accepted(2, "prog.c", Vector(1000, 256, 0), 28)),
-    (change(SUBMIT, source_name="Main.java"), 0, Accepted(2, "Main.java", Vector(1000, 256, 0), 48)),
-    (change(RUN, source_name="a.c"), 0, Accepted(3, "prog.c", Vector(1000, 256, 0), 18)),
-    (change(RUN, source_name="a.cpp"), 0, Accepted(3, "prog.cpp", Vector(1000, 256, 0), 18)),
-    (change(RUN, source_name="Main.java"), 0, Accepted(3, "Main.java", Vector(1000, 384, 0), 34)),
-    (RUN, 0, Accepted(3, "prog.py", Vector(1000, 512, 0), 28)),
+    (SUBMIT, 0, Accepted(3, "prog.c", Vector(1000, 256, 0), 28)),
+    (change(SUBMIT, source_name="Main.java"), 0, Accepted(3, "Main.java", Vector(1000, 256, 0), 48)),
+    (change(RUN, source_name="a.c"), 0, Accepted(3, "prog.c", Vector(1000, 4213, 0), 18)),
+    (change(RUN, source_name="a.cpp"), 0, Accepted(3, "prog.cpp", Vector(1000, 4213, 0), 18)),
+    (change(RUN, source_name="Main.java"), 0, Accepted(3, "Main.java", Vector(1000, 4213, 0), 34)),
+    (RUN, 0, Accepted(3, "prog.py", Vector(1000, 4213, 0), 28)),
+    (change(RUN, problem_id=12, source_name="a.c"), 0, Accepted(3, "prog.c", Vector(1000, 256, 0), 14)),
+    (change(RUN, problem_id=12, source_name="Main.java"), 0, Accepted(3, "Main.java", Vector(1000, 384, 0), 26)),
     (change(RUN, problem_id=12), 5, Accepted(3, "prog.py", Vector(1000, 512, 0), 30)),
     (ML, 0, Accepted(3, "prog.py", Vector(2000, 4096, 0), 1800)),
     (change(ML, ml_profile="cpu"), 0, Accepted(3, "prog.py", Vector(2000, 4096, 0), 1800)),
     (change(ML, ml_profile=""), 0, Accepted(3, "prog.py", Vector(2000, 4096, 0), 1800)),
     (change(ML, ml_profile="gpu"), 0, Accepted(3, "prog.py", Vector(2000, 8192, 6144), 1800)),
-], ids=["submit c", "submit java", "run c", "run cpp", "run java", "run py", "run in problem 12, 5 inputs",
+], ids=["submit c", "submit java", "run c", "run cpp", "run java", "run py", "run in problem 12, c",
+        "run in problem 12, java", "run in problem 12, 5 inputs",
         "python_ml", "python_ml cpu", "python_ml empty", "python_ml gpu"])
 def test_a_field_not_sent_takes_the_profile(spool: Spool, req: SubmitRequest, inputs: int, expected: Accepted):
     """Section 12's table: a Submit gets JUDGE_CPU_MILLICORES and its problem's memory, a Run its language's profile
-    (one input when none is sent: 1 x 5 s x the factor), python_ml the CPU profile unless ml_profile is gpu; each
-    time limit is derived. Catches a profile taken from the wrong language or type, and a Run's inputs not counted."""
+    (one input when none is sent: 1 x 5 s x the factor), and in the playground D-335's memory, python_ml the CPU
+    profile unless ml_profile is gpu; each time limit is derived. Catches a profile taken from the wrong language or
+    type, and a Run's inputs not counted."""
     entries = tuple(RunInput(spool(b"1\n"), k if k <= 2 else None) for k in range(1, inputs + 1))
     assert validate(change(req, inputs=entries), spool(C_SOURCE), S0, DEFAULTS) == expected
 
 
+@pytest.mark.parametrize(("cpu_max", "ram_max", "judge_cpu", "expected"), [
+    (28800, 117964, 1000, [4213, 4213, 512]), (3600, 7372, 1000, [2457, 2457, 512]),
+    (28800, 11200, 1000, [400, 512, 512]), (28800, 11200, 2000, [800, 800, 512]), (1900, 7372, 1000, [7372, 7372, 512])],
+    ids=["S0", "4 cores and 8 GiB", "400 MiB a slot", "slots of 2 cores", "one slot"])
+def test_a_playground_run_has_the_memory_of_a_judge_slot_and_never_less_than_its_profile(
+        spool: Spool, cpu_max: int, ram_max: int, judge_cpu: int, expected: list[int]):
+    """D-335: the playground is where students try large arrays, so a C and a Python Run there get the server's memory
+    per judge slot. Catches the memory of the whole server, a share smaller than the profile (Python's 512 MiB), a slot
+    taken as one core, and the same memory for a Run of a problem, which keeps its profile (the owner's choice F)."""
+    refs = dataclasses.replace(S0, cpu_max=cpu_max, ram_max=ram_max)
+    config = Config(judge_cpu_millicores=judge_cpu)
+    runs = (change(RUN, source_name="a.c"), RUN, change(RUN, problem_id=12))
+    assert [validate(run, spool(C_SOURCE), refs, config).vector.ram_mib for run in runs] == expected
+
+
 # ---- reviewer item 3: above the profile or not an integer -------------------------------------------------------
 
-PROFILED = [(SUBMIT, (1000, 256, 0, 28)), (RUN, (1000, 512, 0, 28)), (ML, (2000, 4096, 0, 1800))]
+PROFILED = [(SUBMIT, (1000, 256, 0, 28)), (RUN, (1000, 4213, 0, 28)), (ML, (2000, 4096, 0, 1800))]
 FIELDS = ["cpu_millicores", "ram_mib", "vram_mib", "time_limit_s"]
 LOWS = {"cpu_millicores": 100, "ram_mib": 64, "vram_mib": 0, "time_limit_s": 1}
 
@@ -156,9 +176,11 @@ def test_the_job_row_and_its_queue_entry_hold_the_values_used(e2: E2Service, see
      ("vram_mib", "must be 0 to 3686 (allocatable maximum of the largest GPU)")),
     (RUN, dataclasses.replace(S0, ram_max=460), ("ram_mib", "must be 64 to 460 (allocatable maximum)")),
     (SUBMIT, dataclasses.replace(S0, cpu_max=900), ("cpu_millicores", "must be 100 to 900 (allocatable maximum)")),
+    (RUN, dataclasses.replace(S0, cpu_max=900), ("cpu_millicores", "must be 100 to 900 (allocatable maximum)")),
     (RUN, dataclasses.replace(S0, types={**TYPES, "code_run": WorkloadType(3, 20)}),
      ("time_limit_s", "must be 1 to 20 (maximum for code_run)")),
-], ids=["gpu profile on a 4 GiB card", "run profile on 512 MiB", "judge cpu on 1 core", "playground over the max"])
+], ids=["gpu profile on a 4 GiB card", "run profile on 512 MiB", "judge cpu on 1 core", "a run on less than a slot",
+        "playground over the max"])
 def test_a_profile_larger_than_this_server_is_refused_naming_the_field(spool: Spool, req: SubmitRequest, refs: Refs,
                                                                        expected: tuple[str, str]):
     """Must 1 (D-195): a field not sent takes its profile, and the profile too must fit the server. Catches a job
@@ -192,7 +214,7 @@ def test_a_job_whose_own_limit_passes_its_types_maximum_is_refused_by_problem_id
     """The guard of D-201: Java's second compile step makes its limit the larger one for a short problem, here one
     case of 100 ms (Java 24 s, Python 14 s), so under a maximum of 21 s a Java Submit is refused and a Python one is
     not. A problem of 100 cases of 60 s passes code_eval's 300 s in every language, and code_run's with 5 inputs."""
-    short = dataclasses.replace(S0, problem=Problem(100, 256, 1), types={**TYPES, "code_eval": WorkloadType(2, 21)})
+    short = dataclasses.replace(S0, problem=Problem(100, 256, 1), types={**TYPES, "code_eval": WorkloadType(3, 21)})
     assert refusal(change(SUBMIT, source_name="Main.java"), spool(C_SOURCE), short) == (
         "problem_id", "has limits above the maximum for code_eval")
     assert validate(change(SUBMIT, source_name="a.py"), spool(C_SOURCE), short, DEFAULTS).time_limit_s == 14

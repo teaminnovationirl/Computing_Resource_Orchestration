@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import secrets
 import stat
 import sys
@@ -17,6 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from operator import attrgetter, le
 from pathlib import Path
 from types import ModuleType
@@ -25,11 +27,14 @@ from typing import Any, Final, LiteralString, TypeVar
 import psycopg
 import pytest
 from psycopg import errors
+from psycopg.types.json import Jsonb
 
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
 from app.common.logging import LIBRARY, ROUTED, Repeats, Rest
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
+from app.e2_scheduling import E2Service
+from app.e2_scheduling.evaluations import NewEvaluation, create
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
 from app.e3_allocation import allocate, service
@@ -79,8 +84,9 @@ class TempDb:
 
 
 def load_seed(conn: psycopg.Connection[Any]) -> None:
-    """db/seed.sql, which every install has, then db/demo.sql: the demo's four accounts, lab sessions 7 and 8, problem 12
-    and the S0 capacity, with job ids from 1042. conn is the owner's, on autocommit."""
+    """db/seed.sql, which every install has, then db/demo.sql: the demo's four accounts, exam 7 (a draft) with private
+    problem 12, practice evaluation 8 (published) with bank problem 13, and the S0 capacity, with job ids from 1042. conn
+    is the owner's, on autocommit."""
     for name in ("seed.sql", "demo.sql"):
         conn.execute((ROOT / "db" / name).read_bytes())
 
@@ -138,6 +144,124 @@ def make_problem(cases: int = 10) -> int:
                         (problem_id, case_no, f"problems/{problem_id}/{case_no:02d}.in",
                          f"problems/{problem_id}/{case_no:02d}.out"))
     return problem_id
+
+
+def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 3600, owner: str | None = None,
+                    **more: Any) -> int:
+    """A published evaluation with one new problem of its owner, a new teacher unless given, from opens_s to closes_s
+    seconds from now, for everybody unless more, NewEvaluation's other fields, names classes (R4). It is published by its
+    status alone, without publish()'s event, so that its window may lie in the past."""
+    now = datetime.now(UTC)
+    owner, given = owner or make_user("faculty"), dict(more)
+    if "problems" not in given:
+        with tx("E1") as cur:
+            row = cur.execute("INSERT INTO problems (created_by, title, time_limit_ms) VALUES (%s, 'P', 1000) "
+                              "RETURNING problem_id", (owner,)).fetchone()
+            assert row is not None
+            given["problems"] = ((row[0], 100),)
+    if kind == "practice":
+        given.setdefault("duration_s", 3600)
+    lab_session_id = create(owner, NewEvaluation(**{
+        "kind": kind, "title": "Test", "opens_at": now + timedelta(seconds=opens_s),
+        "closes_at": now + timedelta(seconds=closes_s), "languages": ("c", "py"), "open_to_all": "classes" not in given} | given))
+    with tx("E2") as cur:
+        cur.execute("UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = %s", (lab_session_id,))
+    return lab_session_id
+
+
+def school_class(owner: str = "FAC001", *students: str) -> int:
+    """A new class of owner, db/demo.sql's teacher unless given, with these students in it, written by E4; returns its
+    class_id."""
+    with tx("E4") as cur:
+        row = cur.execute("INSERT INTO classes (faculty_id, name) VALUES (%s, %s) RETURNING class_id",
+                          (owner, f"5A {secrets.token_hex(4)}")).fetchone()
+        assert row is not None
+        cur.execute("INSERT INTO class_members (class_id, user_id) SELECT %s, unnest(%s::text[])", (row[0], list(students)))
+    return row[0]
+
+
+def login_of(user_id: str, seconds: float = 43200.0) -> str:
+    """A login of user_id that lasts seconds more, as E4 writes it; returns its token's hash, all that E2 ever sees."""
+    hashed = secrets.token_hex(32)
+    with tx("E4") as cur:
+        cur.execute("INSERT INTO login_sessions (token_hash, user_id, expires_at) "
+                    "VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))", (hashed, user_id, seconds))
+    return hashed
+
+
+def sit(lab_session_id: int, user_id: str) -> int:
+    """A sitting of user_id in the published evaluation lab_session_id, inserted as E2 does it but without the checks,
+    the event and the bound login of join() and start(); returns its sitting_id."""
+    with tx("E2") as cur:
+        row = cur.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT lab_session_id, kind, %s "
+                          "FROM lab_sessions WHERE lab_session_id = %s RETURNING sitting_id",
+                          (user_id, lab_session_id)).fetchone()
+    assert row is not None, f"no evaluation {lab_session_id}"
+    return row[0]
+
+
+def time_passes(db: TempDb, lab_session_id: int | list[int], seconds: float) -> None:
+    """The evaluation, or each of several, its sittings, events and jobs as the database will see them seconds from now:
+    nobody can set the database's clock, so every moment in their rows moves back instead, past the triggers, which refuse
+    such a move."""
+    back = {"by": seconds, "ids": [lab_session_id] if isinstance(lab_session_id, int) else lab_session_id}
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SET LOCAL session_replication_role = replica")
+        for table, moments, which in (
+                ("lab_sessions", ("opens_at", "closes_at", "served_until", "down_from", "down_to", "cases_released_at"), ""),
+                ("sittings", ("started_at", "deadline", "ended_at", "locked_at"), ""),
+                ("evaluation_events", ("at",), ""), ("jobs", ("submitted_at",), ""),
+                ("job_state_history", ("at",), "job_id IN (SELECT job_id FROM jobs WHERE lab_session_id = ANY(%(ids)s))")):
+            moved = ", ".join(f"{name} = {name} - make_interval(secs => %(by)s)" for name in moments)
+            conn.execute(f"UPDATE {table} SET {moved} WHERE {which or 'lab_session_id = ANY(%(ids)s)'}".encode(), back)  # noqa: S608
+        for event_id, detail in conn.execute("SELECT event_id, detail FROM evaluation_events WHERE lab_session_id = ANY(%(ids)s) "
+                                             "AND kind IN ('server_down', 'end_now')", back).fetchall():
+            conn.execute("UPDATE evaluation_events SET detail = %s WHERE event_id = %s",
+                         (Jsonb(_moved_back(detail, timedelta(seconds=seconds))), event_id))
+
+
+def later(db: TempDb, evaluation: int, seconds: float) -> None:
+    """seconds pass while the server is up and looks at its exams."""
+    time_passes(db, evaluation, seconds)
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("UPDATE lab_sessions SET served_until = clock_timestamp() WHERE lab_session_id = %s", (evaluation,))
+
+
+def crowd(db: TempDb, count: int, kind: str = "exam") -> int:
+    """An evaluation in its last hour with count new students who write."""
+    evaluation = make_evaluation(kind, opens_s=-3600, closes_s=3600)
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("INSERT INTO users (user_id, role, password_hash) SELECT format('crowd_%%s_%%s', %s::bigint, n), "
+                     "'student', %s FROM generate_series(1, %s) n", (evaluation, PASSWORD_HASH, count))
+        conn.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT %s, %s, user_id FROM users "
+                     "WHERE user_id LIKE format('crowd\\_%%s\\_%%%%', %s::bigint)", (evaluation, kind, evaluation))
+    return evaluation
+
+
+def judged(db: TempDb, evaluation: int | list[int], each: int = 1) -> list[int]:
+    """each Submits of every sitting to its evaluation's first problem have been judged, in bulk past the triggers: half of
+    them C, half Python. Their job_ids."""
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SET LOCAL session_replication_role = replica")
+        ids = [row[0] for row in conn.execute(
+            "INSERT INTO jobs (user_id, type_code, problem_id, lab_session_id, sitting_id, cpu_millicores, ram_mib, "
+            "time_limit_s, need_class, state, payload_path, language) SELECT user_id, 'code_eval', "
+            "(SELECT min(problem_id) FROM evaluation_problems p WHERE p.lab_session_id = s.lab_session_id), lab_session_id, "
+            "sitting_id, 1000, 128, 9, 1, 'released', 'payloads/' || md5(random()::text), (ARRAY['c', 'py'])[1 + n %% 2] "
+            "FROM sittings s, generate_series(1, %s) n WHERE lab_session_id = ANY(%s) ORDER BY n, sitting_id RETURNING job_id",
+            (each, [evaluation] if isinstance(evaluation, int) else evaluation)).fetchall()]
+        conn.execute("INSERT INTO job_state_history (job_id, from_state, to_state, reason, actor) SELECT j, f, s, 'test', 'E3' "
+                     "FROM unnest(%s::bigint[]) j, (VALUES ('admitted', 'allocated'), ('completed', 'released')) v (f, s)", (ids,))
+    return sorted(ids)
+
+
+def _moved_back(detail: Any, by: timedelta) -> Any:
+    """An event's detail with every moment in it by earlier: when the server was gone, when End now came."""
+    if isinstance(detail, dict):
+        return {key: _moved_back(value, by) for key, value in detail.items()}
+    if isinstance(detail, str) and re.match(r"\d{4}-\d\d-\d\dT", detail):
+        return (datetime.fromisoformat(detail) - by).isoformat()
+    return detail
 
 
 def zip_of(files: dict[str, bytes], links: tuple[str, ...] = (), compression: int = zipfile.ZIP_STORED) -> bytes:
@@ -257,6 +381,16 @@ def wait_until_waiting(db: TempDb, count: int, futures: Sequence[Future[Any]]) -
             assert time.monotonic() < deadline, f"{count} racers never waited on a lock"
 
 
+def wait_for_waiters(e2: E2Service, count: int, futures: Sequence[Any] = ()) -> None:
+    """Return once count threads wait on E2's lock; fail if a racer ends first or 10 s pass."""
+    deadline = time.monotonic() + 10
+    while e2.lock.waiting < count:
+        early = [future for future in futures if future.done()]
+        assert not early, f"a racer ended before E2's lock opened: {[f.exception() or f.result() for f in early]}"
+        assert time.monotonic() < deadline, f"{count} racers never waited on E2's lock"
+        threading.Event().wait(0.001)
+
+
 def race(db: TempDb, pool: ThreadPoolExecutor, calls: Sequence[Callable[[], T]]) -> list[T | BaseException]:
     """Every call at once, released by one Barrier while the gate holds the CPU row; the gate opens
     once every racer waits on a lock. A racer that ends before then never waited, which fails the test
@@ -274,6 +408,48 @@ def race(db: TempDb, pool: ThreadPoolExecutor, calls: Sequence[Callable[[], T]])
         early = [future.exception() or future.result() for future in futures if future.done()]
         assert not early, f"a racer ended before the gate opened, without waiting on a lock: {early}"
     return [future.exception(timeout=30) or future.result() for future in futures]
+
+
+def together(pool: ThreadPoolExecutor, *calls: Callable[[], Any]) -> list[Any]:
+    """What each call returned or raised, all let go by one Barrier."""
+    barrier = threading.Barrier(len(calls))
+
+    def run(call: Callable[[], Any]) -> Any:
+        barrier.wait(30)
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 (the test judges it)
+            return exc
+
+    return [future.result(60) for future in [pool.submit(run, call) for call in calls]]
+
+
+class Start:
+    """Where the two sides of a race start to write together. Over the turns, which the test counts in turn, one of them is
+    late by late_most to 0 round trips to the database, and then the other, so that each comes first in some turns and the
+    steps of the two meet in many ways."""
+
+    def __init__(self, db: TempDb, late_most: int = 6) -> None:
+        self._barrier = threading.Barrier(2)
+        self._conn = psycopg.connect(db.owner_url, autocommit=True)
+        self._late_most = late_most
+        self.turn = 0
+
+    def go(self, side: int) -> None:
+        self._barrier.wait(30)
+        for _ in range(side * (self.turn % (2 * self._late_most + 1) - self._late_most)):  # below 0: the other side is late
+            self._conn.execute("SELECT 1")
+
+    def first(self, call: Callable[[], Any]) -> Any:
+        self.go(1)
+        return call()
+
+    def other(self, call: Callable[[], Any]) -> Any:
+        self.go(-1)
+        return call()
+
+    def close(self) -> None:
+        self._conn.close()
 
 
 def lockable(probe: psycopg.Connection[Any], query: LiteralString, key: int) -> bool:

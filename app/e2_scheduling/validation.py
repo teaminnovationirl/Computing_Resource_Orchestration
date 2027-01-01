@@ -1,15 +1,17 @@
-"""Request checks of submit() (plan 8.1 with D-76, D-79, D-90, D-154, and PRODUCT_SPEC sections 7 and 12 with
+"""Request checks of submit() (plan 8.1 with D-76, D-79, D-90, D-154, and PRODUCT_SPEC sections 7, 12 and 15 with
 D-163, D-165, D-166 and D-193). No database; the only file read is the source it is given, a chunk at a time, and a
 Run's inputs are sized, never read.
 
-validate() checks the fields in this order and raises ApiError(400, error, field) at the first that
-fails: workload_type, problem_id, lab_session_id, the inputs (their count, then input_<k> and sample_<k>
-for each), ml_profile, source_name, the derived limit's guard (problem_id), time_limit_s, ram_mib,
-vram_mib, cpu_millicores, source. The inputs are counted before any is looked at; source_name comes
-before the vector fields because the language picks a Run's profile and every derived time limit, and
-before source because the name decides how the file is read (D-193). Error texts never repeat what the
-user sent. The upper bounds come from Refs, which submit() reads from the database for every request,
-and from the profiles of Config.
+validate() checks the fields in this order and raises ApiError(status, error, field) at the first that
+fails: workload_type, sitting_id, problem_id, the inputs (their count, then input_<k> and sample_<k>
+for each), ml_profile, source_name, the Submits left in an exam and the derived limit's guard (both
+problem_id), time_limit_s, ram_mib, vram_mib, cpu_millicores, source. The inputs are counted before any
+is looked at; source_name comes before the vector fields because the language picks a Run's profile and
+every derived time limit, and before source because the name decides how the file is read (D-193). The
+status is 400, but in a sitting 404 for a sitting or a problem that is not the student's there, and 409 once
+the sitting has ended, is locked or has no Submits left (E2-8). Error texts never repeat what the user sent.
+The upper bounds come from Refs, which submit() reads from the database for every request, and from the
+profiles of Config.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from typing import Any, BinaryIO, Final, Literal, cast
 from app.common.errors import ApiError
 from app.common.types import Language, RunInput, SubmitRequest, Vector
 from app.config import Config
+from app.e2_scheduling.evaluations import EXAM, PRACTICE
 
 FileName = Literal["prog.c", "prog.cpp", "Main.java", "prog.py", "payload.zip"]
 
@@ -37,6 +40,8 @@ CODE_RUN: Final = "code_run"    # a Run (section 7, D-163): up to RUN_MAX_INPUTS
 INPUTS_FOLDER: Final = "inputs"      # a Run's payload: inputs/<k>.in for k = 1 to n, beside the source (D-194)
 INPUTS_LIST: Final = "inputs.json"   # [{"k": 1, "sample": 2}, ...], sample null for a custom input
 SAMPLES_MAX: Final = 5  # samples a problem may have (section 6, proposal)
+SUBMITS_MAX: Final = 30  # of one problem in one sitting of an exam: what verdicts can leak about its cases (section 19)
+SITTING_CLASS: Final[dict[str, int]] = {EXAM: 1, PRACTICE: 2}  # a job's need class by its evaluation's kind (section 15)
 TIME_MIN_S: Final = 1
 RAM_MIN_MIB: Final = 64          # context §12 and the jobs CHECK
 VRAM_MIN_MIB: Final = 0
@@ -111,10 +116,15 @@ class WorkloadType:
 
 
 @dataclass(frozen=True)
-class Session:
-    """The lab session a request names."""
-    kind: str      # "exam" or "lab"
-    is_open: bool  # opens_at <= clock_timestamp() < closes_at, judged by the database
+class SittingRef:
+    """The student's own sitting that a request names, with what its evaluation allows (section 15)."""
+    lab_session_id: int
+    kind: str                   # "exam" or "practice"
+    in_time: bool               # judged by the database: a Submit by when it reached the server (D-392), a Run now
+    locked: bool
+    languages: tuple[str, ...]  # of its evaluation, as jobs.language has them
+    has_problem: bool           # its evaluation holds the problem of the request
+    submits: int                # of that problem in this sitting so far; counted for a Submit of an exam only
 
 
 @dataclass(frozen=True)
@@ -130,7 +140,7 @@ class Refs:
     """What validate() needs from the database, read in one transaction by submit()."""
     types: Mapping[str, WorkloadType]  # every workload_types row by type_code
     problem: Problem | None            # the integer problem_id's problem; None when there is none
-    session: Session | None            # the integer lab_session_id's session; None when there is none
+    sitting: SittingRef | None         # the user's sitting that sitting_id names; None for an unknown or foreign one
     cpu_max: int                       # total - reserved of the cpu row
     ram_max: int                       # total - reserved of the ram row
     vram_max: int                      # the largest total - reserved of a GPU row; 0 with no GPU row
@@ -152,22 +162,24 @@ class _Profile:
 
 
 def validate(req: SubmitRequest, source: object, refs: Refs, config: Config) -> Accepted:
-    """Accepted for a request that passes every rule, or ApiError(400, error, field) naming the first field that
+    """Accepted for a request that passes every rule, or ApiError(status, error, field) naming the first field that
     does not. source is the path of the spooled upload (D-90), read only once every other field has passed; any
-    value that is not a Path is refused. need_class is 1 for an open exam session and the workload type's default
-    otherwise; the user's role is never read (FR-01).
+    value that is not a Path is refused. need_class is 1 in a sitting of an exam, 2 in one of a practice evaluation
+    and the workload type's default outside a sitting; the user's role is never read (FR-01).
 
     code_eval, code_run and python_ml have a profile (PRODUCT_SPEC section 12, D-165): a vector field not sent
     takes the profile's value, and one sent must lie between today's minimum and the profile's. Every value, the
     profile's included, must then fit this server: cpu, ram and vram the allocatable maxima, time_limit_s the type's
     maximum (D-195). The benchmark types send all four, each within today's bounds."""
     type_code, workload = _workload_type(req.workload_type, refs)
-    problem = _problem(type_code, req.problem_id, refs)
-    session = _session(req.lab_session_id, refs)
+    sitting = _sitting(type_code, req.sitting_id, refs)
+    problem = _problem(type_code, req.problem_id, sitting, refs)
     inputs = _inputs(type_code, req.inputs, problem, config)
     gpu = _ml_profile(type_code, req.ml_profile, refs)
-    file_name = _file_name(type_code, req.source_name)
-    profile = _profile(type_code, file_name, problem, inputs, gpu, config)
+    file_name = _file_name(type_code, req.source_name, sitting)
+    if sitting is not None:
+        check_submits(sitting)
+    profile = _profile(type_code, file_name, problem, inputs, gpu, refs, config)
     if profile is not None and problem is not None and profile.time_limit_s > workload.max_time_limit_s:
         raise _bad("problem_id", f"has limits above the maximum for {type_code}")  # the guard of D-201
     why = None if profile is None else f"the profile for {type_code}"
@@ -182,7 +194,7 @@ def validate(req: SubmitRequest, source: object, refs: Refs, config: Config) -> 
     cpu = _resolve("cpu_millicores", req.cpu_millicores, CPU_MIN_MILLICORES,
                    None if profile is None else profile.vector.cpu_millicores, why, refs.cpu_max, "allocatable maximum")
     _source(source, file_name, type_code == ML, config)
-    need_class = 1 if session is not None and session.kind == "exam" else workload.default_need_class
+    need_class = workload.default_need_class if sitting is None else SITTING_CLASS[sitting.kind]
     return Accepted(need_class, file_name, Vector(cpu, ram_mib, vram_mib), time_limit_s)
 
 
@@ -196,22 +208,31 @@ def derived_time_limit_s(file_name: str, inputs: int, per_input_ms: int, config:
     return -(-total_ms // 1000) + 2
 
 
+def judge_profile(file_name: FileName, problem: Problem, config: Config) -> tuple[Vector, int]:
+    """A Submit's vector and time limit (section 12): JUDGE_CPU_MILLICORES, its problem's memory, and every case. A rejudge
+    gets the same, as the problem is by then."""
+    return (Vector(config.judge_cpu_millicores, problem.memory_limit_mib, 0),
+            derived_time_limit_s(file_name, problem.cases, problem.time_limit_ms, config))
+
+
 def _ms(seconds: float) -> int:
     return round(seconds * 1000)
 
 
-def _profile(type_code: str, file_name: FileName, problem: Problem | None, inputs: int, gpu: bool,
+def _profile(type_code: str, file_name: FileName, problem: Problem | None, inputs: int, gpu: bool, refs: Refs,
              config: Config) -> _Profile | None:
     """The profile of section 12, None for a benchmark type. A Submit gets JUDGE_CPU_MILLICORES and its problem's
     memory, a Run its language's profile, both a derived time limit over every case or input (a Run without inputs
-    runs once, D-194); python_ml the CPU or the GPU profile."""
+    runs once, D-194); python_ml the CPU or the GPU profile. A Run in the playground, so without a problem, gets the
+    server's memory per judge slot when that is more (D-335): as many of them as the CPU takes at once then fit."""
     if type_code == CODE_EVAL:
         if problem is None:
             raise RuntimeError("a code_eval without its problem reached _profile(): _problem() refuses it")
-        return _Profile(Vector(config.judge_cpu_millicores, problem.memory_limit_mib, 0),
-                        derived_time_limit_s(file_name, problem.cases, problem.time_limit_ms, config))
+        return _Profile(*judge_profile(file_name, problem, config))
     if type_code == CODE_RUN:
         cpu, ram = config.profile(RUN_PROFILES[file_name])
+        if problem is None:
+            ram = max(ram, refs.ram_max // max(1, refs.cpu_max // config.judge_cpu_millicores))
         per_input_ms = problem.time_limit_ms if problem is not None else _ms(config.playground_input_s)
         return _Profile(Vector(cpu, ram, 0), derived_time_limit_s(file_name, max(inputs, 1), per_input_ms, config))
     if type_code == ML:
@@ -233,8 +254,38 @@ def _workload_type(value: object, refs: Refs) -> tuple[str, WorkloadType]:
     return value, workload
 
 
-def _problem(type_code: str, value: object, refs: Refs) -> Problem | None:
-    """Required for code_eval, optional for code_run (a Run inside a problem, D-163), empty for every other type."""
+def check_sitting(sitting: SittingRef | None) -> SittingRef:
+    """The sitting takes a job: it is the student's own, in time and not locked. What validate() asks first, submit() asks
+    again under the lock of the sitting's row, which decides."""
+    if sitting is None:
+        raise ApiError(404, "does not exist", "sitting_id")
+    if not sitting.in_time:
+        raise ApiError(409, "has ended", "sitting_id")
+    if sitting.locked:
+        raise ApiError(409, "is locked", "sitting_id")
+    return sitting
+
+
+def check_submits(sitting: SittingRef) -> None:
+    """A Submit of the problem is left; asked again under the lock too."""
+    if sitting.submits >= SUBMITS_MAX:
+        raise ApiError(409, f"has no Submits left: an exam allows {SUBMITS_MAX} of each problem", "problem_id")
+
+
+def _sitting(type_code: str, value: object, refs: Refs) -> SittingRef | None:
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise _bad("sitting_id", "must be an integer")
+    sitting = check_sitting(refs.sitting)
+    if type_code not in (CODE_EVAL, CODE_RUN):  # nothing else passes the class-1 jobs of an exam
+        raise _bad("workload_type", f"must be {CODE_EVAL} or {CODE_RUN} in a sitting")
+    return sitting
+
+
+def _problem(type_code: str, value: object, sitting: SittingRef | None, refs: Refs) -> Problem | None:
+    """Required for code_eval and in a sitting, optional for another code_run (a Run inside a problem, D-163), empty for
+    every other type. In a sitting one that its evaluation does not hold is like one that does not exist."""
     if type_code not in (CODE_EVAL, CODE_RUN):
         if value is not None:
             raise _bad("problem_id", f"must be empty for {type_code}")
@@ -242,24 +293,16 @@ def _problem(type_code: str, value: object, refs: Refs) -> Problem | None:
     if value is None:
         if type_code == CODE_EVAL:
             raise _bad("problem_id", "is required for code_eval")
+        if sitting is not None:
+            raise _bad("problem_id", "is required in a sitting")
         return None
     if type(value) is not int:
         raise _bad("problem_id", "must be an integer")
+    if sitting is not None and not sitting.has_problem:
+        raise ApiError(404, "does not exist", "problem_id")
     if refs.problem is None:
         raise _bad("problem_id", "does not exist")
     return refs.problem
-
-
-def _session(value: object, refs: Refs) -> Session | None:
-    if value is None:
-        return None
-    if type(value) is not int:
-        raise _bad("lab_session_id", "must be an integer")
-    if refs.session is None:
-        raise _bad("lab_session_id", "does not exist")
-    if not refs.session.is_open:
-        raise _bad("lab_session_id", "is not open")
-    return refs.session
 
 
 def _resolve(field: str, sent: object, low: int, profile: int | None, profile_why: str | None, most: int,
@@ -284,14 +327,18 @@ def _resolve(field: str, sent: object, low: int, profile: int | None, profile_wh
     return value
 
 
-def _file_name(type_code: str, name: object) -> FileName:
-    """Only the extension matters; the name itself is never stored or used in a path (D-76)."""
+def _file_name(type_code: str, name: object, sitting: SittingRef | None) -> FileName:
+    """Only the extension matters; the name itself is never stored or used in a path (D-76). In a sitting it must be of a
+    language that the evaluation allows."""
     if name is None or name == "":
         raise _bad("source_name", "is required")
-    table = ML_FILES if type_code == ML else CODE_FILES
+    table: dict[str, FileName] = ML_FILES if type_code == ML else CODE_FILES
+    if sitting is not None:
+        table = {ending: stored for ending, stored in table.items() if LANGUAGE_OF[stored] in sitting.languages}
     found = table.get(name.rpartition(".")[2]) if isinstance(name, str) and "." in name else None
     if found is None:
-        raise _bad("source_name", "must end in .py or .zip" if type_code == ML else "must end in .c, .cpp, .java or .py")
+        *others, last = [f".{ending}" for ending in table]
+        raise _bad("source_name", "must end in " + (f"{', '.join(others)} or {last}" if others else last))
     return found
 
 

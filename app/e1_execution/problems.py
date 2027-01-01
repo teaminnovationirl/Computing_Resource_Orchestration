@@ -462,7 +462,8 @@ def _remove(folder: Path) -> None:
 
 def publish_problems(problem_ids: Sequence[int], by: str) -> None:
     """E1Port.publish_problems(): the problems named become bank problems, all of them or, with NotFound for an unknown
-    one, none. The rows are locked in id order and only a private one is written, so a repeat changes nothing."""
+    one, none. Only a private one is written, so a repeat changes nothing; one that belongs to an exam whose cases are
+    hidden is refused by the database (EV003)."""
     assert_outside_tx("e1.publish_problems")
     ids = sorted(set(problem_ids))
     if not ids:
@@ -472,13 +473,17 @@ def publish_problems(problem_ids: Sequence[int], by: str) -> None:
 
 
 def _publish(ids: list[int]) -> list[int]:
+    """Beside E2's create(), which puts the same problems into an exam (D-391). FOR NO KEY UPDATE: create() holds EV003's
+    lock of a problem and needs the problem's row FOR KEY SHARE for its foreign key, while this holds the row and then
+    needs that lock; with FOR UPDATE the two would wait for each other. One UPDATE a problem, in id order: one over all
+    of them would take EV003's locks in the table's order."""
     with tx("E1") as t:
         found = dict(t.execute("SELECT problem_id, visibility FROM problems WHERE problem_id = ANY(%s) "
-                               "ORDER BY problem_id FOR UPDATE", (ids,)).fetchall())
+                               "ORDER BY problem_id FOR NO KEY UPDATE", (ids,)).fetchall())
         unknown = [str(n) for n in ids if n not in found]
         if unknown:
             raise NotFound(f"no problem {', '.join(unknown)}")
         private = [n for n in ids if found[n] != "bank"]
-        if private:
-            t.execute("UPDATE problems SET visibility = 'bank' WHERE problem_id = ANY(%s)", (private,))
+        for problem_id in private:
+            t.execute("UPDATE problems SET visibility = 'bank' WHERE problem_id = %s", (problem_id,))
         return private

@@ -20,6 +20,7 @@ from app.e4_monitoring.auth import Caller, Scope, token_hash
 from app.e4_monitoring.hub import (CONTROL_MAX, DRAIN_BATCH, ENDS_KEPT, INBOX_MAX, PING_EVERY_S, QUERIES_AT_ONCE,
                                    QUEUE_MAX, RECHECK_S, REPLACED, SERVER_ERROR, SLOW, TRY_AGAIN,
                                    UNAUTHENTICATED_AN_ADDRESS, UNAUTHORIZED, Hub)
+from app.e4_monitoring.liveness import E4Service
 from tests.e4.sockets import Driver, Page, Tokens, page_of
 from tests.e4.support import until
 from tests.helpers import logged
@@ -287,6 +288,58 @@ def test_a_student_in_a_lab_sitting_gets_only_the_sittings_job_events_and_its_ev
     assert got[1].keys() == ENVELOPE | {"type", "lab_session_id", "kind", "at"}
     fake.settle()
     assert page.waiting() == []
+
+
+def test_a_student_hears_of_their_own_sitting_only(fake: Driver, tokens: Tokens):
+    """E2-8: what concerns one student goes out as a sitting event. Catches one that no topic takes, one that the lab scope
+    keeps back (it filters job events), one that reaches another student, and a field beside the four."""
+    mine = fake.connect()
+    mine.auth(tokens.add("S1", "student", Scope(sitting_id=7, lab_session_id=3, lab=True)))
+    other = page_of(fake, tokens, "S2")
+    for kind in ("join", "end"):
+        fake.hub.publish({"type": "sitting", "sitting_id": 7, "user_id": "S1", "kind": kind, "at": at(1), "reason": "faculty",
+                          "bound_token_hash": "a" * 64})
+    got = mine.receive_many(2)
+    assert [(message["topic"], message["sitting_id"], message["kind"]) for message in got] == [
+        ("user:S1", 7, "join"), ("user:S1", 7, "end")]  # neither replaces the other
+    assert got[0].keys() == ENVELOPE | {"type", "sitting_id", "kind", "at"}
+    fake.settle()
+    assert other.waiting() == []
+
+
+def test_the_end_of_an_exam_closes_its_students_sockets_in_one_callback(hubs: Callable[..., Driver], tokens: Tokens,
+                                                                        monkeypatch: pytest.MonkeyPatch):
+    """E2-8: End now ends up to 5,000 sittings. Catches one callback and one remembered end a student: past ENDS_KEPT of
+    them every page that logs in at that moment would be closed 1013, and the loop would pass over its sockets once for
+    each student. Everybody else's socket stays."""
+    read, gate = threading.Event(), threading.Event()
+    slow = {"S3"}
+
+    def load(hashed: str | None, address: str) -> Caller:
+        caller = tokens.load(hashed, address)
+        if caller.user is not None and caller.user.user_id in slow:
+            read.set()
+            gate.wait(10)
+        return caller
+
+    driver = hubs(load=load)
+    writing = [page_of(driver, tokens, user_id) for user_id in ("S1", "S1", "S2")]
+    teacher = page_of(driver, tokens, "FAC001", "faculty")
+    arriving = driver.connect()
+    arriving.send({"type": "auth", "token": tokens.add("S3")})
+    assert read.wait(10)
+    posted: list[object] = []
+    real = driver.hub._post
+    monkeypatch.setattr(driver.hub, "_post", lambda fn: (posted.append(fn), real(fn)))
+    service = E4Service(cast(Any, None), driver.hub.publish, driver.hub.close_users)
+    service.sittings_ended(["S1", "S2", *(f"X{n}" for n in range(5 * ENDS_KEPT))])
+    service.sittings_ended([])
+    assert [page.closed() for page in writing] == [UNAUTHORIZED] * 3
+    assert len(posted) == 1
+    gate.set()
+    hello = arriving.receive()
+    assert hello is not None and hello["type"] == "hello"
+    assert driver.users() == {"FAC001": 1, "S3": 1} and teacher.waiting() == []
 
 
 # --- the inbox --------------------------------------------------------------------------------------------------------

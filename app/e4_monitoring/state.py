@@ -23,9 +23,10 @@ from app.common.ports import engines
 
 JobState = Literal["queued", "admitted", "allocated", "running", "completed", "failed", "cancelled", "released"]
 
-_MOVE: Final = "UPDATE jobs SET state = %s WHERE job_id = %s RETURNING user_id, clock_timestamp()"
+_MOVE: Final = ("UPDATE jobs SET state = %s WHERE job_id = %s "
+                "RETURNING user_id, clock_timestamp(), sitting_id, rejudge_of")
 _MOVE_IF: Final = ("UPDATE jobs SET state = %s WHERE job_id = %s AND state = %s "
-                   "RETURNING user_id, clock_timestamp()")
+                   "RETURNING user_id, clock_timestamp(), sitting_id, rejudge_of")
 
 
 def set_actor(t: Tx, actor: Engine, reason: str) -> None:
@@ -57,8 +58,9 @@ def transition(t: Tx, job_id: int, to_state: JobState, actor: Engine, reason: st
     empty actor or reason; a deadlock, which retrying() repeats).
 
     On success the job_state event is published once the transaction commits, never after a
-    rollback. extra adds fields to it but never replaces type, job_id, user_id, state, reason or at
-    (D-62)."""
+    rollback. A job of a sitting has its sitting_id in it, a rejudge the job it judges again, rejudge_of
+    (E2-8); no other job has the two keys. extra adds fields but never replaces one of these or type,
+    job_id, user_id, state, reason or at (D-62)."""
     conn = t.cur.connection
     # t.finished first: a finished Tx's connection may be back in the pool and inside another thread's
     # transaction, where its status reads open (D-135).
@@ -70,6 +72,7 @@ def transition(t: Tx, job_id: int, to_state: JobState, actor: Engine, reason: st
     at: datetime = row[1]
     event: dict[str, Any] = {**(extra or {}), "type": "job_state", "job_id": job_id, "user_id": user_id,
                              "state": to_state, "reason": reason, "at": at.isoformat()}
+    event |= {key: value for key, value in (("sitting_id", row[2]), ("rejudge_of", row[3])) if value is not None}
     # Message 12, only once COMMIT is done. A partial, not a lambda: if the push fails, tx() logs
     # the hook's repr, which then names the job (D-47).
     t.after_commit(partial(_publish, event))
@@ -83,7 +86,7 @@ def _publish(event: dict[str, Any]) -> None:
 def _move(t: Tx, own: Tx, job_id: int, to_state: JobState, actor: Engine, reason: str,
           expected: JobState | None) -> TupleRow:
     """The UPDATE of transition() on its own cursor own, inside the caller's transaction t;
-    returns (user_id, database time) or raises as transition() documents."""
+    returns (user_id, database time, sitting_id, rejudge_of) or raises as transition() documents."""
     conn = t.cur.connection
     try:
         with t.savepoint():  # an illegal move leaves the transaction usable (D-48, D-67)

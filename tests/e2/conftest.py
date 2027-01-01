@@ -17,9 +17,9 @@ from tests.helpers import OffsetClock, TempDb, load_seed, spooled
 
 @pytest.fixture
 def seeded(db: TempDb) -> TempDb:
-    """A fresh database with db/seed.sql and db/demo.sql loaded: the six workload types, students 01FE24BCS901 and 902,
-    FAC001, ADM001, lab sessions 7 (exam) and 8 (lab), both open, problem 12 and the S0 capacity; job
-    ids start at 1042."""
+    """A fresh database with db/seed.sql and db/demo.sql loaded: the workload types, students 01FE24BCS901 and 902,
+    FAC001, ADM001, exam 7 (a draft, open to all once published) with private problem 12, practice evaluation 8
+    (published) with bank problem 13, and the S0 capacity; job ids start at 1042."""
     with psycopg.connect(db.owner_url, autocommit=True) as conn:
         load_seed(conn)
     return db

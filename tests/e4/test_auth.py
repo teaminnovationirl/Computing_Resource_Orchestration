@@ -16,13 +16,15 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.common.errors import ApiError
+from app.common.types import User
+from app.e2_scheduling import E2Service
 from app.e4_monitoring import auth as auth_module
 from app.e4_monitoring.api import install
 from app.e4_monitoring.auth import (ANYONE, BCRYPT_COST, BUSY, LAB_IN_PROGRESS, LOGIN_FAILED, LOGIN_REQUIRED, PUBLIC,
                                     ROLE_REFUSED, SESSIONS_MAX, STAFF, Access, Auth, Caller, RouteClass, Scope,
-                                    access, check_class, new_password)
+                                    access, check_class, new_password, token_hash)
 from tests.e4.support import CHEAP_COST, CHEAP_DUMMY, Checks, Hashes, bearer, drive, make_account, make_person
-from tests.helpers import TempDb, wait_until_waiting
+from tests.helpers import TempDb, make_evaluation, time_passes, wait_until_waiting
 
 SESSIONS = "SELECT token_hash, user_id, expires_at FROM login_sessions WHERE user_id = %s ORDER BY expires_at"
 
@@ -210,6 +212,32 @@ def test_a_login_keeps_at_most_ten_sessions_a_user(client, db):
     with _owner(db) as conn:
         assert len(conn.execute(SESSIONS, (user_id,)).fetchall()) == SESSIONS_MAX
     assert [client.get("/api/me", headers=bearer(t)).status_code for t in tokens] == [401, 401] + [200] * SESSIONS_MAX
+
+
+def test_ten_logins_elsewhere_never_free_the_login_of_an_open_lab_sitting(client, db, config):
+    """R1 (D-390): E4-8 lets the bound login end 2 minutes after the deadline, so by expires_at it would be the first that
+    the cap drops, and bind() would then take any other PC: a student would pass the sitting on without the teacher. Once
+    the sitting has ended, or its time is up, the cap drops that login like any other."""
+    e2, exam = E2Service(config), make_evaluation()
+    for over in ("ended", "time is up"):
+        user_id, password = make_account()
+        token = _login(client, user_id, password)
+        sitting = e2.join(User(user_id, "student"), exam, token_hash(token), "10.0.0.5")
+        with _owner(db) as conn:
+            conn.execute("UPDATE login_sessions SET expires_at = %s + interval '2 minutes' WHERE token_hash = %s",
+                         (sitting.deadline, token_hash(token)))
+        others = [_login(client, user_id, password) for _ in range(SESSIONS_MAX)]
+        assert client.get("/api/me", headers=bearer(token)).status_code == 200
+        assert not any(e2.bind(sitting.sitting_id, token_hash(other)) for other in others)
+        with _owner(db) as conn:
+            kept = [row[0] for row in conn.execute(SESSIONS, (user_id,)).fetchall()]
+        assert len(kept) == SESSIONS_MAX and token_hash(others[-1]) in kept and token_hash(others[0]) not in kept
+        if over == "ended":
+            e2.end_sitting(sitting.sitting_id, user_id)
+        else:
+            time_passes(db, exam, 3601)
+        _login(client, user_id, password)
+        assert client.get("/api/me", headers=bearer(token)).status_code == 401
 
 
 def test_a_login_deletes_the_users_expired_sessions(client, db):

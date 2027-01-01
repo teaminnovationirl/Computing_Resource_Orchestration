@@ -6,13 +6,15 @@ transaction, so engines import it from app.e4_monitoring.state.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path  # at run time: typing.get_type_hints() resolves the port's annotations (test_ports)
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
-from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
-                              Snapshot, SubmitRequest, SubmitResult, User, Vector)
+from app.common.types import (AdmissionState, AlreadyReleased, Committed, Extended, Limits, QueueEntry, Refused, Released,
+                              Sitting, Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 
 class E3Port(Protocol):
@@ -42,6 +44,37 @@ class E2Port(Protocol):
         E4 to answer 409 before it reads an upload byte; E4 must therefore read workload_type before the file part.
         submit()'s check under E2's lock still decides."""
         ...
+    # A sitting's life (E2-8, PRODUCT_SPEC sections 11, 13 and 19). Each call is one transaction; ApiError 404 for an
+    # unknown id. Whose evaluation or sitting it is, E4 has checked before the call
+    def join(self, user: User, lab_session_id: int, token_hash: str, client_ip: str) -> Sitting: ...
+    def start(self, user: User, lab_session_id: int) -> Sitting: ...
+    def end_sitting(self, sitting_id: int, by: str) -> Sitting: ...        # by: the user_id of its student or of staff
+    def bind(self, sitting_id: int, token_hash: str) -> bool: ...          # False = another login has the sitting
+    def record_flags(self, sitting_id: int, counts: Mapping[str, int]) -> bool: ...  # False = not kept: too soon, too many
+    # What a teacher does to a lab evaluation (section 13). by is the user_id who asked. A request_id applies once within its
+    # evaluation: a repeat gets the first one's answer, another control under it a 409. ApiError 409 when the state does not
+    # allow it, with the reason; whose evaluation it is, E4 has checked
+    def extend(self, lab_session_id: int, seconds: int, by: str, request_id: UUID, user_id: str | None = None) -> Extended: ...
+    def give_time_back(self, lab_session_id: int, by: str, request_id: UUID) -> Extended: ...  # what an outage took
+    def end_now(self, lab_session_id: int, by: str, request_id: UUID) -> int: ...              # the sittings it ended
+    def undo_end_now(self, lab_session_id: int, by: str, request_id: UUID) -> Extended: ...
+    def reschedule(self, lab_session_id: int, opens_at: datetime, closes_at: datetime, by: str, request_id: UUID) -> None: ...
+    def cancel_evaluation(self, lab_session_id: int, by: str, request_id: UUID) -> None: ...
+    def lock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None: ...
+    def unlock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None: ...
+    def move(self, sitting_id: int, by: str, request_id: UUID) -> None:
+        """The sitting is bound to nobody, so the student's next login binds it. E4 ends the student's logins first, or the
+        old PC binds it again."""
+        ...
+    def reopen(self, sitting_id: int, by: str, request_id: UUID, seconds: int = 0) -> Sitting: ...
+    def announce(self, lab_session_id: int, text: str, by: str, request_id: UUID) -> None: ...
+    def release_evaluation(self, lab_session_id: int, results: bool | None, cases: bool, by: str, request_id: UUID) -> None:
+        """results True shows the students their scores, False holds them, None leaves that as it is. cases True shows the
+        hidden cases and ends the evaluation for good."""
+        ...
+    def rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> list[int]: ...  # the new job_ids
+    def cancel_rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> int: ...  # how many waited
+    def record_publication(self, lab_session_id: int, by: str) -> list[int]: ...  # the problems for E1's publish_problems()
 
 
 class E1Port(Protocol):
@@ -66,6 +99,10 @@ class E4Port(Protocol):
         (the sweep has it already), an ended attempt, or a job no longer running (E4-5's decision 4)."""
         ...
     def publish(self, event: dict[str, Any]) -> None: ...    # message 12; outside transactions only
+    def sittings_ended(self, user_ids: Collection[str]) -> None:
+        """E2's lab sittings of these students have ended: their pages' sockets close, since each may see more now than
+        its evaluation (PRODUCT_SPEC section 19). Returns at once, whatever their number."""
+        ...
 
 
 @dataclass

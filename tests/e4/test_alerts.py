@@ -30,7 +30,8 @@ RAISED: Final = {
     "sandbox_not_removed", "dispatch_failed", "supervisor_failed", "attempt_end_refused", "attempt_left_for_recovery",
     "attempt_given_back", "release_failed", "job_files_refused", "sandbox_failing", "admission_pause_failed",
     "stop_not_confirmed", "submit_commit_unknown", "queue_resync", "recover_failing", "allocation_leak", "job_stuck",
-    "server_restarted", "restart_during_evaluation", "workers_lost", "login_failures", "watchdog_silent"}
+    "server_restarted", "restart_during_evaluation", "workers_lost", "login_failures", "watchdog_silent",
+    "evaluation_downtime", "evaluation_ended_now", "evaluation_extended"}
 
 
 def alert(kind: str, job_id: int | None = None, **extra: Any) -> dict[str, Any]:

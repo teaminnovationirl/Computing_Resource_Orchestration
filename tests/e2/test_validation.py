@@ -2,9 +2,10 @@
 as a spooled file since E2-5 (D-90): the same checks and the same expected results as with bytes.
 
 The oracle comes from the baseline and the seed, never from the code under test: S0's allocatable
-maxima (28,800 millicores, 117,964 MiB, 14,745 MiB of VRAM), the seed's workload types, lab sessions 7
-(exam) and 8 (lab), both open, problem 12, and the §12 sample. The first tests call validate() alone;
-the rest run submit() on a seeded database with tmp_path as DATA_DIR.
+maxima (28,800 millicores, 117,964 MiB, 14,745 MiB of VRAM), the seed's workload types, exam 7 with problem 12
+and practice evaluation 8 with problem 13, both open, and the §12 sample, a Submit in a sitting of that exam
+(E2-8; test_sitting_submit.py has the rest of a sitting's rules). The first tests call validate() alone; the
+rest run submit() on a seeded database with tmp_path as DATA_DIR.
 """
 from __future__ import annotations
 
@@ -32,9 +33,11 @@ from app.common.errors import ApiError
 from app.common.types import QueueEntry, RunInput, SubmitRequest, SubmitResult, User, Vector
 from app.config import Config
 from app.e2_scheduling import E2Service, service, validation
-from app.e2_scheduling.validation import Accepted, Problem, Refs, Session, WorkloadType, validate
+from app.e2_scheduling.evaluations import publish
+from app.e2_scheduling.validation import Accepted, Problem, Refs, SittingRef, WorkloadType, validate
 from scripts.capacity import Row, apply
-from tests.helpers import TempDb, assert_invariants, link_folder, make_user, spooled, zip_of
+from tests.helpers import (TempDb, assert_invariants, link_folder, make_evaluation, make_user, sit, spooled, time_passes,
+                           zip_of)
 
 Spool = Callable[[bytes], Path]
 
@@ -48,19 +51,20 @@ PY_SOURCE = "print('r\u00e9sultat', 42)\n".encode()
 NOT_UTF8 = b"int main(void) { return 0; } /* \xff\xfe */\n"
 # E2-7: a Submit's ram_mib is at most its problem's memory_limit_mib (256 for problem 12), and python_ml asks
 # for VRAM only with the GPU profile (PRODUCT_SPEC section 12, D-165). The benchmark types keep explicit vectors.
-SAMPLE = SubmitRequest("code_eval", 1000, 256, 0, 5, problem_id=12, lab_session_id=7, source_name="prog.c")
+# E2-8: the sample names STUDENT's sitting of exam 7, which seeded() makes: sitting 1.
+SAMPLE = SubmitRequest("code_eval", 1000, 256, 0, 5, problem_id=12, sitting_id=1, source_name="prog.c")
 ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip", ml_profile="gpu")
 ML_PY = dataclasses.replace(ML, source_name="train.py")
 ML_VECTOR = Vector(2000, 4096, 1024)
 RUN = SubmitRequest("code_run", 1000, 512, 0, 10, source_name="main.py")
 CPU_BOUND = SubmitRequest("cpu_bound", 1000, 512, 0, 5, source_name="prog.c")
 GPU_BOUND = dataclasses.replace(CPU_BOUND, workload_type="gpu_bound")
-TYPES = {"code_eval": WorkloadType(2, 300), "code_run": WorkloadType(3, 300), "cpu_bound": WorkloadType(3, 600),
+TYPES = {"code_eval": WorkloadType(3, 300), "code_run": WorkloadType(3, 300), "cpu_bound": WorkloadType(3, 600),
          "mem_bound": WorkloadType(3, 600), "gpu_bound": WorkloadType(3, 1800), "mixed": WorkloadType(3, 600),
          "python_ml": WorkloadType(3, 3600)}
 PROBLEM_12 = Problem(time_limit_ms=1000, memory_limit_mib=256, cases=10)
-S0 = Refs(types=TYPES, problem=PROBLEM_12, session=Session("exam", True), cpu_max=28800, ram_max=117964,
-          vram_max=14745)
+EXAM_7 = SittingRef(7, "exam", in_time=True, locked=False, languages=("c", "cpp", "java", "py"), has_problem=True, submits=0)
+S0 = Refs(types=TYPES, problem=PROBLEM_12, sitting=EXAM_7, cpu_max=28800, ram_max=117964, vram_max=14745)
 DEFAULTS = Config()
 CODE_TYPES = ["code_eval", "code_run", "cpu_bound", "mem_bound", "gpu_bound", "mixed"]
 CODE_EXTENSIONS = "must end in .c, .cpp, .java or .py"
@@ -87,12 +91,18 @@ def unicode_path_zip(stored: str, extracted: str) -> bytes:
 ML_ZIP = zip_of({"main.py": b"print('trained')\n", "data/train.csv": b"x,y\n1,2\n"})
 
 
-def refusal(req: SubmitRequest, source: Any, refs: Refs = S0, config: Config = DEFAULTS) -> tuple[str | None, str]:
-    """The (field, error) of the 400 that validate() raises."""
+def verdict(req: SubmitRequest, source: Any, refs: Refs = S0, config: Config = DEFAULTS) -> tuple[int, str | None, str]:
+    """The (status, field, error) that validate() raises."""
     with pytest.raises(ApiError) as caught:
         validate(req, source, refs, config)
-    assert caught.value.status == 400
-    return caught.value.field, caught.value.error
+    return caught.value.status, caught.value.field, caught.value.error
+
+
+def refusal(req: SubmitRequest, source: Any, refs: Refs = S0, config: Config = DEFAULTS) -> tuple[str | None, str]:
+    """The (field, error) of the 400 that validate() raises."""
+    status, field, error = verdict(req, source, refs, config)
+    assert status == 400
+    return field, error
 
 
 # ---- validate() alone -------------------------------------------------------------------------------
@@ -119,7 +129,7 @@ def test_an_empty_name_or_a_missing_source_is_named(spool: Spool):
     assert refusal(SAMPLE, None) == ("source", "is required")
 
 
-@pytest.mark.parametrize("field", ["problem_id", "lab_session_id", "time_limit_s", "ram_mib", "vram_mib",
+@pytest.mark.parametrize("field", ["problem_id", "sitting_id", "time_limit_s", "ram_mib", "vram_mib",
                                    "cpu_millicores"])
 @pytest.mark.parametrize("value", [True, 512.0, "512"], ids=["bool", "float", "text"])
 def test_an_integer_field_refuses_bool_float_and_text(spool: Spool, field: str, value: object):
@@ -177,23 +187,29 @@ def test_vram_must_be_0_when_the_host_has_no_gpu(spool: Spool):
 
 
 def test_the_first_failing_field_is_reported_in_plan_order(spool: Spool):
-    """Catches checks run in another order: every field starts bad, and each fix moves the 400 on to
+    """Catches checks run in another order: every field starts bad, and each fix moves the refusal on to
     the next field of plan 8.1 as D-193 orders them: the inputs and ml_profile, cheap checks made before
-    the file is read, then source_name, which the profiles' vector fields need, and source last."""
-    req = SubmitRequest("no_such_type", 99, 63, -1, 0, problem_id=999, lab_session_id=8, source_name="prog.h",
+    the file is read, then source_name, which the profiles' vector fields need, and source last. E2-8: the
+    sitting comes before the problem, which it may not hold, and the Submits left after the file's name."""
+    req = SubmitRequest("no_such_type", 99, 63, -1, 0, problem_id=999, sitting_id=1, source_name="prog.h",
                         inputs=(RunInput(spool(b"7\n")),), ml_profile="gpu")
-    refs = dataclasses.replace(S0, problem=None, session=Session("lab", False))
+    sitting = SittingRef(8, "practice", in_time=False, locked=True, languages=("c",), has_problem=False, submits=30)
+    refs = dataclasses.replace(S0, problem=None, sitting=sitting)
     source = spool(b"")
-    seen: list[str | None] = []
-    for _ in range(11):
-        field, _error = refusal(req, source, refs)
-        seen.append(field)
+    seen: list[tuple[int, str | None]] = []
+    for _ in range(14):
+        status, field, _error = verdict(req, source, refs)
+        seen.append((status, field))
         if field == "workload_type":
             req = change(req, workload_type="code_eval")
-        elif field == "problem_id":
+        elif field == "sitting_id":  # its time first, then its lock
+            sitting = dataclasses.replace(sitting, in_time=True, locked=not sitting.in_time)
+            refs = dataclasses.replace(refs, sitting=sitting)
+        elif (status, field) == (400, "problem_id"):
             refs = dataclasses.replace(refs, problem=PROBLEM_12)
-        elif field == "lab_session_id":
-            refs = dataclasses.replace(refs, session=Session("lab", True))
+        elif field == "problem_id":  # the evaluation holds it, then a Submit is left
+            sitting = dataclasses.replace(sitting, has_problem=True, submits=30 if status == 404 else 0)
+            refs = dataclasses.replace(refs, sitting=sitting)
         elif field == "input_1":
             req = change(req, inputs=())
         elif field == "ml_profile":
@@ -210,8 +226,10 @@ def test_the_first_failing_field_is_reported_in_plan_order(spool: Spool):
             req = change(req, cpu_millicores=100)
         else:
             source = spool(C_SOURCE)
-    assert seen == ["workload_type", "problem_id", "lab_session_id", "input_1", "ml_profile", "source_name",
-                    "time_limit_s", "ram_mib", "vram_mib", "cpu_millicores", "source"]
+    assert seen == [(400, "workload_type"), (409, "sitting_id"), (409, "sitting_id"), (404, "problem_id"),
+                    (400, "problem_id"), (400, "input_1"), (400, "ml_profile"), (400, "source_name"),
+                    (409, "problem_id"), (400, "time_limit_s"), (400, "ram_mib"), (400, "vram_mib"),
+                    (400, "cpu_millicores"), (400, "source")]
     assert validate(req, source, refs, DEFAULTS) == Accepted(2, "prog.c", Vector(100, 64, 0), 5)
 
 
@@ -219,26 +237,27 @@ def test_problem_id_is_required_for_code_eval_and_empty_for_every_other_type(spo
     source = spool(C_SOURCE)
     assert refusal(SAMPLE, source, refs=dataclasses.replace(S0, problem=None)) == (
         "problem_id", "does not exist")
-    cpu = change(workload_type="cpu_bound", problem_id=None, lab_session_id=None)
+    cpu = change(workload_type="cpu_bound", problem_id=None, sitting_id=None)
     assert validate(cpu, source, S0, DEFAULTS) == Accepted(3, "prog.c", Vector(1000, 256, 0), 5)
     assert refusal(change(cpu, problem_id=12), source) == ("problem_id", "must be empty for cpu_bound")
     assert refusal(change(ML, problem_id=12), spool(ML_ZIP)) == ("problem_id", "must be empty for python_ml")
 
 
-def test_need_class_is_1_only_for_an_open_exam_session(spool: Spool):
-    """Catches class 1 for a lab session or for no session, and a session that is closed or unknown
-    taken as no session at all."""
+def test_need_class_is_1_only_for_an_open_sitting_of_an_exam(spool: Spool):
+    """Catches class 1 for a practice sitting or for none, a sitting that is over or unknown taken as no sitting
+    at all, and any other job let into an exam's class: only Runs and Submits belong to a sitting (section 15)."""
     source, archive = spool(C_SOURCE), spool(ML_ZIP)
     assert validate(SAMPLE, source, S0, DEFAULTS).need_class == 1
-    lab = dataclasses.replace(S0, session=Session("lab", True))
-    assert validate(change(lab_session_id=8), source, lab, DEFAULTS).need_class == 2
-    none = dataclasses.replace(S0, session=None)
-    assert validate(change(lab_session_id=None), source, none, DEFAULTS).need_class == 2
+    practice = dataclasses.replace(S0, sitting=dataclasses.replace(EXAM_7, lab_session_id=8, kind="practice"))
+    assert validate(SAMPLE, source, practice, DEFAULTS).need_class == 2
+    none = dataclasses.replace(S0, sitting=None)
+    assert validate(change(sitting_id=None), source, none, DEFAULTS).need_class == 3
     assert validate(ML, archive, none, DEFAULTS).need_class == 3
-    assert validate(change(ML, lab_session_id=7), archive, S0, DEFAULTS).need_class == 1
-    assert refusal(SAMPLE, source, refs=dataclasses.replace(S0, session=Session("exam", False))) == (
-        "lab_session_id", "is not open")
-    assert refusal(SAMPLE, source, refs=none) == ("lab_session_id", "does not exist")
+    for req, data in ((change(ML, sitting_id=1), archive), (change(CPU_BOUND, sitting_id=1), source)):
+        assert refusal(req, data) == ("workload_type", "must be code_eval or code_run in a sitting")
+    over = dataclasses.replace(S0, sitting=dataclasses.replace(EXAM_7, in_time=False))
+    assert verdict(SAMPLE, source, refs=over) == (409, "sitting_id", "has ended")
+    assert verdict(SAMPLE, source, refs=none) == (404, "sitting_id", "does not exist")
 
 
 CODE_NAMES = [("prog.c", "prog.c"), ("solution.cpp", "prog.cpp"), ("Solution.java", "Main.java"), ("main.py", "prog.py"),
@@ -252,7 +271,7 @@ def test_code_types_take_c_cpp_java_and_py_in_lower_case_only(spool: Spool, type
     """Catches a case-insensitive match (gcc compiles x.C as C++), a substring match (prog.c.exe), a zip
     outside python_ml, and a name used as a path: only the extension picks the stored name (D-76).
     code_run takes the same four languages (D-96)."""
-    base = change(workload_type=type_code, problem_id=12 if type_code == "code_eval" else None)
+    base = change(workload_type=type_code, problem_id=12 if type_code == "code_eval" else None, sitting_id=None)
     source = spool(C_SOURCE)
     for name, stored in CODE_NAMES:
         assert validate(change(base, source_name=name), source, S0, DEFAULTS).file_name == stored
@@ -458,6 +477,14 @@ def test_the_end_record_reader_finds_the_archive_at_its_file_offsets(spool: Spoo
 
 # ---- submit() on a seeded database ------------------------------------------------------------------
 
+@pytest.fixture
+def seeded(seeded: TempDb) -> TempDb:
+    """conftest.py's, with exam 7 published and STUDENT in it: SAMPLE's sitting."""
+    publish(7, "FAC001")
+    assert sit(7, STUDENT.user_id) == SAMPLE.sitting_id
+    return seeded
+
+
 def files_under(root: Path) -> set[str]:
     return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
@@ -488,21 +515,12 @@ def counts() -> tuple[int, int]:
     return row[0], row[1]
 
 
-def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Path, user: User = STUDENT) -> tuple[str | None, str]:
+def refused_by_submit(e2: E2Service, req: SubmitRequest, source: Path, user: User = STUDENT,
+                      status: int = 400) -> tuple[str | None, str]:
     with pytest.raises(ApiError) as caught:
         e2.submit(user, req, source)
-    assert caught.value.status == 400
+    assert caught.value.status == status
     return caught.value.field, caught.value.error
-
-
-def new_session(kind: str, opens_in: str, closes_in: str) -> int:
-    """A lab session of FAC001, its window relative to the database clock."""
-    with tx("E2") as cur:
-        row = cur.execute("INSERT INTO lab_sessions (faculty_id, kind, opens_at, closes_at) VALUES ('FAC001', %s, "
-                          "clock_timestamp() + %s::interval, clock_timestamp() + %s::interval) "
-                          "RETURNING lab_session_id", (kind, opens_in, closes_in)).fetchone()
-    assert row is not None
-    return row[0]
 
 
 def test_the_section_12_sample_queues_job_1042_with_its_payload_history_and_event(
@@ -516,7 +534,7 @@ def test_the_section_12_sample_queues_job_1042_with_its_payload_history_and_even
     assert files_under(tmp_path) == {f"{payload_path}/prog.c"}
     assert (tmp_path / payload_path / "prog.c").read_bytes() == C_SOURCE
     assert history(1042) == [(None, "queued", "E2", "submitted")]
-    assert seeded.stubs.hub.events == [{"type": "job_state", "job_id": 1042, "user_id": "01FE24BCS901",
+    assert seeded.stubs.hub.events == [{"type": "job_state", "job_id": 1042, "user_id": "01FE24BCS901", "sitting_id": 1,
                                         "state": "queued", "reason": "submitted", "at": submitted_at.isoformat()}]
     assert_invariants(settled=True)
 
@@ -572,18 +590,20 @@ def test_the_bounds_follow_the_capacity_loaded_in_resources(e2: E2Service, seede
 
 @pytest.mark.parametrize("user", [User("01FE24BCS902", "student"), User("FAC001", "faculty"),
                                   User("ADM001", "administrator")], ids=["student", "faculty", "administrator"])
-def test_need_class_comes_from_the_session_and_the_type_never_from_the_role(e2: E2Service, seeded: TempDb,
+def test_need_class_comes_from_the_sitting_and_the_type_never_from_the_role(e2: E2Service, seeded: TempDb,
                                                                            spool: Spool, user: User):
-    """Catches a class taken from the role, from a lab session, or recomputed after the INSERT: the
-    reply and the stored row must both carry the baseline's class."""
-    cpu = change(workload_type="cpu_bound", problem_id=None)
-    cases = [(change(lab_session_id=7), C_SOURCE, 1), (change(lab_session_id=8), C_SOURCE, 2),
-             (change(lab_session_id=None), C_SOURCE, 2), (cpu, C_SOURCE, 1),
-             (change(cpu, lab_session_id=None), C_SOURCE, 3), (change(ML_PY, lab_session_id=7), PY_SOURCE, 1),
-             (ML_PY, PY_SOURCE, 3)]
-    for req, source, expected in cases:
+    """Catches a class taken from the role, from a practice sitting, or recomputed after the INSERT: the
+    reply and the stored row must both carry the baseline's class. Only a student has a sitting (EV002)."""
+    outside = change(sitting_id=None)
+    cases = [(None, outside, C_SOURCE, 3), (None, change(outside, workload_type="cpu_bound", problem_id=None), C_SOURCE, 3),
+             (None, ML_PY, PY_SOURCE, 3)]
+    if user.role == "student":
+        cases += [(7, outside, C_SOURCE, 1), (8, change(outside, problem_id=13), C_SOURCE, 2)]
+    for evaluation, req, source, expected in cases:
         # a student has one active Submit and one python_ml job at a time (section 15): one student per case
         submitter = User(make_user("student"), "student") if user.role == "student" else user
+        if evaluation is not None:
+            req = change(req, sitting_id=sit(evaluation, submitter.user_id))
         if user.role == "student" and req.workload_type == "cpu_bound":  # staff's since D-207: 403, no job
             with pytest.raises(ApiError) as caught:
                 e2.submit(submitter, req, spool(source))
@@ -597,15 +617,19 @@ def test_need_class_comes_from_the_session_and_the_type_never_from_the_role(e2: 
 def test_every_refusal_writes_no_job_no_folder_and_no_event(e2: E2Service, seeded: TempDb, tmp_path: Path,
                                                             spool: Spool):
     """Catches a payload written before validation ends, a job inserted or queued for a refused request,
-    a session that closed an hour ago or opens in an hour taken as open, and a refused upload consumed:
-    each stays in the spool, untouched, for E4-3 to delete (D-90)."""
-    closed = new_session("exam", "-2 hours", "-1 hour")
-    future = new_session("exam", "1 hour", "2 hours")
+    a sitting that ended an hour ago or that is another student's taken as one's own open one, and a refused
+    upload consumed: each stays in the spool, untouched, for E4-3 to delete (D-90)."""
+    late, exam = User(make_user("student"), "student"), make_evaluation(opens_s=-60, closes_s=3600)
+    ended = sit(exam, late.user_id)
+    time_passes(seeded, exam, 7200)
+    for user, req, status, expected in [
+            (late, change(sitting_id=ended), 409, ("sitting_id", "has ended")),
+            (late, SAMPLE, 404, ("sitting_id", "does not exist")),  # STUDENT's
+            (STUDENT, change(sitting_id=999999), 404, ("sitting_id", "does not exist")),
+            (STUDENT, change(problem_id=13), 404, ("problem_id", "does not exist"))]:  # not of exam 7
+        assert refused_by_submit(e2, req, spool(C_SOURCE), user, status) == expected
     cases = [(change(workload_type="unknown"), C_SOURCE, ("workload_type", ONE_OF)),
-             (change(problem_id=999999), C_SOURCE, ("problem_id", "does not exist")),
-             (change(lab_session_id=closed), C_SOURCE, ("lab_session_id", "is not open")),
-             (change(lab_session_id=future), C_SOURCE, ("lab_session_id", "is not open")),
-             (change(lab_session_id=999999), C_SOURCE, ("lab_session_id", "does not exist")),
+             (change(problem_id=999999, sitting_id=None), C_SOURCE, ("problem_id", "does not exist")),
              (change(CPU_BOUND, time_limit_s=601), C_SOURCE, ("time_limit_s", "must be 1 to 600 (maximum for cpu_bound)")),
              (change(CPU_BOUND, vram_mib=14746), C_SOURCE, ("vram_mib", "must be 0 to 14745 (allocatable maximum of "
                                                             "the largest GPU)")),
@@ -616,7 +640,8 @@ def test_every_refusal_writes_no_job_no_folder_and_no_event(e2: E2Service, seede
                  "source", "must contain only stored or deflated entries")),
              (ML, zip_of({"main.py": b"1", "pkg": b"1", "pkg/a.py": b"1"}), (
                  "source", "must not contain a file and a folder of one name"))]
-    left: dict[Path, bytes] = {}
+    left = {path: path.read_bytes() for path in (tmp_path / "spool").iterdir()}
+    assert list(left.values()) == [C_SOURCE] * 4
     for req, source, expected in cases:
         path = spool(source)
         left[path] = source
@@ -640,7 +665,7 @@ def test_a_failed_insert_leaves_no_job_and_removes_the_payload_folder(e2: E2Serv
     does not log: a user_id that names nobody breaks the jobs foreign key. The upload had already moved, so
     nothing is left anywhere, and submit_failed names the user and the folder, with the traceback."""
     with pytest.raises(errors.ForeignKeyViolation):
-        e2.submit(User("nobody_here", "student"), SAMPLE, spool(C_SOURCE))
+        e2.submit(User("nobody_here", "student"), change(sitting_id=None), spool(C_SOURCE))
     assert counts() == (0, 0)
     assert list((tmp_path / "payloads").iterdir()) == []
     assert list((tmp_path / "spool").iterdir()) == []
@@ -741,22 +766,22 @@ def test_retries_used_up_remove_the_payload_folder(e2: E2Service, seeded: TempDb
 
 def test_the_need_class_is_fixed_when_the_request_is_read(e2: E2Service, seeded: TempDb,
                                                           monkeypatch: pytest.MonkeyPatch, spool: Spool):
-    """Pins D-80: a session judged open when submit() reads it still gives class 1 if it closes while
-    the payload is written, because the request arrived while it was open; the next request is refused."""
+    """Pins D-80, by D-392's rule since E2-8: a Submit that arrived while its sitting was open still counts, with
+    class 1, if the sitting ends while the payload is written; the next request is refused."""
     real_write = E2Service._write_payload  # pyright: ignore[reportPrivateUsage]
 
-    def close_then_write(self: E2Service, *args: Any) -> Any:
+    def end_then_write(self: E2Service, *args: Any) -> Any:
         with tx("E2") as cur:
-            cur.execute("UPDATE lab_sessions SET closes_at = clock_timestamp() WHERE lab_session_id = 7")
+            cur.execute("UPDATE sittings SET ended_at = clock_timestamp(), end_reason = 'evaluation_ended' "
+                        "WHERE sitting_id = 1")
         return real_write(self, *args)
 
     with monkeypatch.context() as patch:  # never monkeypatch.undo(): it would uninstall the stubs too
-        patch.setattr(E2Service, "_write_payload", close_then_write)
+        patch.setattr(E2Service, "_write_payload", end_then_write)
         result = e2.submit(STUDENT, SAMPLE, spool(C_SOURCE))
     assert (result.need_class, job_row(result.job_id)[8]) == (1, 1)
-    # another student: STUDENT's active Submit would answer 409 before the session is read (section 15)
-    assert refused_by_submit(e2, SAMPLE, spool(C_SOURCE), User("01FE24BCS902", "student")) == (
-        "lab_session_id", "is not open")
+    # STUDENT's first Submit is still active, but in a sitting that is asked last (R3)
+    assert refused_by_submit(e2, SAMPLE, spool(C_SOURCE), status=409) == ("sitting_id", "has ended")
     assert_invariants(settled=True)
 
 
@@ -813,9 +838,9 @@ def test_each_language_is_stored_under_its_fixed_name_byte_for_byte(e2: E2Servic
                                                                     spool: Spool):
     """Catches a wrong entry of the extension table or a source changed on its way to disk (a zip
     extracted or re-encoded, text decoded and written again)."""
-    cases = [(change(source_name="Solution.java"), JAVA_SOURCE, "Main.java"),
-             (change(source_name="solution.cpp"), CPP_SOURCE, "prog.cpp"),
-             (change(source_name="solve.py"), PY_SOURCE, "prog.py"),
+    cases = [(change(source_name="Solution.java", sitting_id=None), JAVA_SOURCE, "Main.java"),
+             (change(source_name="solution.cpp", sitting_id=None), CPP_SOURCE, "prog.cpp"),
+             (change(source_name="solve.py", sitting_id=None), PY_SOURCE, "prog.py"),
              (ML, ML_ZIP, "payload.zip"), (ML_PY, PY_SOURCE, "prog.py")]
     for req, source, stored in cases:  # one student each: one active Submit and python_ml job a student
         folder = tmp_path / job_row(e2.submit(User(make_user("student"), "student"), req, spool(source)).job_id)[11]
@@ -850,16 +875,17 @@ def test_two_concurrent_submits_get_distinct_job_ids_and_folders(e2: E2Service, 
     results: list[SubmitResult] = []
     # two students each time: one student's second Submit would answer 409 (section 15, test_student_limits.py)
     students = [User(make_user("student"), "student") for _ in range(2 * RUNS)]
+    sittings = [sit(7, student.user_id) for student in students]
     with ThreadPoolExecutor(max_workers=2) as pool:
         for run in range(RUNS):
             barrier = threading.Barrier(2)
 
-            def submit_now(user: User, barrier: threading.Barrier = barrier) -> SubmitResult:
+            def submit_now(who: int, barrier: threading.Barrier = barrier) -> SubmitResult:
                 source = spool(C_SOURCE)
                 barrier.wait(timeout=30)
-                return e2.submit(user, SAMPLE, source)
+                return e2.submit(students[who], change(sitting_id=sittings[who]), source)
 
-            futures = [pool.submit(submit_now, students[2 * run + i]) for i in range(2)]
+            futures = [pool.submit(submit_now, 2 * run + i) for i in range(2)]
             results += [future.result(timeout=60) for future in futures]
     assert len({result.job_id for result in results}) == 2 * RUNS
     assert counts() == (2 * RUNS, 2 * RUNS)

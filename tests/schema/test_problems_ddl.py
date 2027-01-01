@@ -81,10 +81,15 @@ def test_tags_go_with_their_problem(owner_tx):
 
 
 def test_e1_writes_tags_and_visibility_and_no_other_engine_does(app_tx):
-    """Cases 21, 22 and 113. Case 22 is plain until E2-8's EV003 guards the move to the bank."""
+    """Cases 21, 22 and 113. Problem 12 is the demo's exam's, so EV003 keeps it out of the bank (E2-8); case 22 is of a
+    problem of no exam."""
     app_tx.role("e1_role")
     app_tx.run("INSERT INTO problem_tags VALUES (12, 'dp')")                        # case 21
-    app_tx.run("UPDATE problems SET visibility = 'bank' WHERE problem_id = 12")     # case 22
+    with app_tx.refused("EV003"):
+        app_tx.run("UPDATE problems SET visibility = 'bank' WHERE problem_id = 12")
+    (free,) = app_tx.one("INSERT INTO problems (created_by, title, time_limit_ms) VALUES ('FAC001', 'P', 1000) "
+                         "RETURNING problem_id")
+    app_tx.run("UPDATE problems SET visibility = 'bank' WHERE problem_id = %s", (free,))    # case 22
     app_tx.run("UPDATE problem_tags SET tag = 'sorting' WHERE problem_id = 12 AND tag = 'dp'")
     app_tx.run("DELETE FROM problem_tags WHERE problem_id = 12 AND tag = 'sorting'")
     for role in ("e2_role", "e3_role", "e4_role"):

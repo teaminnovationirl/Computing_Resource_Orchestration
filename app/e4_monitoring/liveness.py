@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import threading
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime
 from typing import Any, Final, NamedTuple
 
@@ -28,7 +28,7 @@ from psycopg.rows import TupleRow
 from psycopg_pool import ConnectionPool
 
 from app.common.clock import Clock, RealClock
-from app.common.db import Tx, open_pool, tx
+from app.common.db import Tx, assert_outside_tx, open_pool, tx
 from app.common.logging import log
 from app.common.ports import engines
 from app.common.types import Failing
@@ -239,11 +239,13 @@ class Liveness:
 
 
 class E4Service:
-    """E4's port (E4Port): the liveness methods, and publish to the hub. C-1 installs it."""
+    """E4's port (E4Port): the liveness methods, and the hub's publish and close_users. C-1 installs it."""
 
-    def __init__(self, liveness: Liveness, publish: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(self, liveness: Liveness, publish: Callable[[dict[str, Any]], None],
+                 close_users: Callable[[Collection[str]], None]) -> None:
         self._liveness = liveness
         self._publish = publish
+        self._close_users = close_users
 
     def heartbeat(self, attempt_id: int) -> bool:
         return self._liveness.heartbeat(attempt_id)
@@ -259,6 +261,11 @@ class E4Service:
 
     def publish(self, event: dict[str, Any]) -> None:
         self._publish(event)
+
+    def sittings_ended(self, user_ids: Collection[str]) -> None:
+        """Their sockets close 4401: each has the scope of a lab sitting that is over (section 19)."""
+        assert_outside_tx("e4.sittings_ended")
+        self._close_users(user_ids)
 
 
 def first_line(exc: BaseException) -> str:

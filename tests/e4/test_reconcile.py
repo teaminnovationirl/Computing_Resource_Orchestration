@@ -37,7 +37,7 @@ from app.e4_monitoring.recovery import Recovery, reconcile
 from app.e4_monitoring.state import JobState, transition
 from scripts.capacity import apply, s0_rows
 from tests.e4.workers import alerts, open_attempt, row_of, running_attempt
-from tests.helpers import (TempDb, advance, assert_invariants, job_history, job_state, link_folder, logged, make_job,
+from tests.helpers import (TempDb, advance, assert_invariants, job_history, job_state, link_folder, logged, make_evaluation, make_job,
                            make_user)
 
 FOLDERS = ("spool", "payloads", "runs", "problems", "logs")
@@ -253,28 +253,35 @@ def test_payload_folders_no_job_names_are_removed_and_nothing_else(
     assert_invariants()
 
 
+def _sit(lab_session_id: int, kind: str) -> int:
+    user_id = make_user()
+    with tx("E2") as t:
+        row = t.execute("INSERT INTO sittings (lab_session_id, kind, user_id) VALUES (%s, %s, %s) RETURNING sitting_id",
+                        (lab_session_id, kind, user_id)).fetchone()
+    assert row is not None
+    return row[0]
+
+
 def test_a_restart_while_a_lab_session_is_open_is_an_error_line_and_an_alert(
         db: TempDb, restart: Callable[[], Restarted], json_log: Path):
     """Catches restart_during_evaluation missing (decision 8: staff must learn that running work was lost during an
     evaluation), raised for a session that is closed or not yet open, or raised for one open session of two
-    (E47-CR-2)."""
-    faculty = make_user("faculty")
+    (E47-CR-2). Nor (E2-8) for one that nobody can sit, a draft or a cancelled one, nor for a practice evaluation, open for
+    years, that nobody sits: that alert would come at every start."""
+    for opens, closes in ((-7200, -3600), (3600, 7200)):
+        make_evaluation("exam", opens, closes)
+    left, cancelled = make_evaluation("practice"), make_evaluation("exam")
+    sitting = _sit(left, "practice")
     with tx("E2") as t:
-        for opens, closes in (("-2 hours", "-1 hour"), ("1 hour", "2 hours")):
-            t.execute("INSERT INTO lab_sessions (faculty_id, kind, opens_at, closes_at) "
-                      "VALUES (%s, 'exam', clock_timestamp() + %s::interval, clock_timestamp() + %s::interval)",
-                      (faculty, opens, closes))
+        t.execute("UPDATE sittings SET ended_at = clock_timestamp(), end_reason = 'student' WHERE sitting_id = %s", (sitting,))
+        t.execute("UPDATE lab_sessions SET status = 'cancelled' WHERE lab_session_id = %s", (cancelled,))
+        t.execute("INSERT INTO lab_sessions (faculty_id, kind, title, opens_at, closes_at) SELECT faculty_id, 'exam', 'A draft', "
+                  "opens_at, closes_at FROM lab_sessions WHERE lab_session_id = %s", (cancelled,))
     first = restart()
     reconcile(first.recovery, first.config)
     assert alerts(db, "restart_during_evaluation") == [] and logged(json_log, "restart_during_evaluation") == []
-    opened: list[tuple[int, str]] = []
-    with tx("E2") as t:
-        for kind in ("exam", "lab"):
-            row = t.execute("INSERT INTO lab_sessions (faculty_id, kind, opens_at, closes_at) VALUES (%s, %s, "
-                            "clock_timestamp() - interval '1 hour', clock_timestamp() + interval '1 hour') "
-                            "RETURNING lab_session_id", (faculty, kind)).fetchone()
-            assert row is not None
-            opened.append((row[0], kind))
+    opened = [(make_evaluation(kind), kind) for kind in ("exam", "practice")]
+    _sit(*opened[1])
     second = restart()
     reconcile(second.recovery, second.config)
     assert alerts(db, "restart_during_evaluation") == [

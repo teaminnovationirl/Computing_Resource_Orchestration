@@ -46,7 +46,7 @@ WINDOWS = sys.platform == "win32"
 UNICODE_PATHS = sys.version_info >= (3, 12)  # zipfile reads the Info-ZIP Unicode Path field (0x7075)
 # The GPU profile, since the request asks for VRAM (PRODUCT_SPEC section 12, D-165)
 ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip", ml_profile="gpu")
-REFS = Refs(types={"python_ml": WorkloadType(3, 3600)}, problem=None, session=None, cpu_max=28800,
+REFS = Refs(types={"python_ml": WorkloadType(3, 3600)}, problem=None, sitting=None, cpu_max=28800,
             ram_max=117964, vram_max=14745)
 CAP = 1000           # entries, and folders
 UNPACKED = 1 << 20   # bytes

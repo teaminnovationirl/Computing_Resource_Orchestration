@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import inspect
 import typing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -18,6 +20,7 @@ from tests.stubs import StubE1, StubE2, StubE3, StubE4
 
 PAIRS = [(E1Port, StubE1), (E2Port, StubE2), (E3Port, StubE3), (E4Port, StubE4)]
 LIMITS = Limits(cpu_millicores=1000, ram_mib=512, gpu_index=None, time_limit_s=5)
+ID, OPENS = UUID(int=1), datetime(2027, 1, 15, 10, tzinfo=UTC)
 CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every port method
     "dispatch": (1042, 5, LIMITS, "payloads/1042"), "stop": (1042,), "cancel": (1042, "01FE24BCS901"),
     "check_sandboxes": (), "publish_problems": ([12], "FAC001"),
@@ -25,9 +28,17 @@ CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every po
     "capacity_changed": (), "requeue": (1042,), "cancel_queued": (1042, "01FE24BCS901"),
     "pause_admission": ("host health",), "resume_admission": (), "set_policy": ("need",), "queue_view": (),
     "admission_state": (), "active_job": (User("01FE24BCS901", "student"), "code_run"),
+    "join": (User("01FE24BCS901", "student"), 7, "a" * 64, "10.0.0.5"), "start": (User("01FE24BCS901", "student"), 8),
+    "end_sitting": (1, "FAC001"), "bind": (1, "a" * 64), "record_flags": (1, {"tab": 1, "blur": 0, "paste": 0}),
+    "extend": (7, 600, "FAC001", ID), "give_time_back": (7, "FAC001", ID), "end_now": (7, "FAC001", ID),
+    "undo_end_now": (7, "FAC001", ID), "reschedule": (7, OPENS, OPENS + timedelta(hours=1), "FAC001", ID),
+    "cancel_evaluation": (7, "FAC001", ID), "lock_sitting": (1, "FAC001", ID), "unlock_sitting": (1, "FAC001", ID),
+    "move": (1, "FAC001", ID), "reopen": (1, "FAC001", ID), "announce": (7, "Use long long.", "FAC001", ID),
+    "release_evaluation": (7, None, True, "FAC001", ID), "record_publication": (7, "FAC001"),
+    "rejudge": (7, 12, "FAC001", ID), "cancel_rejudge": (7, 12, "FAC001", ID),
     "snapshot": (), "allocate": (1042, Vector(1000, 512)), "release": (1042,),
     "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "reopen_worker": (7,),
-    "publish": ({"type": "job_state"},),
+    "publish": ({"type": "job_state"},), "sittings_ended": (["01FE24BCS901"],),
 }
 
 

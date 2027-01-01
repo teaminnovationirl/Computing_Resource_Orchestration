@@ -15,7 +15,7 @@ from app.e4_monitoring.accounts import (CLASS_MAX, CODE_OPEN, IS_BLOCKED, LAST_A
                                         REFUSE_FIRST, SCRIPT, STAFF_ID, By, record)
 from app.e4_monitoring.auth import BLOCKED, LOGIN_FAILED
 from tests.e4.support import bearer, make_person, open_code, open_signup, session_for, store_job
-from tests.helpers import TempDb, assert_invariants
+from tests.helpers import TempDb, assert_invariants, make_evaluation
 
 PASSWORD, OTHER = "a long password", "another password"
 CODE, CODE_2 = "ABCD2345", "WXYZ6789"
@@ -500,14 +500,25 @@ def _with_a_job(world: World) -> None:
         t.execute("UPDATE users SET status = 'new', password_hash = NULL WHERE user_id = 'FAC010'")
 
 
+def _with_a_sitting(world: World) -> None:
+    """Without a job; a personal code then makes the account new again."""
+    make_person("FAC010", password=PASSWORD)
+    lab_session_id = make_evaluation("practice")
+    with tx("E2") as t:
+        t.execute("INSERT INTO sittings (lab_session_id, kind, user_id) VALUES (%s, 'practice', 'FAC010')", (lab_session_id,))
+    with tx("E4") as t:
+        t.execute("UPDATE users SET status = 'new', password_hash = NULL WHERE user_id = 'FAC010'")
+
+
 @pytest.mark.parametrize(("make", "error"), [
     (lambda _: make_person("FAC010", password=PASSWORD), "a student uses this ID"),
     (lambda _: make_person("FAC010", password=PASSWORD, status="blocked"), "a blocked account has this ID"),
     (_in_a_class, "a student of a class has this ID"), (_waits_in_a_class, "a student of a class has this ID"),
-    (_with_a_job, "a student with jobs has this ID"),
+    (_with_a_job, "a student with jobs has this ID"), (_with_a_sitting, "a student who sat an evaluation has this ID"),
     (lambda _: make_person("FAC010", "faculty", status="new"), "a teacher or an administrator has this ID already"),
     (lambda _: make_person("FAC010", "administrator", password=PASSWORD), "a teacher or an administrator has this ID already"),
-], ids=["active", "blocked", "in a class", "waits, in a class", "with a job", "a new teacher", "an administrator"])
+], ids=["active", "blocked", "in a class", "waits, in a class", "with a job", "with a sitting", "a new teacher",
+        "an administrator"])
 def test_an_id_that_somebody_uses_is_not_taken_over(world: World, make: Callable[[World], object], error):
     make(world)
     before = world.everything()

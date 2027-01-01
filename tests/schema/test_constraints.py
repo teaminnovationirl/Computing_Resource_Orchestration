@@ -9,9 +9,10 @@ TABLES = {
     "jobs", "job_state_history", "attempts", "worker_liveness", "test_results",
     "resources", "allocations", "allocation_items", "allocation_audit",
     "classes", "class_members", "personal_codes", "account_events",  # E4-10 (D-374)
+    "evaluation_problems", "evaluation_languages", "evaluation_classes", "sittings", "evaluation_events",  # E2-8 (D-388)
 }
 
-# (child, columns, parent, delete rule) with c = CASCADE, n = SET NULL, r = RESTRICT (baseline section 11)
+# (child, columns, parent, delete rule) with c = CASCADE, r = RESTRICT (baseline section 11)
 FOREIGN_KEYS = {
     ("login_sessions", ("user_id",), "users", "c"),
     ("lab_sessions", ("faculty_id",), "users", "r"),
@@ -20,7 +21,7 @@ FOREIGN_KEYS = {
     ("test_cases", ("problem_id",), "problems", "c"),
     ("jobs", ("user_id",), "users", "r"),
     ("jobs", ("type_code",), "workload_types", "r"),
-    ("jobs", ("lab_session_id",), "lab_sessions", "n"),
+    ("jobs", ("lab_session_id",), "lab_sessions", "r"),  # SET NULL until E2-8: a job's sitting pins it now
     ("jobs", ("problem_id",), "problems", "r"),
     ("job_state_history", ("job_id",), "jobs", "r"),
     ("attempts", ("job_id",), "jobs", "r"),
@@ -38,6 +39,21 @@ FOREIGN_KEYS = {
     ("account_events", ("user_id",), "users", "r"),
     ("account_events", ("actor_id",), "users", "r"),
     ("account_events", ("class_id",), "classes", "r"),
+    # E2-8 (D-388): a cascade only inside E2's own tables, which it writes itself
+    ("evaluation_problems", ("lab_session_id",), "lab_sessions", "c"),
+    ("evaluation_problems", ("problem_id",), "problems", "r"),
+    ("evaluation_languages", ("lab_session_id",), "lab_sessions", "c"),
+    ("evaluation_classes", ("lab_session_id",), "lab_sessions", "c"),
+    ("evaluation_classes", ("class_id",), "classes", "r"),
+    ("sittings", ("lab_session_id", "kind"), "lab_sessions", "r"),
+    ("sittings", ("user_id",), "users", "r"),
+    ("evaluation_events", ("lab_session_id",), "lab_sessions", "r"),
+    ("evaluation_events", ("sitting_id", "lab_session_id"), "sittings", "r"),
+    ("evaluation_events", ("actor_id",), "users", "r"),
+    ("jobs", ("sitting_id", "lab_session_id", "user_id"), "sittings", "r"),
+    ("jobs", ("lab_session_id", "problem_id"), "evaluation_problems", "r"),
+    ("jobs", ("lab_session_id", "language"), "evaluation_languages", "r"),
+    ("jobs", ("rejudge_of",), "jobs", "r"),
 }
 
 AMOUNTS = ["jobs.cpu_millicores", "jobs.ram_mib", "jobs.vram_mib", "resources.total",
@@ -49,13 +65,13 @@ NEW_ALLOCATION = "INSERT INTO allocations (job_id) VALUES (%s) RETURNING allocat
 RACES = 100
 
 
-def test_twenty_tables(owner_tx):
+def test_twenty_five_tables(owner_tx):
     rows = owner_tx.all("SELECT table_name FROM information_schema.tables "
                         "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
     assert {name for (name,) in rows} == TABLES
 
 
-def test_twenty_five_foreign_keys_and_their_delete_rules(owner_tx):
+def test_thirty_nine_foreign_keys_and_their_delete_rules(owner_tx):
     rows = owner_tx.all("""
         SELECT c.conrelid::regclass::text, array_agg(a.attname::text ORDER BY k.ord),
                c.confrelid::regclass::text, c.confdeltype::text
@@ -65,7 +81,7 @@ def test_twenty_five_foreign_keys_and_their_delete_rules(owner_tx):
         WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace
         GROUP BY c.oid, c.conrelid, c.confrelid, c.confdeltype""")
     keys = [(child, tuple(cols), parent, rule) for child, cols, parent, rule in rows]
-    assert len(keys) == 25
+    assert len(keys) == 39
     assert set(keys) == FOREIGN_KEYS
 
 

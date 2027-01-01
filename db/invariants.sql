@@ -57,7 +57,12 @@ SELECT 'alive_without_run', w.attempt_id::text, j.state
 FROM worker_liveness w
 JOIN attempts a ON a.attempt_id = w.attempt_id
 JOIN jobs j     ON j.job_id = a.job_id
-WHERE w.status = 'alive' AND (j.state <> 'running' OR a.ended_at IS NOT NULL);
+WHERE w.status = 'alive' AND (j.state <> 'running' OR a.ended_at IS NOT NULL)
+UNION ALL
+-- 9. no student writes in an exam whose hidden cases are out (E2-8)
+SELECT 'open_sitting_cases_out', t.sitting_id::text, s.lab_session_id::text
+FROM sittings t JOIN lab_sessions s USING (lab_session_id)
+WHERE t.ended_at IS NULL AND t.deadline > clock_timestamp() AND s.kind = 'exam' AND s.cases_released_at IS NOT NULL;
 
 -- name: leaks
 -- NFR-07: once a run has settled, no completed, failed or cancelled job still holds resources,

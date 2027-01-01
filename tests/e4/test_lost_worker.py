@@ -167,7 +167,7 @@ def world(db: TempDb, tmp_path: Path, lpool: Pool) -> Iterator[World]:
         return launchers[-1]
 
     rig = Rig(db, data, clock, e2=E2Service(Config(data_dir=data), clock),
-              e4=E4Service(liveness, db.stubs.hub.publish), launcher=launcher)
+              e4=E4Service(liveness, db.stubs.hub.publish, db.stubs.hub.close_users), launcher=launcher)
     made = World(rig, liveness, Recovery(), launchers[-1])
     try:
         yield made
@@ -379,7 +379,8 @@ def test_a_claim_given_back_after_all_8_save_tries_failed_is_recovered_as_a_lost
     clock = FakeClock()
     data = tmp_path / "data"
     liveness = Reopens(lpool, clock, db)
-    rig = Rig(db, data, clock, e2=E2Service(Config(data_dir=data), clock), e4=E4Service(liveness, db.stubs.hub.publish))
+    rig = Rig(db, data, clock, e2=E2Service(Config(data_dir=data), clock),
+              e4=E4Service(liveness, db.stubs.hub.publish, db.stubs.hub.close_users))
     recovery = Recovery()
     drop = DropTheDatabase(db.owner_url, "completed", times=len(BACKOFF) + 1)
     monkeypatch.setattr(supervisor, "transition", drop)
@@ -416,7 +417,8 @@ def test_a_worker_e4_never_registered_is_recovered_by_the_pass_while_the_server_
     clock = FakeClock()
     data = tmp_path / "data"
     liveness = RegisterDrops(lpool, clock, db.owner_url)
-    rig = Rig(db, data, clock, e2=E2Service(Config(data_dir=data), clock), e4=E4Service(liveness, db.stubs.hub.publish))
+    rig = Rig(db, data, clock, e2=E2Service(Config(data_dir=data), clock),
+              e4=E4Service(liveness, db.stubs.hub.publish, db.stubs.hub.close_users))
     recovery = Recovery()
     job = rig.job("cpu_bound", "prog.c", text("prog.c", "sleep 100"))
     rig.run(job)

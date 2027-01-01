@@ -5,9 +5,10 @@ follows the policy's order.
 
 An administrator's cpu_bound job holds every allocatable millicore while the burst arrives, so all 60 jobs wait together
 when it ends and the whole admission order is the policy's: arrival order under fcfs; under need, the code_eval Submits
-(need class 2) before the code_run Runs (class 3), each class in arrival order (none waits the 60 s guard). Every burst
-job takes 1000 millicores, so the k-th admitted (from 0) needs the blocker's release, and from the 28th on the release
-of k - 27 burst jobs. Sittings come with E2-8 and E4-8, so the burst runs outside one (approved)."""
+(need class 2 here) before the code_run Runs (class 3), each class in arrival order (none waits the 60 s guard). Every
+burst job takes 1000 millicores, so the k-th admitted (from 0) needs the blocker's release, and from the 28th on the
+release of k - 27 burst jobs. The burst runs outside a sitting (approved), where a Submit has class 3 like a Run since
+E2-8, so the test gives its database's code_eval class 2."""
 from __future__ import annotations
 
 import dataclasses
@@ -31,7 +32,7 @@ pytestmark = [pytest.mark.system, pytest.mark.slow]
 BURST: Final = 60
 START_S: Final = 5.0  # each job starts within 5 s while capacity is free (plan 12.3)
 JOB_CPU: Final = 1000  # JUDGE_CPU_MILLICORES and the C Run profile's millicores
-JOB_RAM: Final = 256  # problem 12's memory and the C Run profile's
+BLOCKER_RAM: Final = 256
 TRIES: Final = 30  # a bound on a failing test: each try after a 503 waits its Retry-After
 BLOCK_C: Final = b"// fake: sleep 15\nint main(void) { return 0; }\n"  # outlasts the burst's arrival
 CYCLE_S: Final = 30.0  # the admission period, as in test_swaps: within START_S only capacity_changed's wake admits
@@ -109,18 +110,20 @@ def test_60_submits_at_once_all_complete_promptly_in_the_policys_order(serve: Ca
     the 30 s cycle), a burst that loses or doubles a job, and a 503 without its Retry-After."""
     served = serve(dataclasses.replace(config, admission_cycle_s=CYCLE_S))
     publish_problem()
+    with tx("E2") as t:  # two classes, so that the policies' orders differ
+        t.execute("UPDATE workload_types SET default_need_class = 2 WHERE type_code = 'code_eval'")
     tokens = [session_for(user_id) for user_id, _ in make_accounts(BURST)]
     with tx("E4") as t:
         cpu = t.execute("SELECT total - reserved FROM resources WHERE kind = 'cpu'").fetchone()
         ram = t.execute("SELECT total - reserved FROM resources WHERE kind = 'ram'").fetchone()
-    assert cpu is not None and ram is not None and ram[0] // JOB_RAM >= BURST  # only the CPU binds
+    assert cpu is not None and ram is not None
     slots: int = cpu[0] // JOB_CPU
     with served.client() as client:
         admin = login(client, ADMIN, ADMIN_PASSWORD)
         reply = client.put("/api/admin/policy", headers=bearer(admin), json={"policy": policy})
         assert reply.status_code == 200 and reply.json() == {"policy": policy}, reply.text
         blocker = submitted(submit(client, admin, "cpu_bound", "block.c", BLOCK_C, cpu_millicores=cpu[0],
-                                   ram_mib=JOB_RAM, vram_mib=0, time_limit_s=60))
+                                   ram_mib=BLOCKER_RAM, vram_mib=0, time_limit_s=60))
     wait_for(lambda: state_of(blocker) == "running", 30, "the blocker's start")
     jobs, sent = burst(served, tokens)
     assert len(set(jobs)) == BURST
@@ -138,6 +141,9 @@ def test_60_submits_at_once_all_complete_promptly_in_the_policys_order(serve: Ca
             started, released = at_of(t, "running", jobs), at_of(t, "released", jobs)
             freed = at_of(t, "released", [blocker])[blocker]
             verdicts = dict(t.execute("SELECT job_id, verdict FROM attempts WHERE job_id = ANY(%s)", (jobs,)).fetchall())
+            largest = t.execute("SELECT sum(ram_mib) FROM (SELECT ram_mib FROM jobs WHERE job_id = ANY(%s) "
+                                "ORDER BY ram_mib DESC LIMIT %s) most", (jobs, slots)).fetchone()
+    assert largest is not None and largest[0] <= ram[0]  # only the CPU binds, a playground Run's memory included (D-335)
     assert [one.reply["need_class"] for one in sent] == [2 if k % 2 == 0 else 3 for k in range(BURST)]
     assert max(at for _, _, at in rows) < freed  # the whole burst waited behind the blocker
     fcfs = [job_id for job_id, _, _ in sorted(rows, key=lambda row: (row[2], row[0]))]

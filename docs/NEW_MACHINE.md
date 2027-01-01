@@ -51,7 +51,7 @@ Example: `$env:DATA_DIR = "D:\orch\data"`
     docker compose up -d db
     powershell -ExecutionPolicy Bypass -File scripts\reset_db.ps1 -Demo
 
--Demo adds the demo's accounts, lab sessions and problem 12, which steps 5 to 8 and docs/DEMO.md use. Their passwords
+-Demo adds the demo's accounts, evaluations and problems 12 and 13, which steps 5 to 8 and docs/DEMO.md use. Their passwords
 are in the repository, so leave it out on a server for students: that database holds no account, and the server's
 window shows a setup code with which its first administrator is made (slice E4-10).
 
