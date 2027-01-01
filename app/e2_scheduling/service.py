@@ -24,10 +24,10 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final, LiteralString, NamedTuple, cast
 
 from app.common.clock import Clock, RealClock
 from app.common.db import Tx, assert_outside_tx, retrying, tx
@@ -37,10 +37,12 @@ from app.common.ports import engines
 from app.common.types import (LOCK_RECENT_S, AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
                               SubmitRequest, SubmitResult, User, Vector)
 from app.config import Config
+from app.e2_scheduling.evaluations import EXAM
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
-from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, LANGUAGE_OF, ML, Accepted,
-                                          FileName, Problem, Refs, Session, WorkloadType, validate)
+from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, LANGUAGE_OF, ML,
+                                          Accepted, FileName, Problem, Refs, SittingRef, WorkloadType, check_sitting,
+                                          check_submits, validate)
 from app.e4_monitoring.state import JobState, clear_actor, set_actor, transition
 
 _CLOCK: Final = RealClock()
@@ -96,12 +98,25 @@ _Admission = tuple[bool, str | None, Policy, int | None]  # paused, reason, poli
 _TYPES: Final = "SELECT type_code, default_need_class, max_time_limit_s FROM workload_types"
 _PROBLEM: Final = ("SELECT time_limit_ms, memory_limit_mib, (SELECT count(*) FROM test_cases c "
                    "WHERE c.problem_id = p.problem_id) FROM problems p WHERE p.problem_id = %s")
-_SESSION: Final = ("SELECT kind, opens_at <= clock_timestamp() AND clock_timestamp() < closes_at "
-                   "FROM lab_sessions WHERE lab_session_id = %s")
+# The student's own sitting and what its evaluation allows, by its key. arrived is a Submit's moment (_arrival); without one
+# the sitting must be open now. The insert asks the same again with FOR SHARE, as its transaction's first statement: a control
+# that has the row is waited for and then seen, and one that comes later waits for the job (section 15).
+_SITTING: Final = (
+    "SELECT t.lab_session_id, t.kind, coalesce(%(arrived)s::timestamptz, clock_timestamp()) < least(t.deadline, t.ended_at), "
+    "t.locked_at IS NOT NULL, "
+    "ARRAY(SELECT l.language FROM evaluation_languages l WHERE l.lab_session_id = t.lab_session_id), "
+    "EXISTS (SELECT 1 FROM evaluation_problems p WHERE p.lab_session_id = t.lab_session_id AND p.problem_id = %(problem_id)s) "
+    "FROM sittings t WHERE t.sitting_id = %(sitting_id)s AND t.user_id = %(user_id)s")
+_LOCK_SITTING: Final = _SITTING + " FOR SHARE"
+# One range of jobs_sitting_idx, past none of the sitting's Runs: at most SUBMITS_MAX, since no more are made, and their
+# rejudges, which are the teacher's and take none of them. No LIMIT: with one the planner reads the table or its primary
+# key from the start until it has met enough of them.
+_SUBMITS: Final = ("SELECT count(*) FROM jobs WHERE sitting_id = %s AND type_code = 'code_eval' AND problem_id = %s "
+                   "AND rejudge_of IS NULL")
 _MAXIMA: Final = "SELECT kind, max(total - reserved) FROM resources GROUP BY kind"
-_INSERT: Final = ("INSERT INTO jobs (user_id, type_code, lab_session_id, problem_id, cpu_millicores, ram_mib, "
+_INSERT: Final = ("INSERT INTO jobs (user_id, type_code, lab_session_id, sitting_id, problem_id, cpu_millicores, ram_mib, "
                   "vram_mib, time_limit_s, need_class, payload_path, language) "
-                  "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING job_id, submitted_at")
+                  "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING job_id, submitted_at")
 
 
 @dataclass
@@ -234,9 +249,16 @@ class E2Service:
         push, the job_state event (D-105) and the wake of the admission loop. E2's lock is held only around the
         insert transaction and those hooks (D-125), so no resync, cancel or cycle runs between the COMMIT and the
         push; checking, reading, validating and moving the uploads happen before it is taken, so a large upload
-        never holds the admission loop or another submit."""
+        never holds the admission loop or another submit.
+
+        A request that names a sitting (E2-8, section 15) must be its student's Run or Submit of a problem and in a
+        language of the evaluation: 404 for a sitting or a problem that is not theirs there, 409 once the sitting has ended,
+        is locked, or its exam has seen SUBMITS_MAX Submits of the problem. A Submit is in time by req.arrived, not by when
+        it is stored (D-392); a Run needs the sitting open. The insert reads the sitting again, locked FOR SHARE, and that
+        reading decides. The 409 for an active job then comes after every other check, not first."""
         assert_outside_tx("e2.submit")
         start = _CLOCK.monotonic()
+        arrived = self._clock.monotonic() if req.arrived is None else req.arrived
         # staff are not limited (section 15); a workload_type that is not text is validate()'s 400, never a TypeError
         limited = user.role not in STAFF and isinstance(req.workload_type, str) and req.workload_type in REFUSED_BY
         try:
@@ -244,11 +266,13 @@ class E2Service:
             inputs = self._spooled_inputs(req.inputs, spooled)
             if user.role not in STAFF and req.workload_type in BENCHMARK_TYPES:
                 raise ApiError(403, "is for faculty and administrators only", "workload_type")  # D-207, no read
-            refs, active = _read_refs(req, user.user_id if limited else None)
+            refs, active, arrived_at = _read_refs(req, user.user_id, limited, self._clock, arrived)
             ahead = _refusing(req.workload_type, active) if limited else None
-            if ahead is not None:
+            if ahead is not None and req.sitting_id is None:
                 raise _still_running(ahead)  # at once, before validation and the lock (section 15)
             accepted = validate(replace(req, inputs=cast(tuple[RunInput, ...], inputs)), spooled, refs, self._config)
+            if ahead is not None:
+                raise _still_running(ahead)
             # validate() refused every source that is not a Path and every input that is not a RunInput with one,
             # so these are the resolved uploads here.
             folder, payload_path = self._write_payload(
@@ -264,6 +288,7 @@ class E2Service:
             raise
         resolved = replace(req, cpu_millicores=accepted.vector.cpu_millicores, ram_mib=accepted.vector.ram_mib,
                            vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s, inputs=())
+        lab_session_id = None if refs.sitting is None else refs.sitting.lab_session_id
         reached_commit = False
         replaced: list[int] = []
 
@@ -272,6 +297,8 @@ class E2Service:
             reached_commit = False
             replaced.clear()
             with tx("E2") as t:
+                if refs.sitting is not None:
+                    check_submits(check_sitting(_read_sitting(t, _LOCK_SITTING, req, user.user_id, arrived_at)))
                 if limited:
                     rows = sorted(t.execute(ACTIVE_JOBS, (user.user_id, _SEEN[req.workload_type])).fetchall())
                     ahead = _refusing(req.workload_type, rows)
@@ -283,11 +310,13 @@ class E2Service:
                                 self._cancel_in(t, run_id, REPLACED, type_code, run_payload)
                                 replaced.append(run_id)
                 job_id, submitted_at = insert_job(t, user.user_id, resolved, accepted.need_class, payload_path,
-                                                  LANGUAGE_OF[accepted.file_name])
+                                                  LANGUAGE_OF[accepted.file_name], lab_session_id)
                 event = {"type": "job_state", "job_id": job_id, "user_id": user.user_id, "state": "queued",
                          "reason": "submitted", "at": submitted_at.isoformat()}
-                t.after_commit(partial(_log_submit, job_id, user.user_id, req.workload_type, accepted, start, asked,
-                                       locked, list(replaced)))
+                if req.sitting_id is not None:
+                    event["sitting_id"] = req.sitting_id
+                t.after_commit(partial(_log_submit, job_id, user.user_id, req, accepted, start, asked, locked,
+                                       list(replaced)))
                 t.after_commit(partial(self.queue.push, QueueEntry(job_id, user.user_id, accepted.need_class,
                                                                    submitted_at, accepted.vector)))
                 t.after_commit(partial(_publish, event))
@@ -882,14 +911,14 @@ def _write_inputs(folder: Path, inputs: tuple[RunInput, ...]) -> None:
 
 
 def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload_path: str,
-               language: Language) -> tuple[int, datetime]:
-    """Insert one queued job in the caller's tx("E2") and return its job_id and submitted_at. The state
-    trigger demands app.actor and app.reason on the INSERT too (JT002) and writes the first history
-    row; both settings are emptied again for the rest of the transaction. submit() and the test factory
-    make_job both insert through here (D-81)."""
+               language: Language, lab_session_id: int | None = None) -> tuple[int, datetime]:
+    """Insert one queued job in the caller's tx("E2") and return its job_id and submitted_at; lab_session_id is the
+    evaluation of req.sitting_id. The state trigger demands app.actor and app.reason on the INSERT too (JT002) and
+    writes the first history row; both settings are emptied again for the rest of the transaction. submit() and the
+    test factory make_job both insert through here (D-81)."""
     set_actor(t, "E2", "submitted")
-    row = t.execute(_INSERT, (user_id, req.workload_type, req.lab_session_id, req.problem_id, req.cpu_millicores,
-                              req.ram_mib, req.vram_mib, req.time_limit_s, need_class, payload_path,
+    row = t.execute(_INSERT, (user_id, req.workload_type, lab_session_id, req.sitting_id, req.problem_id,
+                              req.cpu_millicores, req.ram_mib, req.vram_mib, req.time_limit_s, need_class, payload_path,
                               language)).fetchone()
     clear_actor(t)
     if row is None:
@@ -897,24 +926,55 @@ def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload
     return row[0], row[1]
 
 
-def _read_refs(req: SubmitRequest, student: str | None) -> tuple[Refs, list[tuple[int, str, str, str]]]:
-    """Every workload type, the problem (its limits and case count) and the session the request names (only
+class _Read(NamedTuple):
+    refs: Refs
+    active: list[tuple[int, str, str, str]]  # the student's active jobs of the types that limit this one
+    arrived_at: datetime | None              # of a sitting's Submit, on the database's clock
+
+
+def _read_refs(req: SubmitRequest, user_id: str, limited: bool, clock: Clock, arrived: float) -> _Read:
+    """Every workload type, the problem (its limits and case count) and the user's sitting that the request names (only
     when the id is an integer), the allocatable maxima, read on every submit so a capacity.py run counts at once
-    (D-78), and the student's active jobs of the types that limit this one (none for staff, student None). One
-    read-only transaction, no lock, no retry."""
+    (D-78), and the active jobs of a user who is limited. One read-only transaction, no lock, no retry."""
     with tx("E2") as t:
         types = {code: WorkloadType(need_class, limit) for code, need_class, limit in t.execute(_TYPES).fetchall()}
         problem = None
         if req.workload_type in (CODE_EVAL, CODE_RUN) and type(req.problem_id) is int:
             row = t.execute(_PROBLEM, (req.problem_id,)).fetchone()
             problem = None if row is None else Problem(row[0], row[1], row[2])
-        session = None
-        if type(req.lab_session_id) is int:
-            row = t.execute(_SESSION, (req.lab_session_id,)).fetchone()
-            session = None if row is None else Session(row[0], row[1])
+        sitting = arrived_at = None
+        if type(req.sitting_id) is int:
+            if req.workload_type == CODE_EVAL:
+                arrived_at = _arrival(t, clock, arrived)
+            sitting = _read_sitting(t, _SITTING, req, user_id, arrived_at)
         most = read_allocatable(t)
-        active = [] if student is None else sorted(t.execute(ACTIVE_JOBS, (student, _SEEN[req.workload_type])))
-    return Refs(types, problem, session, most.cpu_millicores, most.ram_mib, most.vram_mib), active
+        active = sorted(t.execute(ACTIVE_JOBS, (user_id, _SEEN[req.workload_type]))) if limited else []
+    return _Read(Refs(types, problem, sitting, most.cpu_millicores, most.ram_mib, most.vram_mib), active, arrived_at)
+
+
+def _arrival(t: Tx, clock: Clock, arrived: float) -> datetime:
+    """The moment arrived of clock's monotonic(), on the database's clock, which alone judges a deadline (section 20).
+    Worked out once and before any lock, so that no wait moves it; the time that the answer took counts for the student."""
+    row = t.execute("SELECT clock_timestamp()").fetchone()
+    if row is None:
+        raise RuntimeError("SELECT clock_timestamp() returned no row")
+    return row[0] - timedelta(seconds=clock.monotonic() - arrived)
+
+
+def _read_sitting(t: Tx, query: LiteralString, req: SubmitRequest, user_id: str,
+                  arrived_at: datetime | None) -> SittingRef | None:
+    """The user's sitting that req names, by _SITTING or, locked, by _LOCK_SITTING."""
+    problem_id = req.problem_id if type(req.problem_id) is int else None
+    row = t.execute(query, {"arrived": arrived_at, "problem_id": problem_id, "sitting_id": req.sitting_id,
+                            "user_id": user_id}).fetchone()
+    if row is None:
+        return None
+    lab_session_id, kind, in_time, locked, languages, has_problem = row
+    submits = 0
+    if kind == EXAM and has_problem and req.workload_type == CODE_EVAL:
+        counted = t.execute(_SUBMITS, (req.sitting_id, problem_id)).fetchone()
+        submits = 0 if counted is None else counted[0]
+    return SittingRef(lab_session_id, kind, in_time, locked, tuple(languages), has_problem, submits)
 
 
 def _refusing(type_code: str, rows: list[tuple[int, str, str, str]]) -> int | None:
@@ -979,16 +1039,17 @@ def _job_state(job_id: int) -> str | None:
     return None if row is None else row[0]
 
 
-def _log_submit(job_id: int, user_id: str, type_code: str, accepted: Accepted, start: float, asked: float,
+def _log_submit(job_id: int, user_id: str, req: SubmitRequest, accepted: Accepted, start: float, asked: float,
                 locked: float, replaced: list[int]) -> None:
     """The submit's first hook after COMMIT (D-80; the hooks of the Runs it replaced run before it): ms since
     submit() began, waited_ms for E2's lock and held_ms from taking it to COMMIT, retries included; the push,
     the event and the wake that follow are not counted. replaced names the Runs this Submit cancelled."""
     now = _CLOCK.monotonic()
-    log.info("submit", engine="E2", job_id=job_id, user_id=user_id, type_code=type_code,
-             need_class=accepted.need_class, file=accepted.file_name, cpu_millicores=accepted.vector.cpu_millicores,
-             ram_mib=accepted.vector.ram_mib, vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s,
-             replaced=replaced, ms=_ms(now - start), waited_ms=_ms(locked - asked), held_ms=_ms(now - locked))
+    log.info("submit", engine="E2", job_id=job_id, user_id=user_id, type_code=req.workload_type,
+             sitting_id=req.sitting_id, need_class=accepted.need_class, file=accepted.file_name,
+             cpu_millicores=accepted.vector.cpu_millicores, ram_mib=accepted.vector.ram_mib,
+             vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s, replaced=replaced,
+             ms=_ms(now - start), waited_ms=_ms(locked - asked), held_ms=_ms(now - locked))
 
 
 def _ms(seconds: float) -> float:

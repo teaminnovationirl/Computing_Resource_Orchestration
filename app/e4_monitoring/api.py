@@ -474,7 +474,7 @@ def parse_int(text: str | None, field: str) -> int | None:
 
 def _decide(state: E4State, user: User, slot: _Slot, fields: dict[str, str]) -> Caps:
     """The checks before the first file byte (section 19, D-207, D-208), in this order: the type is given; a student's
-    benchmark type 403; a sitting 404 (none exists before E2-8: E4-8 serves them); a student's problem that is not
+    benchmark type 403; a sitting 404 (E2 has them since E2-8, E4-8 serves them); a student's problem that is not
     in the bank 404, as an unknown one (E2's 400 texts would tell); the active job's 409; a python_ml slot, else
     503. Returns the type's caps."""
     workload_type = fields.get("workload_type") or ""
@@ -509,7 +509,7 @@ def _in_bank(problem_id: int) -> bool:
 def _submit_request(fields: dict[str, str], source_name: str, inputs: Sequence[Path], run_max_inputs: int
                     ) -> SubmitRequest:
     """SubmitRequest from the text fields: integers parsed strictly, absent or empty ones None (E2 then takes the
-    profile, D-165); input_k with sample_k in k order; never a lab_session_id (E2-8 gives sitting_id)."""
+    profile, D-165); input_k with sample_k in k order. Never a sitting_id: until E4-8 _decide() refuses one."""
     for k in range(len(inputs) + 1, run_max_inputs + 1):
         if fields.get(f"sample_{k}"):
             raise ApiError(400, f"has no input_{k}", f"sample_{k}")

@@ -288,7 +288,7 @@ def test_spool_files_get_server_names_and_are_gone_after_submit_returns(app, dat
     assert reply.status == 201 and reply.json() == {"job_id": 1042, "state": "queued", "need_class": 3}
     [(_, (user, req, source))] = [c for c in db.stubs.e2.calls if c[0] == "submit"]
     assert user == User(student[0], "student") and req.source_name == "../../evil.py"
-    assert req.workload_type == "code_run" and req.lab_session_id is None
+    assert req.workload_type == "code_run" and req.sitting_id is None
     assert [i.sample for i in req.inputs] == [None, 1]
     for path in [source, *(i.path for i in req.inputs)]:
         assert re.fullmatch(r"[0-9a-f]{32}", path.name) and path.parent == data_dir / "spool"
@@ -451,8 +451,8 @@ def test_a_malformed_request_is_400_naming_its_field(app, data_dir, student, db,
 
 def test_a_text_field_after_a_file_part_or_an_unknown_part_is_400(app, student, clock):
     """Catches fields read after the checks that needed them, and parts nobody reads (lab_session_id among them:
-    a student naming an exam session got class 1, D-86's gap, closed at the API until E2-8). The clock moves 2 s
-    between requests, the student's rate."""
+    until E2-8 a student naming an exam session got class 1, D-86's gap; a request names its student's own sitting
+    now). The clock moves 2 s between requests, the student's rate."""
     late = _post(app, student[1], [("workload_type", "code_run")],
                  [("source", "a.py", SOURCE)] + [("problem_id", "", b"12")])
     assert late.status == 400 and late.json() == {"error": "must come before the file parts", "field": "problem_id"}

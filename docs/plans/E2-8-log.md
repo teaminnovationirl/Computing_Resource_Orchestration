@@ -25,3 +25,22 @@ Settled here (each a ruling of mine, none changes a decision):
 - The demo no longer writes restart_during_evaluation at each start: exam 7 is a draft and nobody sits practice evaluation 8. docs/DEMO.md said two such lines were expected; the sentence is gone.
 - Requests adapted, no assertion weakened: tests/system/support.py cancels the demo's draft exam before it puts problem 12 into the bank (EV003); tests/schema/test_problems_ddl.py's case 22 is of a problem of no exam, and problem 12 is refused; tests/system/test_watchdog_system.py starts with the demo as it is in place of closed sessions, and then publishes 7 and sits 8.
 - tests/system/test_burst.py failed first (2 tests): it needs Submits and Runs in two classes to tell the policies apart, and code_eval's class in db/seed.sql is 3 now (PRODUCT_SPEC section 15). The test sets class 2 in its own database; its assertions stay.
+
+## Step 2, a job and its sitting
+
+- Tests first: tests/e2/test_sitting_submit.py, 20 tests, 20 red with only the new field in SubmitRequest, each for its missing rule; then green. D-335's line came before its test, so it was taken out once: 9 of 18 red, then put back byte for byte.
+- **The count of Submits, seen with EXPLAIN:** with the plan's LIMIT 31 PostgreSQL read the whole table (5,260 rows) or its primary key from the start (5,231 rows for 31), since a scan that may stop early looks cheap. Without the LIMIT it reads the sitting's own range of jobs_sitting_idx, 60 rows for 30 Submits and 30 rejudges, and none of 200 Runs. The bound is the rule itself: an exam's sitting never holds a 31st Submit.
+- Adapted, requests first (before 65feee1, now): test_validation.py 95 and 95, test_v1_batch.py 1 and 1, test_spooled_submit.py 36 and 36, test_zip_parity.py 180 and 180, tests/e4/test_uploads.py 50 and 50, test_profiles.py 87 and 95 (new: two Runs of a problem, five servers for D-335, a Run on less than a slot), tests/system/test_burst.py 2 and 2.
+- Assertions that changed, each because its rule did: a Submit outside a sitting has class 3 (section 15); who names a sitting must own it, 404, and it must be open, 409, where an open lab session gave anybody class 1; the benchmark types and python_ml belong to no sitting; the sitting is checked before the problem; D-80's pin is D-392's rule now (the sitting ends while the payload is written: it counts, the next one does not); a sitting's event names it; a playground Run has 4,213 MiB on S0, and the burst test sums the 28 largest jobs in place of 60 equal ones.
+- Runs: tests/e2, tests/e4/test_uploads.py and tests/common/test_ports.py 722 passed, 3 skipped, 1 failed (239 s): a case I had added to test_uploads.py, wrong because the API answers a sitting_id with 404 until E4-8; taken back, 50 passed. test_burst.py 2 passed (45 s). The next chat ran what was missing, test_sitting_submit.py again and, for transition()'s event, tests/e4 test_transition.py, test_hub_flow.py, test_reconcile.py and test_lost_worker.py, with tests/system test_lab_exam_fake.py, test_add_problem_system.py, test_demo_burst.py and test_restart.py: 170 passed, 1 deselected (Docker), 138 s. ruff 0, pyright 0.
+
+Settled here:
+- Ruling: no LIMIT in the count of Submits (above; the plan's section 5 says LIMIT 31).
+- Ruling: sitting_id is checked before problem_id (the plan's order; D-193 had the lab session after it), since the sitting says which problems there are. The Submits left are checked after the file's name, so a wrong file is named first.
+- Ruling: a Run is never judged by its arrival: it needs its sitting open at the insert. It counts for nothing, and one that ran after the end would only hold a place.
+- Ruling: sitting_id and rejudge_of are in an event only when the job has them; D-237 has them "as null until E2-8", and the hub sends what is there. A page must read a missing key as none.
+- Ruling: a Submit's arrival becomes a moment of the database's clock once, before any lock; the time that this one answer takes counts for the student.
+- Ruling: the problem and the language are not judged again under the lock: EV001 freezes them once an evaluation has a sitting.
+- Ruling: the 30 are counted for an exam's Submits only, cancelled ones included. A practice sitting has no cap (section 15 gives it none).
+- Ruling: the class comes from the evaluation's kind (1 and 2) in E2's code, not from a table.
+- For the close: PRODUCT_SPEC section 12's table gets the playground's memory (D-335), which the plan's list of sections leaves out.

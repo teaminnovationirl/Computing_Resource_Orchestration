@@ -85,17 +85,22 @@ class SubmitRequest:
     uploaded file's name; E2 uses only its extension and never stores it or puts it in a path, and "" means
     the name was not given (D-76). inputs are a Run's (code_run only, section 7), spooled like the source;
     ml_profile is python_ml's "cpu" or "gpu", None for the default. Neither the name nor the inputs appear
-    in the repr, so neither reaches a log line."""
+    in the repr, so neither reaches a log line.
+
+    sitting_id names the student's sitting of an evaluation, None outside one (section 15). arrived is monotonic() of
+    the server's clock when the request reached the server, None for when submit() begins: a sitting's Submit is judged
+    by it (D-392)."""
     workload_type: str
     cpu_millicores: int | None = None
     ram_mib: int | None = None
     vram_mib: int | None = None
     time_limit_s: int | None = None
     problem_id: int | None = None
-    lab_session_id: int | None = None
+    sitting_id: int | None = None
     source_name: str = field(default="", kw_only=True, repr=False)  # repr=False: never in a log (D-76)
     inputs: tuple[RunInput, ...] = field(default=(), kw_only=True, repr=False)
     ml_profile: str | None = field(default=None, kw_only=True)
+    arrived: float | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)

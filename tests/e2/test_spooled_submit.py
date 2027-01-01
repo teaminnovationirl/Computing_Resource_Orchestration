@@ -27,8 +27,9 @@ from app.common.errors import ApiError
 from app.common.types import RunInput, SubmitRequest, User, Vector
 from app.config import Config
 from app.e2_scheduling import E2Service
+from app.e2_scheduling.evaluations import publish
 from app.e2_scheduling.validation import Accepted, Problem, Refs, WorkloadType, validate
-from tests.helpers import TempDb, assert_invariants, link_folder, logged, make_user, zip_of
+from tests.helpers import TempDb, assert_invariants, link_folder, logged, make_user, sit, zip_of
 
 Spool = Callable[[bytes], Path]
 
@@ -46,10 +47,10 @@ ML = SubmitRequest("python_ml", 2000, 4096, 1024, 600, source_name="model.zip", 
 SPOOL_ONLY = "DATA_DIR/spool"  # the ValueError names the one place a source may come from
 NO_INPUT_LIST = b'[{"k": 1, "sample": null}]'  # inputs.json of a Run with one custom input or none (D-194)
 # db/seed.sql with the maxima of D-166, and S0's allocatable maxima (context §3).
-TYPES = {"code_eval": WorkloadType(2, 300), "code_run": WorkloadType(3, 300), "cpu_bound": WorkloadType(3, 600),
+TYPES = {"code_eval": WorkloadType(3, 300), "code_run": WorkloadType(3, 300), "cpu_bound": WorkloadType(3, 600),
          "mem_bound": WorkloadType(3, 600), "gpu_bound": WorkloadType(3, 1800), "mixed": WorkloadType(3, 600),
          "python_ml": WorkloadType(3, 3600)}
-S0 = Refs(types=TYPES, problem=Problem(1000, 256, 10), session=None, cpu_max=28800, ram_max=117964,
+S0 = Refs(types=TYPES, problem=Problem(1000, 256, 10), sitting=None, cpu_max=28800, ram_max=117964,
           vram_max=14745)
 
 
@@ -362,14 +363,16 @@ def test_a_run_takes_an_existing_problem_no_zip_and_its_derived_limit_and_keeps_
         e2: E2Service, seeded: TempDb, spool: Spool):
     """Catches a problem that does not exist or a zip accepted for code_run, a problem refused for a Run inside
     it (D-163), a limit other than the derived one (a playground Python Run of one input: 28 s, D-166), and the
-    session ignored: an open exam session (7) gives class 1, as for every type (FR-01). The refusals come first:
+    sitting ignored: one of an exam (7) gives a Run class 1 (FR-01, section 15). The refusals come first:
     once a Run is active, the same student's next one answers 409 (section 15)."""
+    publish(7, "FAC001")
     cases = [(change(RUN, time_limit_s=29), ("time_limit_s", "must be 1 to 28 (the profile for code_run)")),
              (change(RUN, problem_id=999), ("problem_id", "does not exist")),
              (change(RUN, source_name="model.zip"), ("source_name", "must end in .c, .cpp, .java or .py"))]
     for req, expected in cases:
         assert refused_by_submit(e2, req, spool(PY_SOURCE)) == expected
-    assert e2.submit(STUDENT, change(RUN, lab_session_id=7), spool(PY_SOURCE)).need_class == 1
+    in_exam = change(RUN, problem_id=12, sitting_id=sit(7, STUDENT.user_id))
+    assert e2.submit(STUDENT, in_exam, spool(PY_SOURCE)).need_class == 1
     inside = e2.submit(User("01FE24BCS902", "student"), change(RUN, problem_id=12), spool(PY_SOURCE))
     assert job_row(inside.job_id)[:2] == ("code_run", 12)
     assert job_count() == 2

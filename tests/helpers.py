@@ -143,12 +143,13 @@ def make_problem(cases: int = 10) -> int:
     return problem_id
 
 
-def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 3600, **more: Any) -> int:
-    """A published evaluation of a new teacher with one new problem, from opens_s to closes_s seconds from now, for
-    everybody unless more, NewEvaluation's other fields, says otherwise. It is published by its status alone, without
-    publish()'s event, so that its window may lie in the past."""
+def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 3600, owner: str | None = None,
+                    **more: Any) -> int:
+    """A published evaluation with one new problem of its owner, a new teacher unless given, from opens_s to closes_s
+    seconds from now, for everybody unless more, NewEvaluation's other fields, says otherwise. It is published by its
+    status alone, without publish()'s event, so that its window may lie in the past."""
     now = datetime.now(UTC)
-    owner, given = make_user("faculty"), dict(more)
+    owner, given = owner or make_user("faculty"), dict(more)
     if "problems" not in given:
         with tx("E1") as cur:
             row = cur.execute("INSERT INTO problems (created_by, title, time_limit_ms) VALUES (%s, 'P', 1000) "
@@ -163,6 +164,32 @@ def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 36
     with tx("E2") as cur:
         cur.execute("UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = %s", (lab_session_id,))
     return lab_session_id
+
+
+def sit(lab_session_id: int, user_id: str) -> int:
+    """A sitting of user_id in the published evaluation lab_session_id, inserted as E2 does it but without the checks,
+    the event and the bound login of join() and start(); returns its sitting_id."""
+    with tx("E2") as cur:
+        row = cur.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT lab_session_id, kind, %s "
+                          "FROM lab_sessions WHERE lab_session_id = %s RETURNING sitting_id",
+                          (user_id, lab_session_id)).fetchone()
+    assert row is not None, f"no evaluation {lab_session_id}"
+    return row[0]
+
+
+def time_passes(db: TempDb, lab_session_id: int, seconds: float) -> None:
+    """The evaluation, its sittings, events and jobs as the database will see them seconds from now: nobody can set the
+    database's clock, so every moment in their rows moves back instead, past the triggers, which refuse such a move."""
+    back = {"by": seconds, "id": lab_session_id}
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SET LOCAL session_replication_role = replica")
+        for table, moments, which in (
+                ("lab_sessions", ("opens_at", "closes_at", "served_until", "down_from", "down_to", "cases_released_at"), ""),
+                ("sittings", ("started_at", "deadline", "ended_at", "locked_at"), ""),
+                ("evaluation_events", ("at",), ""), ("jobs", ("submitted_at",), ""),
+                ("job_state_history", ("at",), "job_id IN (SELECT job_id FROM jobs WHERE lab_session_id = %(id)s)")):
+            moved = ", ".join(f"{name} = {name} - make_interval(secs => %(by)s)" for name in moments)
+            conn.execute(f"UPDATE {table} SET {moved} WHERE {which or 'lab_session_id = %(id)s'}".encode(), back)  # noqa: S608
 
 
 def zip_of(files: dict[str, bytes], links: tuple[str, ...] = (), compression: int = zipfile.ZIP_STORED) -> bytes:
