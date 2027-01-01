@@ -39,7 +39,8 @@ _ROW: Final = ("SELECT sitting_id, user_id, lab_session_id, kind, bound_token_ha
                "deadline <= clock_timestamp() FROM sittings ")
 _THIS: Final = _ROW + "WHERE sitting_id = %s FOR NO KEY UPDATE"
 _OPEN_OF: Final = _ROW + "WHERE user_id = %s AND ended_at IS NULL FOR NO KEY UPDATE"  # one at most: sittings_one_open_uk
-_HAS_SAT: Final = "SELECT 1 FROM sittings WHERE lab_session_id = %s AND user_id = %s LIMIT 1"
+# Only one that has ended: a sitting that another join of this student opened since _OPEN_OF is met by the insert (23505)
+_HAS_ENDED: Final = "SELECT 1 FROM sittings WHERE lab_session_id = %s AND user_id = %s AND ended_at IS NOT NULL LIMIT 1"
 _SIT: Final = ("INSERT INTO sittings (lab_session_id, kind, user_id, bound_token_hash, client_ip) "
                "VALUES (%s, %s, %s, %s, %s) RETURNING sitting_id, started_at")
 _WHY_NOT: Final = (
@@ -163,7 +164,7 @@ def _enter(user_id: str, lab_session_id: int, kind: str, login: str | None, addr
             if not mine.time_up and kind == PRACTICE:
                 raise ApiError(409, "end your other practice evaluation first")
             _end(t, mine, "replaced", user_id)
-        if kind == EXAM and t.execute(_HAS_SAT, (lab_session_id, user_id)).fetchone() is not None:
+        if kind == EXAM and t.execute(_HAS_ENDED, (lab_session_id, user_id)).fetchone() is not None:
             raise ApiError(409, "your sitting of this evaluation has ended")
         sitting_id, started_at = _sit(t, user_id, lab_session_id, kind, login, address)
         what = "join" if kind == EXAM else "start"

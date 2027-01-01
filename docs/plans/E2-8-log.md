@@ -153,3 +153,16 @@ Settled here:
 
 - A rejudge's job has the student as its user, so the student could cancel it with POST /api/jobs/{id}/cancel and keep the marks that wrong cases gave. Test first, queued and running: 2 failed with 202. Now 403 for everybody but an administrator; the teacher has cancel_rejudge(). The student's own original Submit is as before.
 - For E4-8: a student's job list and job page show a rejudge as any job of theirs; before the results are released they must not show its verdict.
+
+## Step 9, the races
+
+- tests/e2/test_evaluation_races.py: 26 tests, every row of the plan's question 6, 100 turns each, real threads on connections of their own, a barrier. Each turn is judged whole, both orders are seen in every race (45 to 76 of 100 turns for the first side), no tx_retry line, assert_invariants().
+- **A bug of step 3, found by the first run and fixed:** the second of two joins of one student (a double click, two PCs) could be told "your sitting of this evaluation has ended" while it was open. join() first looks for an open sitting and then whether the student had sat; the first join committed in between. It now asks only for a sitting that has ended, so the insert meets the other one (23505) and the join goes round again. Red in turns 1 and 3, then green.
+- **Planted bug, the controls lock the evaluation FOR UPDATE:** caught by the extension, the sweep and End now beside a Submit, 3 failed, all by the tx_retry line alone: every outcome was right, since the retry hid the deadlock. Put back byte for byte.
+- The other failures of the first run were the tests': a Submit reads, judges and writes its payload before its first lock, so it never came first until its rival started up to 40 round trips late. The file took 317 s, then 120 s: a race's 100 exams are made and moved in time at one go.
+- Adapted: time_passes() takes several evaluations; judged() moved from test_rejudge.py to tests/helpers.py. No assertion changed.
+
+Settled here:
+- Ruling: of one control sent twice the order is read from the event's actor (two teachers send it), of two joins with one login from the address that was kept: both got the same answer, so nothing else tells them apart.
+- Ruling: the sweep's side is what a tick does for one exam (_settle, _release), not a whole tick, which would look at the exams of all earlier turns too.
+- Runs: test_evaluation_races.py 22 passed of 26 (120 s), then the 4 corrected tests 4 passed (43 s); test_sittings.py, test_rejudge.py, test_power_cut.py, test_sitting_sweep.py, test_sitting_submit.py and test_controls.py 194 passed (126 s). ruff 0, pyright 0.

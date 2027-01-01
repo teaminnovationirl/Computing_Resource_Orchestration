@@ -200,20 +200,21 @@ def sit(lab_session_id: int, user_id: str) -> int:
     return row[0]
 
 
-def time_passes(db: TempDb, lab_session_id: int, seconds: float) -> None:
-    """The evaluation, its sittings, events and jobs as the database will see them seconds from now: nobody can set the
-    database's clock, so every moment in their rows moves back instead, past the triggers, which refuse such a move."""
-    back = {"by": seconds, "id": lab_session_id}
+def time_passes(db: TempDb, lab_session_id: int | list[int], seconds: float) -> None:
+    """The evaluation, or each of several, its sittings, events and jobs as the database will see them seconds from now:
+    nobody can set the database's clock, so every moment in their rows moves back instead, past the triggers, which refuse
+    such a move."""
+    back = {"by": seconds, "ids": [lab_session_id] if isinstance(lab_session_id, int) else lab_session_id}
     with psycopg.connect(db.owner_url) as conn:
         conn.execute("SET LOCAL session_replication_role = replica")
         for table, moments, which in (
                 ("lab_sessions", ("opens_at", "closes_at", "served_until", "down_from", "down_to", "cases_released_at"), ""),
                 ("sittings", ("started_at", "deadline", "ended_at", "locked_at"), ""),
                 ("evaluation_events", ("at",), ""), ("jobs", ("submitted_at",), ""),
-                ("job_state_history", ("at",), "job_id IN (SELECT job_id FROM jobs WHERE lab_session_id = %(id)s)")):
+                ("job_state_history", ("at",), "job_id IN (SELECT job_id FROM jobs WHERE lab_session_id = ANY(%(ids)s))")):
             moved = ", ".join(f"{name} = {name} - make_interval(secs => %(by)s)" for name in moments)
-            conn.execute(f"UPDATE {table} SET {moved} WHERE {which or 'lab_session_id = %(id)s'}".encode(), back)  # noqa: S608
-        for event_id, detail in conn.execute("SELECT event_id, detail FROM evaluation_events WHERE lab_session_id = %(id)s "
+            conn.execute(f"UPDATE {table} SET {moved} WHERE {which or 'lab_session_id = ANY(%(ids)s)'}".encode(), back)  # noqa: S608
+        for event_id, detail in conn.execute("SELECT event_id, detail FROM evaluation_events WHERE lab_session_id = ANY(%(ids)s) "
                                              "AND kind IN ('server_down', 'end_now')", back).fetchall():
             conn.execute("UPDATE evaluation_events SET detail = %s WHERE event_id = %s",
                          (Jsonb(_moved_back(detail, timedelta(seconds=seconds))), event_id))
@@ -235,6 +236,23 @@ def crowd(db: TempDb, count: int, kind: str = "exam") -> int:
         conn.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT %s, %s, user_id FROM users "
                      "WHERE user_id LIKE format('crowd\\_%%s\\_%%%%', %s::bigint)", (evaluation, kind, evaluation))
     return evaluation
+
+
+def judged(db: TempDb, evaluation: int | list[int], each: int = 1) -> list[int]:
+    """each Submits of every sitting to its evaluation's first problem have been judged, in bulk past the triggers: half of
+    them C, half Python. Their job_ids."""
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("SET LOCAL session_replication_role = replica")
+        ids = [row[0] for row in conn.execute(
+            "INSERT INTO jobs (user_id, type_code, problem_id, lab_session_id, sitting_id, cpu_millicores, ram_mib, "
+            "time_limit_s, need_class, state, payload_path, language) SELECT user_id, 'code_eval', "
+            "(SELECT min(problem_id) FROM evaluation_problems p WHERE p.lab_session_id = s.lab_session_id), lab_session_id, "
+            "sitting_id, 1000, 128, 9, 1, 'released', 'payloads/' || md5(random()::text), (ARRAY['c', 'py'])[1 + n %% 2] "
+            "FROM sittings s, generate_series(1, %s) n WHERE lab_session_id = ANY(%s) ORDER BY n, sitting_id RETURNING job_id",
+            (each, [evaluation] if isinstance(evaluation, int) else evaluation)).fetchall()]
+        conn.execute("INSERT INTO job_state_history (job_id, from_state, to_state, reason, actor) SELECT j, f, s, 'test', 'E3' "
+                     "FROM unnest(%s::bigint[]) j, (VALUES ('admitted', 'allocated'), ('completed', 'released')) v (f, s)", (ids,))
+    return sorted(ids)
 
 
 def _moved_back(detail: Any, by: timedelta) -> Any:

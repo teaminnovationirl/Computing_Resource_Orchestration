@@ -17,7 +17,7 @@ from app.common.types import SubmitRequest, User
 from app.e2_scheduling import E2Service, rejudge
 from app.e4_monitoring.state import JobState, transition
 from tests.helpers import (TempDb, advance, assert_invariants, assert_queue_is_the_queued_rows, crowd, job_history, job_state,
-                           later, logged, lose_commit_ack, make_evaluation, make_problem, make_user, sit)
+                           judged, later, logged, lose_commit_ack, make_evaluation, make_problem, make_user, sit)
 
 TEACHER, PRACTICE = "FAC001", 8  # db/demo.sql's
 SUBMIT = b"int main(void) { return 0; }\n"
@@ -39,21 +39,6 @@ def refused(call: Callable[[], object]) -> tuple[int, str]:
 
 def problem_of(evaluation: int) -> int:
     return rows("SELECT min(problem_id) FROM evaluation_problems WHERE lab_session_id = %s", evaluation)[0][0]
-
-
-def judged(db: TempDb, evaluation: int, each: int = 1) -> list[int]:
-    """each Submit of every sitting has been judged, in bulk past the triggers: half of them C, half Python."""
-    with psycopg.connect(db.owner_url) as conn:
-        conn.execute("SET LOCAL session_replication_role = replica")
-        ids = [row[0] for row in conn.execute(
-            "INSERT INTO jobs (user_id, type_code, problem_id, lab_session_id, sitting_id, cpu_millicores, ram_mib, "
-            "time_limit_s, need_class, state, payload_path, language) SELECT user_id, 'code_eval', %s, lab_session_id, "
-            "sitting_id, 1000, 128, 9, 1, 'released', 'payloads/' || md5(random()::text), (ARRAY['c', 'py'])[1 + n %% 2] "
-            "FROM sittings, generate_series(1, %s) n WHERE lab_session_id = %s ORDER BY n, sitting_id RETURNING job_id",
-            (problem_of(evaluation), each, evaluation)).fetchall()]
-        conn.execute("INSERT INTO job_state_history (job_id, from_state, to_state, reason, actor) SELECT j, f, s, 'test', 'E3' "
-                     "FROM unnest(%s::bigint[]) j, (VALUES ('admitted', 'allocated'), ('completed', 'released')) v (f, s)", (ids,))
-    return sorted(ids)
 
 
 def judged_so_far(evaluation: int) -> list[int]:
