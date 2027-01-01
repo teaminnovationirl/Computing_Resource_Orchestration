@@ -8,8 +8,11 @@ for a sitting's end: time_passes() moves its rows into the past.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -25,8 +28,8 @@ from app.common.types import RunInput, SubmitRequest, User
 from app.e2_scheduling import E2Service
 from app.e2_scheduling.evaluations import publish
 from app.e4_monitoring.state import set_actor, transition
-from tests.helpers import (TempDb, advance, assert_invariants, assert_queue_is_the_queued_rows, lockable, logged,
-                           make_evaluation, make_user, sit, time_passes, wait_until_waiting)
+from tests.helpers import (OffsetClock, TempDb, advance, assert_invariants, assert_queue_is_the_queued_rows, lockable,
+                           logged, make_evaluation, make_user, sit, time_passes, wait_for_waiters, wait_until_waiting)
 
 Spool = Callable[[bytes], Path]
 C = b"int main(void) { return 0; }\n"
@@ -387,3 +390,297 @@ def test_a_run_with_samples_keeps_its_inputs_in_a_sitting(e2: E2Service, seeded:
     run = e2.submit(user, replace(RUN, sitting_id=sitting_id, inputs=tuple(inputs)), spool(PY))
     [(folder,)] = rows("SELECT payload_path FROM jobs WHERE job_id = %s", run.job_id)
     assert json.loads((tmp_path / folder / "inputs.json").read_bytes()) == [{"k": 1, "sample": 1}, {"k": 2, "sample": None}]
+
+
+# ---- a Submit that E2 turns away (D-209, R3) ---------------------------------------------------------------------------
+
+OTHER = b"int main(void) { return 1; }\n"
+BUSY = (503, None, "the server is busy: try again")
+
+
+@contextmanager
+def held(e2: E2Service) -> Iterator[None]:
+    """E2's lock in another thread's hands, as while a cycle stalls."""
+    holding, free = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with e2.lock:
+            holding.set()
+            free.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert holding.wait(10)
+        yield
+    finally:
+        free.set()
+        holder.join(10)
+
+
+def left(sitting_id: int) -> float:
+    """The seconds until the sitting's deadline, on the database's clock."""
+    return rows("SELECT extract(epoch FROM deadline - clock_timestamp())::float8 FROM sittings WHERE sitting_id = %s",
+                sitting_id)[0][0]
+
+
+def later(db: TempDb, clock: OffsetClock, evaluation: int, seconds: float) -> None:
+    """seconds pass on both clocks: the server's, which the test moves, and the database's, whose rows move back."""
+    clock.advance(seconds)
+    time_passes(db, evaluation, seconds)
+
+
+def behind(e2: E2Service, user: User, req: SubmitRequest, source: Path) -> int | None:
+    """The job that a refused Submit has to wait for."""
+    with pytest.raises(ApiError) as caught:
+        e2.submit(user, req, source)
+    assert caught.value.status == 409
+    return caught.value.job_id
+
+
+def turned_away(json_log: Path) -> list[tuple[Any, ...]]:
+    return [tuple(line[key] for key in ("level", "why", "sitting_id", "problem_id", "job_id", "receipt"))
+            for line in logged(json_log, "sitting_submit_turned_away")]
+
+
+def two_problems() -> tuple[int, SubmitRequest, SubmitRequest]:
+    """An exam with two problems, and a Submit of each but for the sitting."""
+    other = _another_problem()
+    return make_evaluation(problems=((12, 50), (other, 50)), owner="FAC001"), SUBMIT, replace(SUBMIT, problem_id=other)
+
+
+def test_e2s_lock_held_for_4_s_over_the_deadline_costs_no_sitting_its_submit(
+        e2: E2Service, seeded: TempDb, spool: Spool, monkeypatch: pytest.MonkeyPatch):
+    """D-209, the last minute of an exam: 12 Submits wait for E2's lock while the deadline passes. Catches the 3 s and the
+    8 waiters of every other submit kept for a sitting's, and a Submit judged by when it is stored. The bank's Submit and a
+    sitting's Run, which count for nothing, still make room at once."""
+    seats, running = [seat() for _ in range(12)], seat()
+    waits: list[float] = []
+    real = e2.lock.acquire
+
+    def acquire(blocking: bool = True, timeout: float = -1) -> bool:
+        waits.append(timeout)
+        return real(blocking, timeout)
+
+    monkeypatch.setattr(e2.lock, "acquire", acquire)
+    arrived = e2._clock.monotonic()
+    time_passes(seeded, EXAM, left(seats[0][1]) - 2.0)
+    with ThreadPoolExecutor(max_workers=12) as pool, held(e2):
+        until = time.monotonic() + 4.0
+        futures = [pool.submit(e2.submit, user, replace(SUBMIT, sitting_id=sitting_id, arrived=arrived), spool(C))
+                   for user, sitting_id in seats]
+        wait_for_waiters(e2, 12, futures)
+        assert refused(e2, student(), replace(SUBMIT, problem_id=13), spool(C)) == BUSY
+        if left(running[1]) > 0:
+            assert refused(e2, running[0], replace(RUN, sitting_id=running[1]), spool(PY)) == BUSY
+        while time.monotonic() < until or left(seats[0][1]) > 0:
+            assert not any(future.done() for future in futures)
+            threading.Event().wait(0.05)
+    assert [future.result(30).need_class for future in futures] == [1] * 12
+    assert waits.count(10.0) == 12
+    waits.clear()
+    user, sitting_id = seat(PRACTICE)
+    e2.submit(user, replace(RUN, problem_id=13, sitting_id=sitting_id), spool(PY))
+    e2.submit(student(), replace(SUBMIT, problem_id=13), spool(C))
+    assert [wait for wait in waits if wait != -1] == [3.0, 3.0]  # -1 is the queue's own, by the thread that has the lock
+    assert_queue_is_the_queued_rows(e2.queue)
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize(("after_s", "counts"), [(119, True), (121, False)])
+def test_a_submit_that_met_a_busy_server_counts_as_of_its_first_arrival_for_120_s(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, tmp_path: Path, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch, after_s: int, counts: bool):
+    """D-209. E2's lock stays away for longer than a sitting's Submit waits, and the deadline passes before it is sent
+    again. Catches a receipt for whatever the student sends next, one that lasts for good, and one that counts twice."""
+    assert service.SITTING_LOCK_WAIT_S == 10.0
+    monkeypatch.setattr(service, "SITTING_LOCK_WAIT_S", 0.1)
+    e2 = e2_stubbed
+    user, sitting_id = seat()
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    time_passes(seeded, EXAM, left(sitting_id) - 30)
+    with held(e2):
+        assert refused(e2, user, at, spool(C)) == BUSY
+    assert list((tmp_path / "payloads").iterdir()) == []
+    later(seeded, db_clock, EXAM, after_s)
+    assert refused(e2, user, at, spool(OTHER)) == HAS_ENDED
+    if counts:
+        job = e2.submit(user, at, spool(C))
+        assert job.need_class == 1
+        advance(job.job_id, "released")
+        assert len(e2._receipts) == 0
+    assert refused(e2, user, at, spool(C)) == HAS_ENDED
+    assert turned_away(json_log) == [("WARNING", "busy", sitting_id, 12, None, True)]
+    assert_invariants()
+
+
+def test_a_retry_whose_own_wait_outlasts_its_receipt_keeps_the_first_arrival(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch):
+    """D-209. The second try comes 115 s after the first refusal and waits 10 s itself. Catches a receipt that is looked up
+    again after the wait: it is over by then, and the student who did all they could would be late."""
+    e2 = e2_stubbed
+    user, sitting_id = seat()
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    time_passes(seeded, EXAM, left(sitting_id) - 30)
+
+    def wait_in_vain(blocking: bool = True, timeout: float = -1) -> bool:
+        later(seeded, db_clock, EXAM, timeout)
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(e2.lock, "acquire", wait_in_vain)
+        for _ in range(3):
+            assert refused(e2, user, at, spool(C)) == BUSY
+            later(seeded, db_clock, EXAM, 115)
+    assert refused(e2, user, at, spool(OTHER)) == HAS_ENDED
+    assert e2.submit(user, at, spool(C)).need_class == 1
+    assert turned_away(json_log) == [("WARNING", "busy", sitting_id, 12, None, True)] * 3
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize("where", ["the first read", "the insert", "the COMMIT", "the COMMIT's answer"])
+def test_a_submit_that_met_a_lost_database_counts_as_of_its_first_arrival(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch, where: str):
+    """D-209. The connection is really closed, or its COMMIT raises. Catches a receipt that only a 503 leaves, and one that
+    needs an answer of the database: in the first read nothing has been checked yet. When only the answer was lost the job
+    is there, and the same file is answered with its number."""
+    e2 = e2_stubbed
+    user, sitting_id = seat()
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    time_passes(seeded, EXAM, left(sitting_id) - 30)
+    reads: list[int] = []
+    armed: list[bool] = []
+    real_read, real_insert, real_commit = service._read_sitting, service.insert_job, psycopg.Connection.commit
+
+    def read(t: Any, *args: Any) -> Any:
+        reads.append(1)
+        if len(reads) == {"the first read": 1, "the insert": 2}.get(where):
+            t.cur.connection.close()
+        return real_read(t, *args)
+
+    def insert(*args: Any) -> Any:
+        armed.append("COMMIT" in where and len(reads) == 2)
+        return real_insert(*args)
+
+    def commit(self: psycopg.Connection[Any]) -> None:
+        lost = bool(armed) and armed.pop()
+        if not lost or where == "the COMMIT's answer":
+            real_commit(self)
+        if lost:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(service, "_read_sitting", read)
+    monkeypatch.setattr(service, "insert_job", insert)
+    monkeypatch.setattr(psycopg.Connection, "commit", commit)
+    with pytest.raises(psycopg.OperationalError):
+        e2.submit(user, at, spool(C))
+    later(seeded, db_clock, EXAM, 60)
+    assert refused(e2, user, at, spool(OTHER)) == HAS_ENDED
+    lines = [("WARNING", "database", sitting_id, 12, None, True)]
+    if where == "the COMMIT's answer":
+        [(job_id,)] = rows("SELECT job_id FROM jobs")
+        assert behind(e2, user, at, spool(C)) == job_id
+        lines.append(("INFO", "active_submit", sitting_id, 12, job_id, True))
+    else:
+        assert rows("SELECT count(*) FROM jobs") == [(0,)]
+        assert e2.submit(user, at, spool(C)).need_class == 1
+        assert_queue_is_the_queued_rows(e2.queue)
+    assert turned_away(json_log) == lines
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize(("judged_s", "again", "after_s", "counts"), [
+    (40, False, 1, True), (200, False, 119, True), (200, False, 121, False), (200, True, 119, True), (901, False, 0, False)],
+    ids=["soon after it", "119 s after 200 s", "121 s after 200 s", "sent again meanwhile", "over 15 min"])
+def test_a_submit_behind_another_counts_until_120_s_after_that_one_has_ended(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, json_log: Path, judged_s: int,
+        again: bool, after_s: int, counts: bool):
+    """R3: problem 1 is judged over the deadline, problem 2 arrives shortly before it. Catches no receipt for the 409 of an
+    active Submit, 120 s that run from the refusal, and a second try that is told the sitting has ended while the first
+    Submit still keeps it out."""
+    e2 = e2_stubbed
+    exam, one, two = two_problems()
+    user, sitting_id = seat(exam)
+    one, two = replace(one, sitting_id=sitting_id), replace(two, sitting_id=sitting_id)
+    first = e2.submit(user, one, spool(C))
+    time_passes(seeded, exam, left(sitting_id) - 30)
+    assert behind(e2, user, two, spool(OTHER)) == first.job_id
+    later(seeded, db_clock, exam, judged_s)
+    if again:
+        assert behind(e2, user, two, spool(OTHER)) == first.job_id
+    advance(first.job_id, "released")
+    later(seeded, db_clock, exam, after_s)
+    assert refused(e2, user, two, spool(C)) == HAS_ENDED
+    if counts:
+        assert e2.submit(user, two, spool(OTHER)).need_class == 1
+    else:
+        assert refused(e2, user, two, spool(OTHER)) == HAS_ENDED
+    line = ("INFO", "active_submit", sitting_id, two.problem_id, first.job_id, True)
+    assert turned_away(json_log) == [line] * (2 if again else 1)
+    assert_invariants()
+
+
+def test_two_submits_at_once_leave_a_receipt_for_the_one_that_came_second(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, json_log: Path):
+    """R3 under E2's lock: neither sees the other's job before it, so the second is refused there. Catches a receipt that
+    only the check before the lock leaves."""
+    e2 = e2_stubbed
+    exam, one, two = two_problems()
+    user, sitting_id = seat(exam)
+    time_passes(seeded, exam, left(sitting_id) - 30)
+    files = {one.problem_id: C, two.problem_id: OTHER}
+    asked = [replace(one, sitting_id=sitting_id), replace(two, sitting_id=sitting_id)]
+    with ThreadPoolExecutor(max_workers=2) as pool, held(e2):
+        futures = [pool.submit(e2.submit, user, req, spool(files[req.problem_id])) for req in asked]
+        wait_for_waiters(e2, 2, futures)
+    outcomes = [future.exception(30) or future.result() for future in futures]
+    [second] = [req for req, outcome in zip(asked, outcomes, strict=True) if isinstance(outcome, ApiError)]
+    [(first,)] = rows("SELECT job_id FROM jobs")
+    assert turned_away(json_log) == [("INFO", "active_submit", sitting_id, second.problem_id, first, True)]
+    later(seeded, db_clock, exam, 60)
+    advance(first, "released")
+    assert e2.submit(user, second, spool(files[second.problem_id])).need_class == 1
+    assert_invariants()
+
+
+def test_only_a_sittings_submit_that_nothing_else_refuses_leaves_a_receipt(
+        e2: E2Service, seeded: TempDb, spool: Spool, json_log: Path, monkeypatch: pytest.MonkeyPatch):
+    """The hostile input budget (D-156): a receipt is made for a 503, a database error and an active Submit alone. Catches
+    one for a late or a wrong file, which would take a place for nothing, and one for a Submit that no deadline judges."""
+    monkeypatch.setattr(service, "SUBMIT_LOCK_WAIT_S", 0.05)
+    user, sitting_id = seat()
+    locked, ended = seat(), seat()
+    change(seeded, locked[1], LOCKED)
+    change(seeded, ended[1], ENDED)
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    assert refused(e2, locked[0], replace(at, sitting_id=locked[1]), spool(C)) == IS_LOCKED
+    assert refused(e2, ended[0], replace(at, sitting_id=ended[1]), spool(C)) == HAS_ENDED
+    assert refused(e2, user, at, spool(b"\xff\xfe"))[:2] == (400, "source")
+    assert refused(e2, user, at, spool(b"x" * 65537))[:2] == (400, "source")
+    with held(e2):
+        assert refused(e2, user, replace(RUN, sitting_id=sitting_id), spool(PY)) == BUSY
+        assert refused(e2, user, replace(SUBMIT, problem_id=13), spool(C)) == BUSY
+    assert len(e2._receipts) == 0 and turned_away(json_log) == []
+
+
+def test_old_receipts_are_gone_without_another_submit(e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock,
+                                                      spool: Spool, monkeypatch: pytest.MonkeyPatch):
+    """D-157. Catches receipts that wait for a later Submit to be dropped: after the day's last exam there is none. And ones
+    that stay while the database is down, which is when they are made."""
+    monkeypatch.setattr(service, "SITTING_LOCK_WAIT_S", 0.05)
+    user, sitting_id = seat()
+    with held(e2_stubbed):
+        assert refused(e2_stubbed, user, replace(SUBMIT, sitting_id=sitting_id), spool(C)) == BUSY
+    e2_stubbed.run_cycle()
+    assert len(e2_stubbed._receipts) == 1
+    db_clock.advance(121)
+
+    def down() -> None:
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(e2_stubbed, "_push_missing", down)
+    with pytest.raises(psycopg.OperationalError):
+        e2_stubbed.run_cycle()
+    assert len(e2_stubbed._receipts) == 0

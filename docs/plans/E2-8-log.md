@@ -61,3 +61,22 @@ Settled here:
 - Ruling: `sitting` events go out for a join, a start and an end, not for bind(). `Extended` comes with step 5, its first user.
 - For E4-8: end a student's logins by the sitting that has ended, never by the student: an old exam sitting that is closed late can share the login just bound to the next exam. Close the student's sockets after a join and a start as well, since what they may see changes. The 4401 close usually overtakes the event of the end.
 - For step 6: queued Runs of a sitting that has ended stay until SittingSweep takes them; the end of a sitting should wake it.
+
+## Step 4, a Submit that arrives in time (D-209, R3)
+
+- Tests first: tests/e2/test_receipts.py (9 tests, the receipts alone: caps, ages, bytes read) and 15 cases in test_sitting_submit.py: all 15 failed and the module was missing; then 42 passed and 2 failed, both wrong in the test: it counted the queue's own entries into E2's lock, and it expected a late answer before the deadline had come.
+- **Planted bug, a Submit is judged by when it is stored:** caught, by the 4 s hold over the deadline and by the busy server's retry. Four more of mine, each put back byte for byte: 120 s from the refusal behind a job (2 failed), no receipt for a refusal under E2's lock (3), a receipt that is not used up (1). The fourth, a retry that loses its receipt's moment, passed 11 tests: a retry that waits 10 s can outlast its own receipt, and nothing tested it. A test was added and now catches it; the code was right.
+- Adapted: wait_for_waiters() moved from test_student_limits.py to tests/helpers.py. No assertion changed.
+- Runs: all of tests/e2, tests/e4/test_uploads.py, test_ports.py and tests/system/test_lab_exam_fake.py: 788 passed, 3 skipped (259 s). After it two small changes, old receipts dropped before the resync's read (a database that is down ended the cycle first; seen red) and a docstring: test_receipts.py, test_sitting_submit.py, test_cycle.py and test_admission.py 72 passed (47 s). ruff 0, pyright 0.
+
+Settled here:
+- Ruling: 20 receipts a student, not a sitting (the plan's section 5), and the key names the student too: while the database is down nobody can say whose a sitting is, and a student who makes up sittings would push out others.
+- Ruling: the SHA-256 is worked out for every Submit of a sitting, not only for a refused one: one read of at most 64 KiB more, since the database may fail before anything else is known. A longer file is not read.
+- Ruling: every refusal starts the 120 s again and keeps the first arrival; no receipt is older than 15 min, counted from that arrival. Else a student who tries again faithfully would lose the claim while the server stays busy.
+- Ruling: behind another Submit the end is read from job_state_history, one indexed read, and only for a file that has such a receipt. A lost worker's job that runs again counts as active again.
+- Ruling: a lost COMMIT answer leaves a receipt too. If the job is there, the same file is answered with its number.
+- Ruling: a full disk or another error of the server's own leaves no receipt: the plan names a 503, a database error and an active Submit's 409. To be weighed by the reviewer: the student loses that Submit if the deadline passes first.
+- Ruling: the cycle's resync drops old receipts every 30 s, so none waits for a later Submit. The 11 s hold is tested with the wait set to 0.1 s and the 10.0 pinned; the 4 s hold is real.
+- For C-5a: the same bytes must be sent again, within 120 s of a 503, or within 120 s of the end of the job that a 409 names. For E4-8: E2 no longer bounds how many Submits of sittings wait, E4's 16 upload places do.
+- For step 6: a receipt lets a Submit in for up to 15 min after the end. Its file is the one that came in time, but cases that staff release by hand before that are out when it is judged.
+- For X-4+6: sitting_submit_turned_away has why: busy, database (both WARNING, target 0) or active_submit (INFO), and receipt.

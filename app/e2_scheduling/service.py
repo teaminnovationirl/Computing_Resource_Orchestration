@@ -6,10 +6,10 @@ D-127), all on one E2Service.
 submit() checks that its source and a Run's inputs are plain files directly in DATA_DIR/spool (D-90), reads
 what validation needs and the student's active jobs in one transaction (a 409 at once, PRODUCT_SPEC section 15),
 validates, moves the upload into DATA_DIR/payloads/<uuid4 hex>/ (with inputs/ and inputs.json for a Run, D-194),
-waits for E2's lock at most SUBMIT_LOCK_WAIT_S (else 503), and in a second tx("E2") checks the active jobs again,
-cancels the student's queued Runs for a Submit and inserts the queued job (D-195). The state trigger writes the
-history rows; the queue changes, the job_state events and the wake of the admission loop happen only after COMMIT
-(invariant 3).
+waits for E2's lock at most SUBMIT_LOCK_WAIT_S, a sitting's Submit SITTING_LOCK_WAIT_S (else 503), and in a second
+tx("E2") checks the active jobs again, cancels the student's queued Runs for a Submit and inserts the queued job
+(D-195). The state trigger writes the history rows; the queue changes, the job_state events and the wake of the
+admission loop happen only after COMMIT (invariant 3).
 """
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Final, LiteralString, NamedTuple, cast
 
+import psycopg
+
 from app.common.clock import Clock, RealClock
 from app.common.db import Tx, assert_outside_tx, retrying, tx
 from app.common.errors import ApiError, IllegalTransition, NotFound
@@ -40,6 +42,7 @@ from app.config import Config
 from app.e2_scheduling.evaluations import EXAM
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
+from app.e2_scheduling.receipts import Receipts, Sent, digest_of
 from app.e2_scheduling.sittings import Sittings
 from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, LANGUAGE_OF, ML,
                                           Accepted, FileName, Problem, Refs, SittingRef, WorkloadType, check_sitting,
@@ -62,6 +65,9 @@ RETRY_AFTER_S: Final = 2
 # More submits than this already waiting for E2's lock answer 503 at once (security review of E2-7, a proposal): the
 # 3 s bound limits how long a request thread waits, this how many of the server's 40 wait at once.
 SUBMIT_WAITERS_MAX: Final = 8
+# A sitting's Submit counts for marks, so it waits longer, and however many wait (D-209): E4's 16 upload places, each held
+# until submit() answers, bound how many there can be.
+SITTING_LOCK_WAIT_S: Final = 10.0
 # What E2's lock remembers for the watchdog (C-1c, proposals): the holds and waits longer than this, this many of each.
 # admission_state() looks LOCK_RECENT_S back; a look comes once a second.
 LOCK_LONG_S: Final = 1.0
@@ -114,6 +120,11 @@ _LOCK_SITTING: Final = _SITTING + " FOR SHARE"
 # key from the start until it has met enough of them.
 _SUBMITS: Final = ("SELECT count(*) FROM jobs WHERE sitting_id = %s AND type_code = 'code_eval' AND problem_id = %s "
                    "AND rejudge_of IS NULL")
+# The seconds since the job last left an active state, null while it is active: a lost worker's job can be active again.
+_ENDED_AGO: Final = (
+    "SELECT CASE WHEN j.state NOT IN ('queued', 'admitted', 'allocated', 'running') THEN (SELECT extract(epoch FROM "
+    "clock_timestamp() - max(h.at))::float8 FROM job_state_history h WHERE h.job_id = j.job_id "
+    "AND h.from_state IN ('queued', 'admitted', 'allocated', 'running')) END FROM jobs j WHERE j.job_id = %s")
 _MAXIMA: Final = "SELECT kind, max(total - reserved) FROM resources GROUP BY kind"
 _INSERT: Final = ("INSERT INTO jobs (user_id, type_code, lab_session_id, sitting_id, problem_id, cpu_millicores, ram_mib, "
                   "vram_mib, time_limit_s, need_class, payload_path, language) "
@@ -211,6 +222,7 @@ class E2Service(Sittings):
         self._drops_lock = threading.Lock()
         self._drops: list[tuple[int, str, str]] = []
         self.queue = JobQueue(self.lock)
+        self._receipts = Receipts(self._clock)  # of a sitting's Submits that were turned away (D-209)
         # Set by capacity_changed() and after a submit's COMMIT; the admission loop waits on it (D-75).
         self.wake = threading.Event()
         self._paused = False  # pause_admission() and resume_admission() set and clear it under the lock
@@ -256,18 +268,25 @@ class E2Service(Sittings):
         language of the evaluation: 404 for a sitting or a problem that is not theirs there, 409 once the sitting has ended,
         is locked, or its exam has seen SUBMITS_MAX Submits of the problem. A Submit is in time by req.arrived, not by when
         it is stored (D-392); a Run needs the sitting open. The insert reads the sitting again, locked FOR SHARE, and that
-        reading decides. The 409 for an active job then comes after every other check, not first."""
+        reading decides. The 409 for an active job then comes after every other check, not first.
+
+        A sitting's Submit that is turned away by a 503, a database error or that 409 alone leaves a receipt (D-209, R3):
+        the same file sent again counts as of its first arrival (receipts.py has for how long). It waits SITTING_LOCK_WAIT_S
+        for E2's lock, however many wait. Each one turned away is a sitting_submit_turned_away line."""
         assert_outside_tx("e2.submit")
         start = _CLOCK.monotonic()
         arrived = self._clock.monotonic() if req.arrived is None else req.arrived
         # staff are not limited (section 15); a workload_type that is not text is validate()'s 400, never a TypeError
         limited = user.role not in STAFF and isinstance(req.workload_type, str) and req.workload_type in REFUSED_BY
+        sent: Sent | None = None  # a sitting's Submit, by which its receipt is found
         try:
             spooled = self._spooled(source)
+            sent = self._sent(user.user_id, req, spooled)
             inputs = self._spooled_inputs(req.inputs, spooled)
             if user.role not in STAFF and req.workload_type in BENCHMARK_TYPES:
                 raise ApiError(403, "is for faculty and administrators only", "workload_type")  # D-207, no read
-            refs, active, arrived_at = _read_refs(req, user.user_id, limited, self._clock, arrived)
+            refs, active, arrived, arrived_at = _read_refs(req, user.user_id, limited, self._clock, arrived, sent,
+                                                           self._receipts)
             ahead = _refusing(req.workload_type, active) if limited else None
             if ahead is not None and req.sitting_id is None:
                 raise _still_running(ahead)  # at once, before validation and the lock (section 15)
@@ -281,11 +300,13 @@ class E2Service(Sittings):
                 cast(tuple[RunInput, ...], inputs) if req.workload_type == CODE_RUN else None)
         except ApiError as refusal:
             _log_refusal(user.user_id, refusal)
+            self._turned_away(sent, arrived, refusal)
             raise
-        except Exception:
+        except Exception as exc:
             # Not the user's: a source outside the spool, the database, the disk. _write_payload() has removed
             # any folder it made, so none is named here.
             log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=None)
+            self._turned_away(sent, arrived, exc)
             raise
         resolved = replace(req, cpu_millicores=accepted.vector.cpu_millicores, ram_mib=accepted.vector.ram_mib,
                            vram_mib=accepted.vector.vram_mib, time_limit_s=accepted.time_limit_s, inputs=())
@@ -327,7 +348,8 @@ class E2Service(Sittings):
 
         asked = _CLOCK.monotonic()
         try:
-            if self.lock.waiting >= SUBMIT_WAITERS_MAX or not self.lock.acquire(timeout=SUBMIT_LOCK_WAIT_S):
+            full = sent is None and self.lock.waiting >= SUBMIT_WAITERS_MAX
+            if full or not self.lock.acquire(timeout=SUBMIT_LOCK_WAIT_S if sent is None else SITTING_LOCK_WAIT_S):
                 raise ApiError(503, "the server is busy: try again", retry_after_s=RETRY_AFTER_S)
             try:  # the insert and its hooks only (D-125)
                 job_id = retrying(partial(insert_once, asked, _CLOCK.monotonic()))
@@ -336,17 +358,43 @@ class E2Service(Sittings):
         except ApiError as refusal:  # a 409 under the lock or a 503: nothing was written
             _remove(folder)
             _log_refusal(user.user_id, refusal, waited_ms=_ms(_CLOCK.monotonic() - asked))
+            self._turned_away(sent, arrived, refusal)
             raise
-        except BaseException:
+        except BaseException as exc:
             if reached_commit:
                 log.exception("submit_commit_unknown", engine="E2", user_id=user.user_id, payload_path=payload_path)
                 _alert("submit_commit_unknown", f"{user.user_id}, {req.workload_type}")
             else:
                 _remove(folder)
                 log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=payload_path)
+            self._turned_away(sent, arrived, exc)
             raise
+        if sent is not None:
+            self._receipts.used(sent)
         self._drain_drops()  # the replaced Runs' inputs, now that E2's lock is free
         return SubmitResult(job_id, "queued", accepted.need_class)
+
+    def _sent(self, user_id: str, req: SubmitRequest, spooled: object) -> Sent | None:
+        """What names a sitting's Submit, None for every other request and for one that validate() refuses by these fields.
+        Worked out first, from the upload in the spool: a database that is down may be the next thing it meets."""
+        if not (req.workload_type == CODE_EVAL and type(req.sitting_id) is int and type(req.problem_id) is int
+                and isinstance(spooled, Path)):
+            return None
+        digest = digest_of(spooled, self._config.source_max_bytes)
+        return None if digest is None else Sent(user_id, req.sitting_id, req.problem_id, digest)
+
+    def _turned_away(self, sent: Sent | None, arrived: float, why: BaseException) -> None:
+        """The receipt and the line of a sitting's Submit that nothing of its own kept out (D-209, R3): a 503, a database
+        error, or an active Submit, whose 409 comes only when every other check has passed. Nothing for any other."""
+        behind = why.job_id if isinstance(why, ApiError) else None
+        busy = isinstance(why, ApiError) and why.status == 503
+        if sent is None or not (busy or behind is not None or isinstance(why, psycopg.Error)):
+            return
+        kept = self._receipts.note(sent, arrived, behind)
+        emit = log.info if behind is not None else log.warning
+        emit("sitting_submit_turned_away", engine="E2", user_id=sent.user_id, sitting_id=sent.sitting_id,
+             problem_id=sent.problem_id, why="active_submit" if behind is not None else "busy" if busy else "database",
+             job_id=behind, receipt=kept)
 
     def active_job(self, user: User, workload_type: str) -> int | None:
         """The job a new job of workload_type by user would collide with (PRODUCT_SPEC sections 15 and 17, D-208): the
@@ -485,6 +533,7 @@ class E2Service(Sittings):
 
     def _cycle(self, tally: _Tally) -> str:
         if self._clock.monotonic() >= self._next_resync:
+            self._receipts.drop_old()  # first: a database that is down ends the resync, and keeps no receipt
             self._resync_queue()  # not admission, so it runs while paused; an orphan it pushes is admitted below
         if self._paused:
             return "paused"
@@ -930,13 +979,16 @@ def insert_job(t: Tx, user_id: str, req: SubmitRequest, need_class: int, payload
 class _Read(NamedTuple):
     refs: Refs
     active: list[tuple[int, str, str, str]]  # the student's active jobs of the types that limit this one
-    arrived_at: datetime | None              # of a sitting's Submit, on the database's clock
+    arrived: float                           # when the request counts as having arrived, its receipt counted in
+    arrived_at: datetime | None              # the same of a sitting's Submit, on the database's clock
 
 
-def _read_refs(req: SubmitRequest, user_id: str, limited: bool, clock: Clock, arrived: float) -> _Read:
+def _read_refs(req: SubmitRequest, user_id: str, limited: bool, clock: Clock, arrived: float, sent: Sent | None,
+               receipts: Receipts) -> _Read:
     """Every workload type, the problem (its limits and case count) and the user's sitting that the request names (only
     when the id is an integer), the allocatable maxima, read on every submit so a capacity.py run counts at once
-    (D-78), and the active jobs of a user who is limited. One read-only transaction, no lock, no retry."""
+    (D-78), and the active jobs of a user who is limited. A sitting's Submit that was turned away before counts as of its
+    first arrival. One read-only transaction, no lock, no retry."""
     with tx("E2") as t:
         types = {code: WorkloadType(need_class, limit) for code, need_class, limit in t.execute(_TYPES).fetchall()}
         problem = None
@@ -946,11 +998,19 @@ def _read_refs(req: SubmitRequest, user_id: str, limited: bool, clock: Clock, ar
         sitting = arrived_at = None
         if type(req.sitting_id) is int:
             if req.workload_type == CODE_EVAL:
+                if sent is not None:
+                    arrived = receipts.first_arrival(sent, arrived, partial(_ended_ago, t))
                 arrived_at = _arrival(t, clock, arrived)
             sitting = _read_sitting(t, _SITTING, req, user_id, arrived_at)
         most = read_allocatable(t)
         active = sorted(t.execute(ACTIVE_JOBS, (user_id, _SEEN[req.workload_type]))) if limited else []
-    return _Read(Refs(types, problem, sitting, most.cpu_millicores, most.ram_mib, most.vram_mib), active, arrived_at)
+    return _Read(Refs(types, problem, sitting, most.cpu_millicores, most.ram_mib, most.vram_mib), active, arrived, arrived_at)
+
+
+def _ended_ago(t: Tx, job_id: int) -> float | None:
+    """The seconds since the job ended, None while it is active, on the database's clock."""
+    row = t.execute(_ENDED_AGO, (job_id,)).fetchone()
+    return None if row is None else row[0]
 
 
 def _arrival(t: Tx, clock: Clock, arrived: float) -> datetime:
@@ -991,7 +1051,7 @@ def _still_running(job_id: int) -> ApiError:
 
 def _log_refusal(user_id: str, refusal: ApiError, **fields: object) -> None:
     """submit_refused: INFO for the user's own (400, 403, 409), WARNING for a 503, which means E2's lock was held
-    over SUBMIT_LOCK_WAIT_S."""
+    over SUBMIT_LOCK_WAIT_S, for a sitting's Submit SITTING_LOCK_WAIT_S."""
     emit = log.warning if refusal.status == 503 else log.info
     emit("submit_refused", engine="E2", user_id=user_id, status=refusal.status, field=refusal.field,
          error=refusal.error, job_id=refusal.job_id, **fields)

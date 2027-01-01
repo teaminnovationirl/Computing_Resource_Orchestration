@@ -31,6 +31,7 @@ from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
 from app.common.logging import LIBRARY, ROUTED, Repeats, Rest
 from app.common.types import Committed, QueueEntry, SubmitRequest, Vector
+from app.e2_scheduling import E2Service
 from app.e2_scheduling.evaluations import NewEvaluation, create
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.service import insert_job
@@ -327,6 +328,16 @@ def wait_until_waiting(db: TempDb, count: int, futures: Sequence[Future[Any]]) -
             if row is not None and row[0] >= count:
                 return
             assert time.monotonic() < deadline, f"{count} racers never waited on a lock"
+
+
+def wait_for_waiters(e2: E2Service, count: int, futures: Sequence[Any] = ()) -> None:
+    """Return once count threads wait on E2's lock; fail if a racer ends first or 10 s pass."""
+    deadline = time.monotonic() + 10
+    while e2.lock.waiting < count:
+        early = [future for future in futures if future.done()]
+        assert not early, f"a racer ended before E2's lock opened: {[f.exception() or f.result() for f in early]}"
+        assert time.monotonic() < deadline, f"{count} racers never waited on E2's lock"
+        threading.Event().wait(0.001)
 
 
 def race(db: TempDb, pool: ThreadPoolExecutor, calls: Sequence[Callable[[], T]]) -> list[T | BaseException]:

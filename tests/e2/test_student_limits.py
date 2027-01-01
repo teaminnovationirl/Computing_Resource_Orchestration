@@ -32,7 +32,7 @@ from app.common.types import (AdmissionState, Committed, QueueEntry, RunInput, S
 from app.e2_scheduling import E2Service
 from app.e2_scheduling.service import insert_job
 from tests.helpers import (SMALL, OffsetClock, TempDb, assert_invariants, assert_queue_is_the_queued_rows, job_history,
-                           job_state, logged, make_user, queue_entry)
+                           job_state, logged, make_user, queue_entry, wait_for_waiters)
 
 Spool = Callable[[bytes], Path]
 RUNS = 100
@@ -60,16 +60,6 @@ def job_count() -> int:
         row = cur.execute("SELECT count(*) FROM jobs").fetchone()
     assert row is not None
     return row[0]
-
-
-def wait_for_waiters(e2: E2Service, count: int, futures: Sequence[Any] = ()) -> None:
-    """Return once count threads wait on E2's lock; fail if a racer ends first or 10 s pass."""
-    deadline = time.monotonic() + 10
-    while e2.lock.waiting < count:
-        early = [future for future in futures if future.done()]
-        assert not early, f"a racer ended before E2's lock opened: {[f.exception() or f.result() for f in early]}"
-        assert time.monotonic() < deadline, f"{count} racers never waited on E2's lock"
-        threading.Event().wait(0.001)
 
 
 def race_at_e2s_lock(e2: E2Service, pool: ThreadPoolExecutor, calls: Sequence[Callable[[], Any]]) -> list[Any]:
