@@ -138,3 +138,13 @@ Settled here:
 - Ruling: the event keeps the first new job's number; one rejudge's jobs are those up to the next one's first, so a repeat that comes late neither answers with nor cancels the next one's.
 - Ruling: 100 jobs are one INSERT, not 100: E2's lock is held for some 20 statements, whatever the batch's size (a test counts them).
 - For E4-8: rejudge() and cancel_rejudge() send no `evaluation` event, only each job's job_state with rejudge_of; the staff page reads the count from the event. A 202 for a class of 2,000 comes after 20 transactions.
+
+## Step 8, scripts/add_evaluation.py
+
+- Tests first: tests/e2/test_add_evaluation.py (37 tests), red for want of the script. Then scripts/add_evaluation.py: 37 passed (29.5 s). ruff 0, pyright 0.
+
+Settled here:
+- Ruling: the file is refused before it is parsed when it holds more than 64 KiB, which 20 problems and 20 classes never reach; the values then pass the same checks as a control's, in create().
+- Ruling: classes are named by their number, which the class's page shows, since two terms may hold classes of the same name. A number outside BIGINT is refused like an unknown one.
+- Ruling: a practice evaluation may leave its window out; a lab one may not.
+- Ruling: exit 2 for a file, an option or a rule that refuses it, 1 for the database. When the answer to a COMMIT is lost the script says what may have happened: a draft that nobody can join, or a publication that a second run leaves as it is.
