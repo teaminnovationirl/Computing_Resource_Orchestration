@@ -270,9 +270,10 @@ class E2Service(Sittings):
         it is stored (D-392); a Run needs the sitting open. The insert reads the sitting again, locked FOR SHARE, and that
         reading decides. The 409 for an active job then comes after every other check, not first.
 
-        A sitting's Submit that is turned away by a 503, a database error or that 409 alone leaves a receipt (D-209, R3):
-        the same file sent again counts as of its first arrival (receipts.py has for how long). It waits SITTING_LOCK_WAIT_S
-        for E2's lock, however many wait. Each one turned away is a sitting_submit_turned_away line."""
+        A sitting's Submit that is turned away by a 503, a database error, a full or failing disk (D-394) or that 409 alone
+        leaves a receipt (D-209, R3): the same file sent again counts as of its first arrival (receipts.py has for how
+        long). It waits SITTING_LOCK_WAIT_S for E2's lock, however many wait. Each one turned away is a
+        sitting_submit_turned_away line."""
         assert_outside_tx("e2.submit")
         start = _CLOCK.monotonic()
         arrived = self._clock.monotonic() if req.arrived is None else req.arrived
@@ -385,16 +386,18 @@ class E2Service(Sittings):
 
     def _turned_away(self, sent: Sent | None, arrived: float, why: BaseException) -> None:
         """The receipt and the line of a sitting's Submit that nothing of its own kept out (D-209, R3): a 503, a database
-        error, or an active Submit, whose 409 comes only when every other check has passed. Nothing for any other."""
+        error, the disk (D-394), or an active Submit, whose 409 comes only when every other check has passed. Nothing for
+        any other."""
         behind = why.job_id if isinstance(why, ApiError) else None
         busy = isinstance(why, ApiError) and why.status == 503
-        if sent is None or not (busy or behind is not None or isinstance(why, psycopg.Error)):
+        disk = isinstance(why, OSError)
+        if sent is None or not (busy or disk or behind is not None or isinstance(why, psycopg.Error)):
             return
         kept = self._receipts.note(sent, arrived, behind)
         emit = log.info if behind is not None else log.warning
         emit("sitting_submit_turned_away", engine="E2", user_id=sent.user_id, sitting_id=sent.sitting_id,
-             problem_id=sent.problem_id, why="active_submit" if behind is not None else "busy" if busy else "database",
-             job_id=behind, receipt=kept)
+             problem_id=sent.problem_id, job_id=behind, receipt=kept,
+             why="active_submit" if behind is not None else "busy" if busy else "disk" if disk else "database")
 
     def active_job(self, user: User, workload_type: str) -> int | None:
         """The job a new job of workload_type by user would collide with (PRODUCT_SPEC sections 15 and 17, D-208): the

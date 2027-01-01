@@ -7,6 +7,7 @@ for a sitting's end: time_passes() moves its rows into the past.
 """
 from __future__ import annotations
 
+import errno
 import json
 import threading
 import time
@@ -588,6 +589,43 @@ def test_a_submit_that_met_a_lost_database_counts_as_of_its_first_arrival(
         assert e2.submit(user, at, spool(C)).need_class == 1
         assert_queue_is_the_queued_rows(e2.queue)
     assert turned_away(json_log) == lines
+    assert_invariants(settled=True)
+
+
+@pytest.mark.parametrize("where", ["its folder", "its file"])
+def test_a_submit_that_a_full_disk_kept_out_counts_as_of_its_first_arrival(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, tmp_path: Path, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch, where: str):
+    """D-394: the disk is the server's, not the student's. The deadline passes before there is room again. Catches a receipt
+    that only a 503 and a database error leave, and a payload folder that stays."""
+    e2 = e2_stubbed
+    user, sitting_id = seat()
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    time_passes(seeded, EXAM, left(sitting_id) - 30)
+    real_mkdir, real_replace = Path.mkdir, service.os.replace
+    payloads = (tmp_path / "payloads").resolve()
+
+    def mkdir(self: Path, *args: Any, **more: Any) -> None:
+        if where == "its folder" and self.parent == payloads:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_mkdir(self, *args, **more)
+
+    def move(source: Any, target: Any) -> None:
+        if where == "its file" and payloads in Path(target).parents:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", mkdir)
+        patch.setattr(service.os, "replace", move)
+        with pytest.raises(OSError, match="No space left"):
+            e2.submit(user, at, spool(C))
+    assert list(payloads.iterdir()) == [] and rows("SELECT count(*) FROM jobs") == [(0,)]
+    later(seeded, db_clock, EXAM, 60)
+    assert refused(e2, user, at, spool(OTHER)) == HAS_ENDED
+    assert e2.submit(user, at, spool(C)).need_class == 1
+    assert turned_away(json_log) == [("WARNING", "disk", sitting_id, 12, None, True)]
+    assert_queue_is_the_queued_rows(e2.queue)
     assert_invariants(settled=True)
 
 

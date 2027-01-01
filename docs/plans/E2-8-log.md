@@ -80,3 +80,11 @@ Settled here:
 - For C-5a: the same bytes must be sent again, within 120 s of a 503, or within 120 s of the end of the job that a 409 names. For E4-8: E2 no longer bounds how many Submits of sittings wait, E4's 16 upload places do.
 - For step 6: a receipt lets a Submit in for up to 15 min after the end. Its file is the one that came in time, but cases that staff release by hand before that are out when it is judged.
 - For X-4+6: sitting_submit_turned_away has why: busy, database (both WARNING, target 0) or active_submit (INFO), and receipt.
+
+# Part 2, the teacher's side: steps 5 to 10
+
+## Before step 5, the owner's answers on part 1 (2027-01-01)
+
+- Part 1 is accepted, with the limit of 20 receipts a student and the 15 minutes at most. The development database is not reset; the owner rebuilds it once after the merge.
+- **A full disk leaves a receipt (D-394):** the test first, with the payload's folder and its file refused (ENOSPC): 2 failed, both with "has ended" for the same file sent again; then green. test_sitting_submit.py, test_receipts.py and test_spooled_submit.py 80 passed, 3 skipped. ruff 0, pyright 0. Any OSError of submit() counts, not only ENOSPC: each is the server's own.
+- For E4-8 and C-5a: E4 answers a full disk with 507 and another disk error with 500, so the page sends the same file again after those too, not only after a 503. When E4 itself cannot write the upload into the spool, E2 never sees the file and leaves no receipt.

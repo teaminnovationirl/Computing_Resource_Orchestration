@@ -35,7 +35,7 @@ class Sent(NamedTuple):
 class _Receipt:
     arrived: float  # the first arrival
     noted: float  # the last refusal
-    behind: int | None  # the active Submit that refused it, None after a 503 or a database error
+    behind: int | None  # the active Submit that refused it, None after a 503, a database error or the disk's
 
 
 def digest_of(source: Path, most_bytes: int) -> bytes | None:
