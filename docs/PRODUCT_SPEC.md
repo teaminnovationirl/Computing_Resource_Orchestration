@@ -223,7 +223,7 @@ Built by: N-1 (the simplest version), N-2 (figures, streaming, .ipynb).
 | | **Progress demo** (after C-1, 6 slices) | | | | | |
 | 7 | E2-8 | section 16's evaluation tables, jobs' columns and the seed evaluations, with CLAUDE.md's ownership table; the E2Port evaluation methods of section 17; the need class from the sitting; the deadline refusal; both kinds; SittingSweep, reopening on extend, undo end now, request ids, queued Runs cancelled at a sitting's end, rejudge in batches with cancel; the Submit cap per problem; release ending undo, reopen and extension; seed problem 13; scripts/add_evaluation.py | C-1, E4-10 | L | core | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 8 | E2-9 | exam admission (section 15): the drain, the per-job reserve rule, R from the roster, the reserve switch; queue_view() and the admission event | E2-8 | M | core | 15, 16, 17, 20 |
-| 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | core | 11, 13, 14, 15, 16, 17, 19, 20 |
+| 9 | E4-8 | the evaluation API (section 17), binding, lockdown, the hidden-case rules, drafts, flags, results and summary, CSV, the monitor feed; the preflight, join_refused and binding_refused, the draft 507 and limits, move and reopen ending login sessions, the routes for another window, a cancel and the time back (D-389), the bound session's lifetime, scopes and ownership checks (section 19) | E2-8, E4-4 | L | core | 11, 13, 14, 15, 16, 17, 19, 20 |
 | 10 | C-5a | vendored CodeMirror 5, marked and DOMPurify; api.js, live.js and app.css; login, the evaluation list, the exam workspace; reconnect jitter, the offline and not-saved banners, the 2-minute warning; text-only output and the innerHTML check, the leave-this-PC button; the rule of the Run and Submit buttons, the Submits left and the two one-time reads | E4-8 | L | middle | 6, 7, 11, 13, 18, 19, 20 |
 | 11 | C-5b | the faculty live monitor with extend, end, lock and every other control; confirmations, the board's age and active job ages | C-5a | M | middle | 13, 18, 19, 20 |
 | | **Checkpoint: ready for the lab PC** (11 slices) | | | | | |
@@ -316,8 +316,8 @@ Built by: E2-8 (sittings), E4-8 (API), C-5a (the lab pages), C-2 (the practice p
 - A sitting is open while ended_at is NULL and its deadline has not passed, and every read of "open" tests both. One
   past its deadline is closed lazily (ended_at = deadline, end reason deadline) by the next write that needs it, in
   that write's transaction (section 16). (proposal)
-- A lab sitting may be joined from opens_at until closes_at; its deadline is closes_at plus the evaluation-wide
-  extensions so far. (owner decision)
+- A lab sitting may be joined from opens_at until closes_at; its deadline is closes_at as it stands then, and every
+  extension of the class moves both. (owner decision)
 - A practice window bounds when a sitting may start; the deadline is started_at plus the duration, also past the
   window's end; without a window the evaluation is stored as open from its creation for 10 years, since no timestamp
   may be infinite (section 16). (owner decision; the 10 years proposal)
@@ -341,6 +341,7 @@ lab PC and the import scan, D-197).
 | Run, C and C++ (code_run) | 1,000 | 256 | 0 | derived | owner decision (one profile per language, smallest for C and C++, then Java, then Python); values proposal |
 | Run, Java | 1,000 | 384 | 0 | derived | proposal |
 | Run, Python | 1,000 | 512 | 0 | derived | proposal |
+| Run in the playground, any language | as above | the larger of the above and the server's allocatable memory per judge slot (4,213 on S0), fixed when it is sent | 0 | derived | owner decision (D-335, D-389); a Run of a problem keeps its language's profile |
 | python_ml, CPU | 2,000 | 4,096 | 0 | 1,800 s | owner decision (a CPU or a GPU profile); values proposal |
 | python_ml, GPU | 2,000 | 8,192 | 6,144 | 1,800 s | proposal |
 
@@ -385,7 +386,7 @@ scripts/add_evaluation.py of E2-8).
 | Problems | its owner's own private problems that no practice evaluation holds (EV003), each with points (1 to 1,000) and an order (1 to 20) | owner decision, private problems only included (2026-11-30); the ownership rule and the ranges proposal |
 | Window | opens_at and closes_at, at most 6 h while it is a draft (EV005); extensions after publishing are not capped, and a bound login session outlives its sitting (section 19) | owner decision; 6 h proposal |
 | Languages | a subset of C, C++, Java and Python | owner decision |
-| Roster | optional: with roster_only only listed students may join, and the monitor lists who has not started | owner decision |
+| Classes | an evaluation may name up to 10 classes of its teacher (evaluation_classes) and is then for their students only (roster_only; they are its roster), unless open_to_all is said; a lab evaluation that names none must say open_to_all (D-393). Who belongs to a class is looked up when they join, never copied, so a student accepted a moment before is in; the monitor lists who has not started | owner decision (D-388, D-393) |
 | Lab IP range | optional CIDR: joins and every evaluation request must come from it | owner decision; "every request" proposal |
 | Scoring | partial (points x passed / total) or all_or_nothing, default partial | owner decision for partial marks; the setting proposal |
 | Preview | faculty and administrators open the student view of a draft, without a sitting | owner decision |
@@ -409,16 +410,18 @@ scripts/add_evaluation.py of E2-8).
 
 | Action | Effect | Tag |
 | --- | --- | --- |
-| Extend | everyone: closes_at and every open sitting's deadline gain n s, and the sittings that ended by the deadline in the last 15 min reopen with the new deadline; one student: that sitting's deadline gains n s; n is -10,800 to 10,800 and never moves a deadline before now plus 60 s; the answer counts the sittings extended and reopened | owner decision; the range, the reopening and the shortening proposal |
-| End now | closes_at becomes now and every open sitting ends (evaluation_ended); its event keeps the old closes_at and the sittings it ended, so it can be undone for 10 min (undo_end_now) | owner decision; the undo proposal |
+| Extend | everyone: closes_at and every open sitting's deadline gain n s, and the sittings that ended by the deadline write again if that leaves them 60 s; one student: that sitting alone. n is -10,800 to 10,800 and leaves nobody less than 60 s; refused after End now (undo it) and once the cases are out; a student who sits another lab evaluation is skipped and counted. More time for everybody also answers an outage. The answer counts the sittings extended, reopened and skipped | owner decision (D-389) |
+| End now, and its undo | closes_at becomes now and every open sitting ends (evaluation_ended); its event keeps the old closes_at. Until the cases are out it can be undone (undo_end_now): whoever it cut off writes again with the time they had left, 60 s at least | owner decision (D-389) |
 | Lock, unlock | locked_at is set or cleared; while locked, Run, Submit and draft saves are refused and the timer keeps running | owner decision |
-| Reopen | a sitting ended by mistake opens again (the same row), refused while the student has another open sitting; it may extend in the same action and clears the binding, so the student binds it again with a login | owner decision; the binding rule proposal |
+| Reopen | a sitting that ended opens again (the same row) until its own or the class's end, whichever is later, and n s longer, with 60 s at least; refused while the student has another open sitting and once the cases are out; it clears the binding, so the student binds it again with a login | owner decision (D-389); the binding rule proposal |
 | Move | ends every login session of the student (E4) and clears the binding (E2); the student's next login that opens the evaluation binds it, so an old PC cannot rebind first | owner decision; the session rule proposal |
+| Give the time back | after an outage: every end that the server's absence came before, closes_at too, becomes the later of now and that end, plus the time that was lost before it; whoever ran out of time writes again, who had ended has ended; once an outage, 409 without one | owner decision (D-389) |
+| Another window, or cancel | while nobody has sat it: a published evaluation moves to another window (reschedule), a draft or a published one is cancelled for good and its problems are free again | owner decision (D-388, D-389) |
 | Announce | at most 1,000 characters and 20 an evaluation, pushed to its students | owner decision; the caps proposal |
-| Rejudge | after the problem's cases are fixed: one new code_eval job per original submission of the problem in the evaluation, on the same payload, rejudge_of the original, class 3, outside the per-student limit and the deadline; one rejudge per problem at a time; its jobs are inserted 100 a transaction, at most 2,000, the count shown first; cancel rejudge (rejudge_cancelled) cancels its queued jobs | owner decision; the job rules proposal |
-| Hold or release | results_held hides the score of the end summary until released; releasing the cases shows them before closes_at and is final: it ends the evaluation's undo, reopen and extension; events results_held, results_released and cases_released | owner decision; the event kinds and the finality proposal |
+| Rejudge | after the problem's cases are fixed: one new code_eval job per original submission of the problem in the evaluation, on the same payload, rejudge_of the original, class 3, outside the per-student limit and the deadline; one rejudge per problem at a time; its jobs are inserted 100 a transaction, at most 2,000, the count shown first; cancel rejudge (rejudge_cancelled) cancels its queued jobs; the student, whose jobs they are, cannot cancel them | owner decision; the job rules proposal |
+| Hold or release | results_held hides the score of the end summary until released; releasing the cases is refused while a student writes, closes the window for whoever has not come, and is final: it ends the evaluation's undo, reopen and extension; events results_held, results_released and cases_released | owner decision (D-389); the event kinds proposal |
 | Export CSV | one row per student: user_id, status, per problem the best verdict and score, the total | owner decision; the columns proposal |
-| Publish to the bank | the evaluation's problems become bank problems, once their cases are released or closes_at has passed with every sitting ended: an event by E2, then the change by E1, guarded by EV003 (section 16) | owner decision; the condition and the two writes proposal |
+| Publish to the bank | the evaluation's problems become bank problems, once their cases are out: an event by E2, then the change by E1, guarded by EV003 (section 16) | owner decision; the two writes proposal |
 | Reserve | administrators only: exam admission stops or resumes holding the reserve for this evaluation, kept in memory until a restart (reserve_changed) | proposal |
 
 - Every control carries a request_id made by the page; a repeat answers as the first did and applies nothing
@@ -443,9 +446,10 @@ scripts/add_evaluation.py of E2-8).
 - Server time is the truth: every answer that carries a deadline also carries server_now, the page counts down from
   the server's deadline with the offset it measured, and the hub's sent_at refreshes it. (owner decision)
 - Logout is refused (409) while the user has an open lab sitting, and the page hides it. (proposal)
-- SittingSweep, one thread in E2: every 30 s while an evaluation is live it closes the expired sittings (ended_at =
-  deadline, end reason deadline, an end event without actor) and publishes each end after COMMIT; the lazy close of
-  section 11 stays as the backstop. (proposal)
+- SittingSweep, one thread in E2: every 30 s, and when a sitting ends, it closes the expired sittings (ended_at =
+  deadline, end reason deadline, an end event without actor) and publishes each end after COMMIT; every control does the
+  same for its evaluation first, and the lazy close of section 11 stays as the backstop. It writes until when the server
+  was up, so that the next start knows an outage (section 20), and lets the hidden cases out (section 19). (proposal)
 - When a sitting ends by any path, its queued Runs are cancelled; its Submits stay, since one made before the end
   counts. (proposal)
 
@@ -490,8 +494,8 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 - The request names its sitting (sitting_id); E2 checks that the sitting is the user's, open, not locked and before
   its deadline, that its evaluation holds the problem and allows the language, and derives lab_session_id and the
   class from it. (owner decision)
-- A submit after the sitting's deadline is refused (409); one made before it counts even if it is judged later. The
-  check runs with the sitting row locked FOR SHARE in the insert transaction, so an extension or an end now waits for
+- A submit after the sitting's deadline is refused (409); one made before it counts even if it is judged later. It is
+  judged by when it reached the server, not by when it is stored (D-392). The check runs with the sitting row locked FOR SHARE in the insert transaction, so an extension or an end now waits for
   the submit, or the submit sees it. (owner decision; the lock proposal)
 
 **Exam admission**
@@ -504,8 +508,8 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
   see the free capacity minus the unused reserve, max(0, R minus what class-1 jobs hold), per CPU and RAM; the 60 s
   guard applies among classes 2 and 3 only, so a lower-class head never blocks class 1; the policy is need, and the
   administrator's choice is kept and returns once nothing is live. (owner decision)
-- R is 50% of allocatable CPU and RAM, or with roster_only ceil(roster / 15) judge slots (JUDGE_CPU_MILLICORES and
-  the evaluation's largest memory_limit_mib each) when that is smaller, at least 2 slots; live evaluations add up, at
+- R is 50% of allocatable CPU and RAM, or with roster_only ceil(the distinct students of its classes / 15) judge slots
+  (JUDGE_CPU_MILLICORES and the evaluation's largest memory_limit_mib each) when that is smaller, at least 2 slots; live evaluations add up, at
   most 50%. Evidence: by Little's law the class-1 jobs in service are lambda x W; with each student acting about once
   a minute at the peak (lambda = students / 60 s) and W about 4 s a job, that is students / 15, so 50% of S0, 14
   slots of 1,000 millicores, covers about 200 students at the mean. X-4+6's simulated lab evaluation measures it on
@@ -535,7 +539,7 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
   while. (proposal)
 - A submit waits for E2's lock at most 3 s, then answers 503 with Retry-After, so a stalled admission cycle never
   ties up the server's 40 request threads (section 20); past 8 submits already waiting it answers 503 at once
-  (D-206). (proposal)
+  (D-206). A sitting's Submit waits up to 10 s, however many wait (D-392). (proposal)
 - E2 reads the active-job check before it takes its lock and answers 409 at once, the check under the lock
   deciding. (proposal)
 - E2Port.active_job(user, workload_type) gives that read to E4, which answers 409 before it reads an upload byte, so
@@ -544,9 +548,12 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 - Students are refused the benchmark types (cpu_bound, mem_bound, gpu_bound, mixed) with 403; faculty and
   administrators keep them for the KPI runs. E2's submit refuses them, and E4-2+3's role matrix too (section 23,
   row 11, D-207). (owner decision, 2026-12-01)
-- A sitting Submit that reaches the server before its deadline counts even when E2's lock wait or the cap of 8
-  waiters turns it away with a 503: E2-8's plan picks the mechanism, the page retries a 503 by itself (C-5a), and
-  X-4+6's last-minute burst counts every 503 of a sitting Submit, target 0 (D-209). (owner decision, 2026-12-01)
+- A sitting's Submit that reached the server before its deadline counts even when the server turned it away: one that
+  ends in a 503, a database error, a full or failing disk, or the 409 for another active Submit leaves a receipt in E2's
+  memory for 120 s (behind another Submit 120 s from that one's end, 15 min at most; 20 a student), and the same file
+  sent again counts as of its first arrival (D-209, D-392, D-394). The page sends it again by itself, so in a sitting
+  Submit is not greyed out while another is judged (C-5a); X-4+6's last-minute burst counts every Submit turned away by
+  the server's fault, target 0. (owner decision)
 - In a lab sitting a student makes at most 30 Submits per problem, and the exam page shows the Submits left for each
   problem (section 19). (owner decision)
 
@@ -574,12 +581,15 @@ monitor feed), C-3 (exam mode shown), X-2 (the health pause), X-4+6 (the benchma
 ## 16. Data model draft
 
 Built by: E2-7 (problems' columns, problem_tags, the seed maxima), C-3 (jobs.language, attempts.peak_ram_mib and the
-job log's indexes) and E4-10 (the accounts' tables), both already in db/schema.sql, not in the DDL below, E2-8 (the
-evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations); read by E2-9, E4-8, E4-9 and X-3.
+job log's indexes), E4-10 (the accounts' tables) and E2-8 (the evaluation tables, jobs' columns and indexes, the
+triggers, the demo's evaluations), all in db/schema.sql; read by E2-9, E4-8, E4-9 and X-3.
+
+**db/schema.sql counts, not the DDL at this section's end.** That is P-1's draft of 2026-11-30, kept for its comments; E2-8
+built it with ten differences, each with its reason in docs/plans/E2-8.md, section 1 (D-388).
 
 | Tables | Owner (writes) | Tag |
 | --- | --- | --- |
-| lab_sessions (extended), evaluation_problems, evaluation_languages, evaluation_roster, sittings, evaluation_events; jobs.sitting_id and jobs.rejudge_of | E2 | proposal |
+| lab_sessions (extended), evaluation_problems, evaluation_languages, evaluation_classes, sittings, evaluation_events; jobs.sitting_id and jobs.rejudge_of | E2 | proposal |
 | problems (memory_limit_mib, difficulty, visibility), problem_tags | E1 | proposal |
 | jobs.language (E2), attempts.peak_ram_mib (E1) | E2, E1 | owner decision (D-317) |
 | users (name, status, a password_hash that may be empty), classes, class_members, personal_codes, account_events | E4 | owner decision (D-374, D-381) |
@@ -589,7 +599,7 @@ evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations
   control and its event are one transaction, which runs as one role. (proposal)
 - Every foreign key from a new table into another engine's table is RESTRICT, never CASCADE: a cascade would write
   that engine's rows around its grants (D-138). (proposal)
-- Tables go from 15 to 21 and foreign keys from 17 to 31, and with E4-10's four tables to 25 and 38. The multivalued
+- Tables go from 15 to 25 and foreign keys from 17 to 39, E4-10's four tables included. The multivalued
   attributes (tags, languages) are relations (Elmasri and Navathe step 6), so 4NF holds. BCNF holds except for four
   copies that foreign keys pin to their source, as M2 pins allocation_audit.job_id: sittings.kind, jobs.lab_session_id
   and jobs.user_id beside sitting_id, and evaluation_events.lab_session_id beside sitting_id. lab_sessions_kind_uk,
@@ -602,17 +612,17 @@ evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations
   unique over its capitals. A class has one teacher (FA001, FA002), its members are students and stay students (EV002),
   personal_codes holds the SHA-256 of at most one code a person, and account_events is append-only (AO001) and names the
   class of a sign up, a join and a leave. No users row is ever deleted. (owner decision)
-- require_student() and keep_student_role(), EV002's functions, exist since E4-10 for class_members: E2-8 gives the first
-  its two triggers and extends the second, in place of the CREATE FUNCTIONs of the DDL below. (proposal)
-- Triggers: EV001 an evaluation's problems and languages are fixed once it has a sitting; EV002 roster and sitting
-  users are students and stay students; EV003 a problem of a lab evaluation whose cases are hidden (until 15 min
-  after it closes with every sitting ended, or its release) cannot join a practice evaluation or the bank, and a lab
-  evaluation takes only private problems that no practice evaluation holds; EV004 a sitting needs a published
-  evaluation, its window and its roster, the database sets its deadline, and a reopened sitting needs time left and
-  unreleased cases; EV005 an evaluation starts as a draft, is
-  published with at least one problem and one language, never returns to draft, keeps its scoring once it has
-  sittings, and a draft lab evaluation spans at most 6 h; EV006 a rejudge judges an original submission again, of
-  the same sitting, problem, user and payload. (proposal)
+- Triggers: EV001 an evaluation's problems and languages are fixed once it has a sitting, and its classes only grow;
+  EV002 the members of a class and who sits are students and stay students; EV003 a problem of a lab evaluation whose
+  cases are hidden (until cases_released_at is set, or the evaluation is cancelled) cannot join a practice evaluation
+  or the bank, and a lab evaluation takes only private problems that no practice evaluation holds, one advisory lock a
+  problem, by problem_id (D-391); EV004 a sitting needs a published evaluation, its window, unreleased cases and, with
+  roster_only, one of its classes, the database sets its deadline, and a reopened sitting needs time left and
+  unreleased cases; EV005 an evaluation starts as a draft, is published with at least one problem and one language
+  and, with roster_only, a class, never returns to draft, is cancelled, moved or scored otherwise only while nobody
+  has sat it, and its cases come out only once its window has closed and nobody writes; EV006 a rejudge judges an
+  original submission again, of the same sitting, problem, user, payload and language; AO001 an evaluation event never
+  changes. (owner decision, D-388)
 - E2's transactions stay READ COMMITTED (app/ sets no other level): EV001 and EV004 see a row committed after their
   transaction began only at that level. (proposal)
 - No timestamp is infinite, since psycopg 3 cannot load one: a practice evaluation without a window is stored as
@@ -622,10 +632,9 @@ evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations
   = deadline, end reason deadline, no actor); every close writes ended_at = greatest(started_at,
   least(clock_timestamp(), deadline)), so a backward clock step cannot fail it; SittingSweep finds the expired ones
   through sittings_open_deadline_idx. (proposal)
-- Rules the schema does not hold, checked by the code that writes the rows: 8 tags a problem, 500 roster rows, one
-  rejudge per problem at a time (E2, under its lock), at most 20 announcements an evaluation. A sitting job's
-  language is its payload's file name, so "the evaluation allows the language" is E2's check at submit, tested in
-  E2-8. (proposal)
+- Rules the schema does not hold, checked by the code that writes the rows: 8 tags a problem, one rejudge per problem at
+  a time (E2, under its lock), at most 20 announcements an evaluation. That an evaluation allows a job's language is a
+  foreign key. (proposal)
 - jobs.language is c, cpp, java or py, never empty, and py for a python_ml job; E2 writes it at submit from the stored
   file's name. attempts.peak_ram_mib is the highest measured memory among the runs or cases of an attempt that ended
   completed, in whole MiB rounded up and at most the booked memory; it is empty otherwise, and nothing is decided by
@@ -638,10 +647,8 @@ evaluation tables, jobs' columns and indexes, the triggers, the seed evaluations
   leaves the event without the change until the request is repeated. (proposal)
 - jobs.lab_session_id's foreign key becomes ON DELETE RESTRICT: a job names a session only through its sitting, so
   SET NULL could only collide with jobs_sitting_session_ck (section 23, row 9). (proposal)
-- The DDL below runs after db/schema.sql as the database owner; E2-7 and E2-8 fold it into its CREATE TABLEs,
-  triggers and grants. (proposal)
 - docs/drafts/p1_ddl_cases.sql keeps P-1's 119 cases for this DDL (good rows, and one bad row per CHECK, unique
-  index, foreign key, trigger and grant, with the SQLSTATE each expects); E2-7 and E2-8 turn them into tests.
+  index, foreign key, trigger and grant, with the SQLSTATE each expects); tests/schema has them all as tests.
   (proposal)
 
 ```sql
@@ -987,7 +994,7 @@ GRANT INSERT (lab_session_id, sitting_id, actor_id, kind, detail, request_id) ON
 COMMIT;
 ```
 
-- Seed (db/seed.sql; every evaluation is created as a draft, given its problems and languages, then published, as
+- Seed (db/seed.sql, and the evaluations in db/demo.sql; every evaluation is created as a draft, given its problems and languages, then published, as
   EV005 asks): code_eval gets default_need_class 3 and max_time_limit_s 300, code_run max_time_limit_s 300 (E2-7).
   Problem 12 stays private (easy; tags arrays and math), since EV003 keeps a lab evaluation's problems out of the
   bank and of practice evaluations; session 7 is the lab evaluation of context section 12's sample, a draft with a
@@ -1053,17 +1060,19 @@ E2-8, E2-9 and E1-4.
 | POST /api/sittings/{id}/flags | its student; evaluation | e2.record_flags with counts {tab, blur, paste} | 204; 429 | E4-8 | proposal |
 | GET /api/sittings/{id}/summary, GET /api/sittings/{id}/jobs | its student, the evaluation's faculty, administrators; evaluation | section 13's summary; the sitting's jobs | 200 | E4-8 | proposal |
 | GET /api/evaluations/{id}/monitor | its faculty, administrators | rows, solve counts, queue wait, server_now; then the hub's monitor topic | 200; 403 | E4-8 | proposal |
-| POST /api/evaluations/{id}/extend {seconds, user_id?}, POST /api/evaluations/{id}/end | as above | e2.extend, e2.end_now | 200 {extended, reopened}; 400; 409 | E4-8 | proposal |
-| POST /api/evaluations/{id}/end/undo | as above | e2.undo_end_now, within 10 min of the end now | 200; 409 too late | E4-8 | proposal |
+| POST /api/evaluations/{id}/extend {seconds, user_id?}, POST /api/evaluations/{id}/end | as above | e2.extend, e2.end_now | 200 {closes_at, extended, reopened, skipped}, 200 {ended}; 400; 409 | E4-8 | proposal |
+| POST /api/evaluations/{id}/time_back | as above | e2.give_time_back, after an outage | 200 as extend; 409 without an outage | E4-8 | owner decision (D-389) |
+| PUT /api/evaluations/{id}/window {opens_at, closes_at}, POST /api/evaluations/{id}/cancel | as above | e2.reschedule, e2.cancel_evaluation, while nobody has sat it | 200; 400; 409 | E4-8 | owner decision (D-389) |
+| POST /api/evaluations/{id}/end/undo | as above | e2.undo_end_now, until the cases are out | 200 as extend; 409 | E4-8 | owner decision (D-389) |
 | GET /api/evaluations/{id}/preflight | as above | the address the server sees, the window with server_now and its time zone, the roster count, free disk, capacity, R in slots and the time sync | 200 | E4-8 | proposal |
-| POST /api/sittings/{id}/lock, /unlock, /move, /reopen {seconds?} | the evaluation's faculty, administrators | e2.lock, unlock, move, reopen | 200; 409 | E4-8 | proposal |
+| POST /api/sittings/{id}/lock, /unlock, /move, /reopen {seconds?} | the evaluation's faculty, administrators | e2.lock_sitting, unlock_sitting, move, reopen | 200; 409 | E4-8 | proposal |
 | POST /api/evaluations/{id}/announcements {text} | its faculty, administrators | e2.announce | 201; 400; 409 over 20 | E4-8 | proposal |
 | POST /api/evaluations/{id}/rejudge {problem_id} | as above | e2.rejudge | 202 {job_ids}; 409 one in progress or over 2,000 jobs | E4-8 | proposal |
 | POST /api/evaluations/{id}/rejudge/cancel {problem_id} | as above | e2.cancel_rejudge | 200 {cancelled} | E4-8 | proposal |
 | PUT /api/evaluations/{id}/reserve {on} | administrators | e2.set_reserve | 200 | E4-8 | proposal |
-| PUT /api/evaluations/{id}/release {results, cases} | as above | e2.release | 200 | E4-8 | proposal |
+| PUT /api/evaluations/{id}/release {results, cases} | as above | e2.release_evaluation | 200; 409 while a student writes | E4-8 | proposal |
 | GET /api/evaluations/{id}/results.csv | as above | streamed | 200 text/csv | E4-8 | proposal |
-| POST /api/evaluations/{id}/publish_problems | as above | e1.publish_problems | 200; 409 cases not released | E4-8 | proposal |
+| POST /api/evaluations/{id}/publish_problems | as above | e2.record_publication, then e1.publish_problems | 200; 409 cases not released | E4-8 | proposal |
 | GET /api/evaluations/{id}/sittings | as above | every sitting with its score, the first and the best marked | 200 | E4-9 | proposal |
 | POST and PUT /api/evaluations, POST /api/evaluations/{id}/publish, GET /api/evaluations/{id}/preview, POST and PUT /api/problems | faculty | setup and authoring with the reference solution (sections 12 and 13) | 200; 201; 400 | X-3 | proposal |
 | GET /api/notebooks, GET, PUT and DELETE /api/notebooks/{name} | own; blocked | notebook files (section 8) | 200; 204; 404 | N-1 | proposal |
@@ -1076,11 +1085,12 @@ E2-8, E2-9 and E1-4.
 | E2Port.admission_state() | paused, reason, policy, in_doubt, and the ages of E2's lock and of the last cycle; from E2-9 also exam_mode, the live evaluations and R | E2-7, E2-9 | proposal |
 | E2Port.active_job(user, workload_type) | read-only: the job a new job of the user would collide with (section 15), or none; E4 calls it before it reads an upload byte (D-208) | E2-7 | owner decision |
 | E2Port.join(user, lab_session_id, token_hash, client_ip), E2Port.start(user, lab_session_id) | create a sitting (section 11) | E2-8 | proposal |
-| E2Port.end_sitting(sitting_id, by), extend(lab_session_id, seconds, by, user_id=None), end_now(lab_session_id, by) | section 13 | E2-8 | proposal |
-| E2Port.lock(sitting_id, by), unlock(...), move(...), reopen(sitting_id, by, seconds=0), bind(sitting_id, token_hash) | sections 13 and 19 | E2-8 | proposal |
-| E2Port.announce(lab_session_id, text, by), rejudge(lab_session_id, problem_id, by), cancel_rejudge(lab_session_id, problem_id, by), undo_end_now(lab_session_id, by), release(lab_session_id, results, cases, by), record_flags(sitting_id, counts); every control method takes request_id | section 13 | E2-8 | proposal |
+| E2Port.end_sitting(sitting_id, by); extend(lab_session_id, seconds, by, request_id, user_id=None), give_time_back(lab_session_id, by, request_id), end_now(...), undo_end_now(...), reschedule(lab_session_id, opens_at, closes_at, by, request_id), cancel_evaluation(...) | section 13; Extended(closes_at, extended, reopened, skipped) for whatever gives time | E2-8 | proposal |
+| E2Port.lock_sitting(sitting_id, by, request_id), unlock_sitting(...), move(...), reopen(sitting_id, by, request_id, seconds=0), bind(sitting_id, token_hash) | sections 13 and 19 | E2-8 | proposal |
+| E2Port.announce(lab_session_id, text, by, request_id), rejudge(lab_session_id, problem_id, by, request_id) -> job ids, cancel_rejudge(...), release_evaluation(lab_session_id, results, cases, by, request_id), record_flags(sitting_id, counts) | section 13 | E2-8 | proposal |
+| E4Port.sittings_ended(user_ids) | closes the sockets of those whose lab sitting ended; E4-8 adds the end of their bound logins | E2-8, E4-8 | proposal |
 | E2Port.set_reserve(lab_session_id, on, by) | the reserve switch, in memory (section 15) | E2-9 | proposal |
-| E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases are hidden | E2-8 | proposal |
+| E2Port.record_publication(lab_session_id, by) -> problem ids | the published_to_bank event, once per evaluation; refuses while the cases of one of its problems are hidden, here or in another lab evaluation | E2-8 | proposal |
 | E1Port.check_sandboxes() | read-only: asks the runner what the server's start asks (Docker answers, on cgroup version 2, the image is there); ApiError 409 in its words while no program can start; up to 20 s, so never under a lock | C-1c | owner decision (D-360) |
 | E1Port.publish_problems(problem_ids, by) | visibility bank for all of them, or NotFound for an unknown id and none; idempotent; from E2-8 EV003 refuses a problem of a lab evaluation whose cases are hidden | E1-4 | proposal |
 
@@ -1218,6 +1228,7 @@ proposals)
   repeatable by request_id); the student's next evaluation request, which needs a new login, binds it (event bind).
   e2.bind sets the hash only where it is NULL or names a login session that no longer exists, so a failed second step
   never locks the student out. (owner decision for move; the order and reopen's rule proposal)
+- The cap of 10 logins a user never drops the login that an open lab sitting is bound to (D-390). (owner decision)
 - The bound login session expires 2 minutes after the sitting's deadline (set at bind, extension and reopen), and E4
   ends it when the sitting ends. While a lab sitting is open the page keeps the token in localStorage, so a closed tab
   or a restarted browser on the same PC keeps the sitting; it clears it when the sitting ends, at logout, and with a
@@ -1246,7 +1257,7 @@ proposals)
 | --- | --- | --- |
 | Bank problem, own Submit outside a sitting, not accepted | its student: the first failing case of that job with the program's output, each cut at 4 KiB, through GET /api/jobs/{id}/first_failing, read from the job's own test results | owner decision; the route and the cap proposal |
 | Practice sitting | its student: every case of the evaluation's problems, once that sitting has ended | owner decision |
-| Lab evaluation | its students: 15 min after closes_at with every sitting ended, or once faculty released the cases; release ends the evaluation's undo, reopen and extension | owner decision; the 15 min and release rules proposal |
+| Lab evaluation | its students: once cases_released_at is set, by its teacher or by SittingSweep after 15 min in which the server was up, counted from when the window has closed and nobody writes; never by the clock alone, not while an outage waits for its answer, and not for an evaluation that nobody sat. It ends the evaluation's undo, reopen and extension | owner decision (D-388, D-389) |
 | Faculty owning the problem or the evaluation, administrators | always | proposal |
 | Anything else | nobody | owner decision |
 
@@ -1288,16 +1299,17 @@ failure.
 | --- | --- | --- |
 | The last-minute burst | Submits sent before the deadline count even when judged later. Exam admission stays live until the evaluation has no class-1 job left that has not ended (section 15), so no lower-class head blocks them after closes_at; the summary and the CSV mark submissions still judging, and the monitor shows the drain. X-4+6 measures a burst of 300 students in the last minute. | proposal |
 | A Run near the deadline | a Submit replaces its student's own queued Run, and a Run already past queued runs beside the Submit (section 15), so no Run of the student keeps them from submitting before the deadline. | owner decision |
-| An extension after the deadline | SittingSweep (section 13) closes expired sittings every 30 s with an end event and a push; extending everyone also reopens the sittings that ended by the deadline in the last 15 min, and the answer counts the sittings extended and reopened. | proposal |
+| An extension after the deadline | SittingSweep (section 13) closes expired sittings every 30 s with an end event and a push; extending everyone also reopens the sittings that ended by the deadline, until the cases are out, and the answer counts the sittings extended, reopened and skipped. | owner decision (D-389) |
+| The server is gone during a lab evaluation (a power cut, a crash) | while one runs, the time until which the server was up is stored every 30 s; the next look after more than 90 s notes the outage (an event server_down, the alert evaluation_downtime with its minutes) if it cost somebody who was writing, or a class that could not join yet. The sittings whose time ran out meanwhile close at their deadlines, and the cases stay hidden until the teacher answers: give the time back, extend the class, or release the cases. Several outages are added up. A cut that outlasts the lab's hours: reopen students one by one, or a new evaluation. | owner decision (D-388, D-389) |
 | Nobody can join at opens_at | before publishing, faculty runs the preflight (section 13): the address the server sees for the request, the window against server_now and its time zone, the roster count, free disk, capacity and R in slots; a refused join logs join_refused with its reason and address. On WSL2 the server needs mirrored networking or a bridged VM, so that the TCP peer is the student's PC; otherwise the IP range sees every client as the gateway (C-4). | proposal |
 | The sandbox cannot start (Docker down, an image missing) | a start failure ends its job as D-06 says (cancelled, "sandbox failed to start", no requeue); after 3 start failures within 60 s E1 pauses admission (reason "sandbox failing") and alerts staff, so queued jobs wait instead of failing one by one; an administrator presses Resume on the console, which asks Docker first and refuses in its words while no program can start (D-360), and 3 more failures after the resume pause it again (D-216, owner decision); a failure of one job's or problem's own files is alerted for that job and pauses nothing (D-219, D-221); faculty may rejudge the jobs that failed. | proposal |
 | A stall inside E2's lock | a submit waits for E2's lock at most 3 s, then answers 503 with Retry-After (section 15); C-1c's watchdog alerts when E2's lock has been held over 5 s, a submit waited over 2 s for it, or the last cycle is over 5 s old with jobs queued, and admission_state() carries both ages for the admin status; the runbook forbids an open psql transaction during a live evaluation. A lock_timeout and a statement_timeout per transaction stay proposals for the X slices. | proposal |
-| The server restarts mid-exam | sittings, deadlines and events are in the database and drafts on disk; reconciliation settles every job before admission resumes, and a job lost to the restart is requeued and spends a retry (FR-14); pages see the server offline while it starts (uvicorn binds after the lifespan's startup, to check on the lab PC), reconnect with backoff and jitter and refetch; timers continue from the stored deadlines; reconcile_done logs its counts and ms; staff are alerted when a lab session is open and when the start found jobs that were cut off (server_restarted), also those who connect later (C-1c); the monitor shows the downtime and faculty may extend. | proposal |
+| The server restarts mid-exam | sittings, deadlines and events are in the database and drafts on disk; reconciliation settles every job before admission resumes, and a job lost to the restart is requeued and spends a retry (FR-14); pages see the server offline while it starts (uvicorn binds after the lifespan's startup, to check on the lab PC), reconnect with backoff and jitter and refetch; timers continue from the stored deadlines; reconcile_done logs its counts and ms; staff are alerted when a published evaluation is open or has an open sitting and when the start found jobs that were cut off (server_restarted), also those who connect later (C-1c); the monitor shows the downtime and faculty may extend. | proposal |
 | A second server process starts by mistake | C-1 takes a session advisory lock before reconciliation and refuses to start without it, so a second process never reconciles the first one's jobs. | proposal |
 | The disk fills | log rotation is C-1's (logging's rotating handler); E1-3 caps /out; a draft save answers 507 and the page shows "not saved"; the preflight shows free disk; PGDATA sits on its own volume; scripts/backup.sh copies the database and the drafts before a lab evaluation, every 15 min during it and after it (C-4); a pause of admission on low disk joins X-2's health guard. C-1c alerts when the disk has under 15% and under 20 GiB free, when it does not answer for 30 s, when server.log cannot be written and when the database refuses writes. | proposal |
 | A database or host stall stops heartbeats | the sweep marks nobody lost for LOST_AFTER_S after its own tick ran late by more than half of it or failed, since that is a stall, not a lost worker; heartbeats and the sweep use their own pool of 2 connections; more than 3 workers lost within 10 s alerts staff (E4-5+6+7). A server that stood still for over 5 s, a laptop's sleep included, is one alert, server_stalled, and every age of the watchdog starts again (C-1c). | proposal |
 | The database drops while a job's end is saved | E1 retries the save with backoff for up to 60 s, since the results are already on disk; if it still fails, the job goes back to E4 (reopen_worker), whose sweep treats it as a lost worker and requeues it (FR-14), or, while the database stays down, it waits for the reconciliation at startup; staff are alerted either way. A database or connection error never fails or cancels a job by itself (CLAUDE.md invariant 10, D-222, D-223). | owner decision; the 60 s a proposal |
-| A faculty mistake | end now can be undone for 10 min; an extension takes a negative n, never below now plus 60 s; every control carries a request_id, so a repeat applies once; the confirmation names the new deadline and the sittings it touches; end now and an extension over 30 min alert the evaluation's staff (section 13). | proposal |
+| A faculty mistake | end now can be undone until the cases are out; an extension takes a negative n and leaves nobody less than 60 s; every control carries a request_id, so a repeat applies once; the confirmation names the new deadline and the sittings it touches; end now and an extension over 30 min alert the staff (section 13). | owner decision (D-389) |
 | A rejudge storm or a rejudge during the window | its jobs are class 3, outside the reserve, so live class-1 work is not slowed; they are inserted 100 a transaction, releasing E2's lock between batches, at most 2,000 a rejudge, the count shown before it starts; cancel rejudge cancels its queued jobs; their events carry rejudge_of, and a page waits only for the job it sent, so a rejudge never disables a Run or a Submit; results take the newest rejudge. | proposal |
 | A lost result or timer change | every event of a topic carries a sequence number and a page that sees a gap refetches; the hub pings each socket, so a half-open connection closes and the page reconnects and refetches; the monitor shows each student's active job and its age, and faculty may cancel a stuck job once X-1 exists. Two one-time reads, never periodic: a page reads the sitting once when its countdown reaches zero, and a job once when it has no result by its derived limit plus 10 s (section 15). | proposal; the two reads owner decision |
 | A student's PC dies, or a second device | the sitting stays open and bound; a login elsewhere gets 403; faculty moves the sitting, which ends every login session of the student (E4) and clears the binding (E2), so only a new login binds it and the old PC cannot rebind first; drafts reload; the deadline stands unless faculty extends; a refused request logs binding_refused and flags the monitor row "second device blocked"; another browser on the same PC is another device. | owner decision (move, binding); the rest proposal |
@@ -1321,8 +1333,9 @@ failure.
   admission, a queue that stands, programs that end by the server's fault, uploads and request threads all taken,
   recovery, the clocks, a server that stood still, the disk, server.log, the database, the instance lock, the event loop
   and the hub, internal errors, refused connections, and those that E1, E2, recovery and the login raise where they
-  happen. Still to come with their slices: the oldest class-1 wait over 20 s (E2-9); end now, and an extension over
-  30 min (E2-8, E4-8; D-361); the limit on requests (C-1d).
+  happen; for evaluations end now, an extension over 30 min and an outage (evaluation_ended_now, evaluation_extended,
+  evaluation_downtime), and SittingSweep's thread (sitting_sweep_died, sitting_sweep_failing). Still to come with their
+  slices: the oldest class-1 wait over 20 s (E2-9); the limit on requests (C-1d).
 - Runbooks in the README (C-4): a stuck lock holder (pg_stat_activity, pg_blocking_pids, pg_terminate_backend); an
   accidental end now or extension; a Docker or image outage; a full disk; a restart or a double start during a
   live evaluation; a clock step; restoring the database and the drafts from the last backup, rehearsed once on the
@@ -1357,10 +1370,14 @@ failure.
 | A request's head and body | a head of 16 KiB in 10 s; a JSON body in 10 s, an upload's in 130 s; one request at a time, no trailers | one parse of 16 KiB | deadlines and caps before more is parsed | C-1a | owner decision (D-346) |
 | Answers nobody reads | 256 MiB over all, each counted whole until its last piece is written; 60 s without a piece of 64 KiB read | 256 MiB of answers that wait for their reader; those between two pieces count too and cannot be cut, so for a moment more | the longest paused is cut | C-1a | owner decision (D-346; what counts, D-352) |
 | A live socket's frames | 100 a second, 16 messages waiting, 256 KiB unread | 128 KiB queued a socket | slices of 4 KiB; 1008 or a cut past a limit | C-1a | owner decision (D-346, D-350) |
-| Flags | counts at most once per 30 s; 200 rows a sitting | about 10 inserts/s at 300 students | rate and count before the insert | E4-8, E2-8 | proposal |
-| Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the cap | E4-8, E2-8 | proposal |
-| Roster, problems, tags | 500 students, 20 problems, 8 tags of 24 characters | 528 rows | CHECKs and the writing code | E2-8, X-3 | proposal |
-| IP range, extension | one CIDR; 60 s to 3 h | O(1) | types and range | E2-8, E4-8 | proposal |
+| A sitting's Submit | 64 KiB; 30 a problem | two indexed reads more than any Submit, of at most 31 Submits and their rejudges; 16 threads wait up to 10 s | E4's 16 upload places, held until E2 answers; the wait | E2-8 | owner decision (D-392) |
+| Receipts of Submits turned away | 20 a student, 5,000 in all; 120 s, behind another Submit 120 s from its end, 15 min at most | one SHA-256 of 64 KiB a Submit in a sitting; about 1 MiB of memory | made only when the server turned it away; a student's own oldest goes first, so nobody pushes out another's | E2-8 | owner decision (D-392, D-394) |
+| Flags | 3 counts of 0 to 1,000, at most once per 30 s; 200 rows a sitting | two indexed reads and one row; about 10 inserts/s at 300 students | rate and count under the sitting's lock | E4-8, E2-8 | proposal |
+| Announcement | 1,000 characters, 20 an evaluation | one row and one push to N students | the count under the evaluation's lock | E4-8, E2-8 | proposal |
+| Classes, problems, tags | 10 classes an evaluation, 20 problems, 8 tags of 24 characters | 30 rows | CHECKs and the writing code | E2-8, X-3 | proposal |
+| IP range, client address | one CIDR, one address | O(1) | ipaddress reads it: a zone is cut, IPv4 inside IPv6 unpacked | E2-8, E4-8 | proposal |
+| Extension, window | -10,800 to 10,800 s; 6 h | one row a sitting, as many statements for 500 sittings as for one | the range before any lock; linear | E2-8, E4-8 | proposal |
+| An evaluation's file (staff, on the server's PC) | 64 KiB, 20 problems, 10 classes | one parse | the size before the parse | E2-8 | proposal |
 | Hidden case display | 4 KiB a field | 3 reads of 4 KiB + 1 | the read cap before any work | E4-8, E4-9 | proposal |
 | Client WebSocket message | 4 KiB, 10 a second a connection | O(1) | cap and rate before parsing | E4-4 | proposal |
 | Monitor feed | one row a sitting a second | O(changed rows) a second | coalescing; bounded by the roster | E4-8 | proposal |
@@ -1375,9 +1392,9 @@ failure.
 | A Run | up to 5 files, 5 execs and 5 host compares; holds its slot at most its derived limit (90 s for a Python playground run) | the job's folder rules (D-150) | E2-7, E1-2 | proposal |
 | A terminal sitting job | one indexed monitor query and one coalesced row | the push | E4-8 | proposal |
 | Exam admission | one read a cycle while something is live | the cycle ends | E2-9 | proposal |
-| A rejudge | one job per original submission | its jobs end | E2-8 | proposal |
+| A rejudge | one job per original submission, 2,000 at most, one rejudge a problem at a time: 20 transactions, E2's lock for 100 inserts at a time, no file copied | its jobs end | E2-8 | proposal |
 | An open sitting | one row; two fields in E4's memory; one hub subscription per connection; drafts on disk | memory when the sitting ends; the subscription when the connection closes; drafts once results are released | E2-8, E4-4, E4-8 | proposal |
-| SittingSweep | one indexed UPDATE every 30 s while an evaluation is live, one push per sitting it ends | the cycle ends | E2-8 | proposal |
+| SittingSweep | one thread; one read every 30 s, and while a lab evaluation runs one transaction and one row for each; one push per sitting it ends | the tick ends; its clock of an evaluation once the cases are out | E2-8 | proposal |
 | The watchdog (C-1c) | one thread that looks once a second and reads only memory, one probe thread for the disk and one for the database with one SELECT every 10 s, one writer for the server's window; no writes | two clock reads each time E2's lock is used; one entry while a job's recover runs, gone when it ends; nothing for a queued job | C-1c | D-359 |
 
 ## 22. Conflicts with the code and their resolutions
@@ -1407,7 +1424,7 @@ failure.
 
 | # | Baseline | Change | Reason | Decision | Tag |
 | --- | --- | --- | --- | --- | --- |
-| 1 | context section 11: 15 tables, 17 foreign keys; CLAUDE.md's 15 tables and ownership table | 21 tables, 31 foreign keys, and with row 13 25 tables and 38 foreign keys; CLAUDE.md follows when the schema changes (pre-approved) | evaluations and sittings need rows of their own, and multivalued attributes map to relations | D-161, D-178 | owner decision (the tables of the evaluation); proposal (problem_tags, evaluation_languages) |
+| 1 | context section 11: 15 tables, 17 foreign keys; CLAUDE.md's 15 tables and ownership table | 25 tables and 39 foreign keys, row 13's four tables included; CLAUDE.md has followed | evaluations and sittings need rows of their own, and multivalued attributes map to relations | D-161, D-178, D-388 | owner decision (the tables of the evaluation); proposal (problem_tags, evaluation_languages) |
 | 2 | context section 11: lab sessions are exam or lab sessions | kind is exam or practice; 'lab' is retired | the modes of section 11 | D-178 | owner decision |
 | 3 | context sections 7, 11 and 12: an open exam session named by the request gives class 1; code_eval's default class 2 | the class comes from the sitting (1 lab, 2 practice), else 3 | D-86's gap: anyone naming an open exam got class 1 | D-174 | owner decision; the seed proposal |
 | 4 | FR-01 and its acceptance: no job overtaken past 60 s; the administrator switches the policy | while a lab evaluation is live, classes 2 and 3 may be overtaken past 60 s and the policy is need | a large ML job at the FIFO head would stop exam jobs | D-175 | owner decision |
