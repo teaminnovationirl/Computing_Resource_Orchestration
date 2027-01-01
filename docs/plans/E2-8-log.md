@@ -124,3 +124,17 @@ Settled here:
 - Ruling: end_sitting() and End now wake the sweep, if they ended something. A practice sitting that a join or an extension ends waits for the next tick, 30 s at most: 500 joins in a minute would else be 500 ticks.
 - Ruling: the sweep's one read also says whether expired practice sittings or queued Runs of ended sittings exist, so a tick with nothing to do is one statement and never takes E2's lock.
 - Ruling: the event of cases that come out by themselves is cases_released without an actor, and the line in server.log cases_released.
+
+## Step 7, the rejudge
+
+- Tests first: tests/e2/test_rejudge.py (14 tests) and the port's two entries, red for want of rejudge.py. Then app/e2_scheduling/rejudge.py (class Rejudge, which E2Service inherits), judge_profile() in validation.py, which a Submit uses too. First run: one slip of mine, an archive's name among the four source names, and 2 tests that moved a job on without taking it out of E2's queue. Then green.
+- **Planted bug, rejudges count as the student's active jobs:** caught by the student who submits beside a rejudge; put back byte for byte.
+- Runs: test_rejudge.py, test_ports.py, test_controls.py, test_sitting_submit.py and test_validation.py: 218 passed (89 s). ruff 0, pyright 0. No assertion adapted; controls.py's run_control(), earlier(), did(), only_lab() and only_published() are public now.
+
+Settled here:
+- Ruling: a Submit is judged again if it had been allocated when the rejudge began, by the jobs' history: one whose sandbox failed to start or that was cancelled while it ran counts too, one that was taken back while it waited does not. The event keeps the last line of the history, not a time, so a clock that is set back changes nothing, and a repeat after a stop finds the same Submits.
+- Ruling: no Submit judged yet, more than 2,000, an earlier rejudge under way and limits that no Submit would get either are 409, a problem that is not in the evaluation 404, all before the first insert. Lab evaluations only, also once they are over or their cases are out.
+- Ruling: after a cancel a job that runs is judged to its end, and the next rejudge waits for it. The newest rejudge's verdict counts (section 13), so the old one's does no harm.
+- Ruling: the event keeps the first new job's number; one rejudge's jobs are those up to the next one's first, so a repeat that comes late neither answers with nor cancels the next one's.
+- Ruling: 100 jobs are one INSERT, not 100: E2's lock is held for some 20 statements, whatever the batch's size (a test counts them).
+- For E4-8: rejudge() and cancel_rejudge() send no `evaluation` event, only each job's job_state with rejudge_of; the staff page reads the count from the event. A 202 for a class of 2,000 comes after 20 transactions.

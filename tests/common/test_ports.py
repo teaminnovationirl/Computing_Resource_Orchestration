@@ -35,6 +35,7 @@ CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every po
     "cancel_evaluation": (7, "FAC001", ID), "lock_sitting": (1, "FAC001", ID), "unlock_sitting": (1, "FAC001", ID),
     "move": (1, "FAC001", ID), "reopen": (1, "FAC001", ID), "announce": (7, "Use long long.", "FAC001", ID),
     "release_evaluation": (7, None, True, "FAC001", ID), "record_publication": (7, "FAC001"),
+    "rejudge": (7, 12, "FAC001", ID), "cancel_rejudge": (7, 12, "FAC001", ID),
     "snapshot": (), "allocate": (1042, Vector(1000, 512)), "release": (1042,),
     "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "reopen_worker": (7,),
     "publish": ({"type": "job_state"},), "sittings_ended": (["01FE24BCS901"],),

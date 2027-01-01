@@ -72,6 +72,8 @@ class E2Port(Protocol):
         """results True shows the students their scores, False holds them, None leaves that as it is. cases True shows the
         hidden cases and ends the evaluation for good."""
         ...
+    def rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> list[int]: ...  # the new job_ids
+    def cancel_rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> int: ...  # how many waited
     def record_publication(self, lab_session_id: int, by: str) -> list[int]: ...  # the problems for E1's publish_problems()
 
 

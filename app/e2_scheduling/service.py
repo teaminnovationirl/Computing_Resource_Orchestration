@@ -44,6 +44,7 @@ from app.e2_scheduling.evaluations import EXAM
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
 from app.e2_scheduling.receipts import Receipts, Sent, digest_of
+from app.e2_scheduling.rejudge import Rejudge
 from app.e2_scheduling.sittings import Sittings
 from app.e2_scheduling.validation import (CODE_EVAL, CODE_RUN, INPUTS_FOLDER, INPUTS_LIST, LANGUAGE_OF, ML,
                                           Accepted, FileName, Problem, Refs, SittingRef, WorkloadType, check_sitting,
@@ -212,7 +213,7 @@ class TimedLock:
         self.release()
 
 
-class E2Service(Sittings, Controls):
+class E2Service(Sittings, Controls, Rejudge):
     """E2 for one process (D-77): main.py installs the instance as the E2Port and runs its run_cycle() on
     the one AdmissionLoop (loop.py)."""
 
@@ -764,6 +765,9 @@ class E2Service(Sittings, Controls):
         of E2-7). A crash before the drain leaves them, as a failed hook would."""
         with self._drops_lock:
             self._drops.append((job_id, type_code, payload_path))
+
+    def _allocatable(self, t: Tx) -> Vector:
+        return read_allocatable(t)
 
     def _drain_drops(self) -> None:
         """Remove the files every _later_drop() noted, outside E2's lock: called by submit(), cancel_queued(),

@@ -208,6 +208,13 @@ def derived_time_limit_s(file_name: str, inputs: int, per_input_ms: int, config:
     return -(-total_ms // 1000) + 2
 
 
+def judge_profile(file_name: FileName, problem: Problem, config: Config) -> tuple[Vector, int]:
+    """A Submit's vector and time limit (section 12): JUDGE_CPU_MILLICORES, its problem's memory, and every case. A rejudge
+    gets the same, as the problem is by then."""
+    return (Vector(config.judge_cpu_millicores, problem.memory_limit_mib, 0),
+            derived_time_limit_s(file_name, problem.cases, problem.time_limit_ms, config))
+
+
 def _ms(seconds: float) -> int:
     return round(seconds * 1000)
 
@@ -221,8 +228,7 @@ def _profile(type_code: str, file_name: FileName, problem: Problem | None, input
     if type_code == CODE_EVAL:
         if problem is None:
             raise RuntimeError("a code_eval without its problem reached _profile(): _problem() refuses it")
-        return _Profile(Vector(config.judge_cpu_millicores, problem.memory_limit_mib, 0),
-                        derived_time_limit_s(file_name, problem.cases, problem.time_limit_ms, config))
+        return _Profile(*judge_profile(file_name, problem, config))
     if type_code == CODE_RUN:
         cpu, ram = config.profile(RUN_PROFILES[file_name])
         if problem is None:

@@ -75,7 +75,7 @@ class StubE2(_Recorder):
     """Records every call; submit returns the scripted submit_results in order and raises an item that is an
     exception; cancel_queued returns cancel_result, or raises it when it is an exception. join, start and end_sitting
     return sitting, or raise it when it is an exception; bind and record_flags return bound and flagged. The teacher's
-    controls return given, sitting, ended or problems, or raise control_error while one is set."""
+    controls return given, sitting, ended, problems or rejudged, or raise control_error while one is set."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -91,6 +91,7 @@ class StubE2(_Recorder):
         self.given = Extended(now + timedelta(hours=1), 1, 0, 0)
         self.ended = 1
         self.problems = [12]
+        self.rejudged = [1042]
         self.control_error: Exception | None = None
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
@@ -208,6 +209,14 @@ class StubE2(_Recorder):
 
     def release_evaluation(self, lab_session_id: int, results: bool | None, cases: bool, by: str, request_id: UUID) -> None:
         self._control("release_evaluation", lab_session_id, results, cases, by, request_id)
+
+    def rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> list[int]:
+        self._control("rejudge", lab_session_id, problem_id, by, request_id)
+        return self.rejudged
+
+    def cancel_rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> int:
+        self._control("cancel_rejudge", lab_session_id, problem_id, by, request_id)
+        return len(self.rejudged)
 
     def record_publication(self, lab_session_id: int, by: str) -> list[int]:
         self._control("record_publication", lab_session_id, by)

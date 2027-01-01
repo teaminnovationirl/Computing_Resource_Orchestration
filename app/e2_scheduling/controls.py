@@ -136,60 +136,60 @@ class Controls:
         _check_seconds(seconds, -SECONDS_MAX)
         if seconds == 0:
             raise ApiError(400, "must not be 0", "seconds")
-        return _run("extend", partial(_extend, lab_session_id, seconds, by, request_id, user_id))
+        return run_control("extend", partial(_extend, lab_session_id, seconds, by, request_id, user_id))
 
     def give_time_back(self, lab_session_id: int, by: str, request_id: UUID) -> Extended:
         """Every end that an outage came before, closes_at too, becomes the later of now and that end, plus the exam time
         that the server was gone before it. Who ran out of time writes again, who had ended has ended."""
-        return _run("give_time_back", partial(_give_time_back, lab_session_id, by, request_id))
+        return run_control("give_time_back", partial(_give_time_back, lab_session_id, by, request_id))
 
     def end_now(self, lab_session_id: int, by: str, request_id: UUID) -> int:
         """Nobody writes any more, and nobody joins. How many sittings it ended."""
-        return _run("end_now", partial(_end_now, lab_session_id, by, request_id, self.sitting_ended.set))
+        return run_control("end_now", partial(_end_now, lab_session_id, by, request_id, self.sitting_ended.set))
 
     def undo_end_now(self, lab_session_id: int, by: str, request_id: UUID) -> Extended:
         """Whoever End now cut off writes again, with the time they had left then, a minute at least."""
-        return _run("undo_end_now", partial(_undo_end_now, lab_session_id, by, request_id))
+        return run_control("undo_end_now", partial(_undo_end_now, lab_session_id, by, request_id))
 
     def reschedule(self, lab_session_id: int, opens_at: datetime, closes_at: datetime, by: str, request_id: UUID) -> None:
         """Another window for a published evaluation that nobody has sat. ApiError 400 for a window that create() would not
         take, or one that is over."""
-        _run("reschedule", partial(_reschedule, lab_session_id, opens_at, closes_at, by, request_id))
+        run_control("reschedule", partial(_reschedule, lab_session_id, opens_at, closes_at, by, request_id))
 
     def cancel_evaluation(self, lab_session_id: int, by: str, request_id: UUID) -> None:
         """A draft or a published evaluation that nobody has sat ends for good, and its problems are free again."""
-        _run("cancel_evaluation", partial(_cancel, lab_session_id, by, request_id))
+        run_control("cancel_evaluation", partial(_cancel, lab_session_id, by, request_id))
 
     def lock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None:
         """No Run, no Submit and no draft until it is unlocked; its time goes on."""
-        _run("lock_sitting", partial(_to_one, sitting_id, "lock", by, request_id))
+        run_control("lock_sitting", partial(_to_one, sitting_id, "lock", by, request_id))
 
     def unlock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None:
-        _run("unlock_sitting", partial(_to_one, sitting_id, "unlock", by, request_id))
+        run_control("unlock_sitting", partial(_to_one, sitting_id, "unlock", by, request_id))
 
     def move(self, sitting_id: int, by: str, request_id: UUID) -> None:
         """Bound to no login, so the student's next one binds it."""
-        _run("move", partial(_to_one, sitting_id, "move", by, request_id))
+        run_control("move", partial(_to_one, sitting_id, "move", by, request_id))
 
     def reopen(self, sitting_id: int, by: str, request_id: UUID, seconds: int = 0) -> Sitting:
         """A sitting that has ended goes on, bound to no login, until its own or the class's end, whichever is later, and
         seconds longer. Refused when that leaves less than a minute, and during any other open sitting of the student."""
         _check_seconds(seconds, 0)
-        return _run("reopen", partial(_reopen, sitting_id, seconds, by, request_id))
+        return run_control("reopen", partial(_reopen, sitting_id, seconds, by, request_id))
 
     def announce(self, lab_session_id: int, text: str, by: str, request_id: UUID) -> None:
         """A text for its students, which their pages then read."""
-        _run("announce", partial(_announce, lab_session_id, _check_text(text), by, request_id))
+        run_control("announce", partial(_announce, lab_session_id, _check_text(text), by, request_id))
 
     def release_evaluation(self, lab_session_id: int, results: bool | None, cases: bool, by: str, request_id: UUID) -> None:
         """The cases come out only once nobody writes, and then the window is closed too: nobody reads them and then sits."""
         if results is None and not cases:
             raise ApiError(400, "must say what to release or to hold", "results")
-        _run("release_evaluation", partial(_release, lab_session_id, results, cases, by, request_id))
+        run_control("release_evaluation", partial(_release, lab_session_id, results, cases, by, request_id))
 
     def record_publication(self, lab_session_id: int, by: str) -> list[int]:
         """That its problems go into the bank, once its cases are out; the ids for E1's publish_problems()."""
-        return _run("record_publication", partial(_record_publication, lab_session_id, by))
+        return run_control("record_publication", partial(_record_publication, lab_session_id, by))
 
 
 # ---- what every control begins with --------------------------------------------------------------------------------------
@@ -255,7 +255,7 @@ def close_sittings(t: Tx, sitting_ids: list[int], reason: str, by: str | None, n
         t.after_commit(partial(close_sockets, exams))
 
 
-def _run(name: str, control: Callable[[], T]) -> T:
+def run_control(name: str, control: Callable[[], T]) -> T:
     """control(), one transaction, again after a deadlock and when a student opened another sitting meanwhile. What the
     database's own rules refuse is a 409 in their words."""
     assert_outside_tx(f"e2.{name}")
@@ -280,12 +280,12 @@ def _check_text(text: str) -> str:
     return text
 
 
-def _only_lab(it: Evaluation) -> None:
+def only_lab(it: Evaluation) -> None:
     if it.kind != EXAM:
         raise ApiError(409, "this is for a lab evaluation only")
 
 
-def _only_published(it: Evaluation) -> None:
+def only_published(it: Evaluation) -> None:
     if it.status == "draft":
         raise ApiError(409, "it is still a draft: publish it first")
     _not_cancelled(it)
@@ -303,7 +303,7 @@ def _only_hidden(it: Evaluation) -> None:
 
 def _only_running(t: Tx, it: Evaluation) -> None:
     """What gives time to the whole class or to one student of it."""
-    _only_published(it)
+    only_published(it)
     _only_hidden(it)
     if _ended_now(t, it) is not None:
         raise ApiError(409, "it was ended with End now: undo that first")
@@ -314,7 +314,7 @@ def _nobody_sat(t: Tx, it: Evaluation) -> None:
         raise ApiError(409, "somebody has sat it, so it neither moves nor is cancelled: End now ends it")
 
 
-def _earlier(t: Tx, it: Evaluation, kind: str, request_id: UUID, asked: dict[str, Any],
+def earlier(t: Tx, it: Evaluation, kind: str, request_id: UUID, asked: dict[str, Any],
              sitting_id: int | None = None) -> dict[str, Any] | None:
     """What the same request got the first time, None when this is the first time."""
     row = t.execute(_REQUEST, (it.lab_session_id, request_id)).fetchone()
@@ -327,7 +327,7 @@ def _earlier(t: Tx, it: Evaluation, kind: str, request_id: UUID, asked: dict[str
     return answer
 
 
-def _did(t: Tx, it: Evaluation, kind: str, by: str, request_id: UUID, asked: dict[str, Any], answer: dict[str, Any],
+def did(t: Tx, it: Evaluation, kind: str, by: str, request_id: UUID, asked: dict[str, Any], answer: dict[str, Any],
          sitting_id: int | None = None) -> None:
     """The control's one event, in its own transaction: by it a repeat knows that this is done. And its line in the log."""
     record(t, it.lab_session_id, kind, by, sitting_id, request_id, **asked, answer=answer)
@@ -355,10 +355,10 @@ def _alert(kind: str, t: Tx, detail: str) -> None:
 def _extend(lab_session_id: int, seconds: int, by: str, request_id: UUID, user_id: str | None) -> Extended:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
+        only_lab(it)
         sitting_id = None if user_id is None else _sitting_of(t, it, user_id)
         asked = {"seconds": seconds}
-        done = _earlier(t, it, "extend", request_id, asked, sitting_id)
+        done = earlier(t, it, "extend", request_id, asked, sitting_id)
         if done is not None:
             return _extended(done)
         _only_running(t, it)
@@ -372,7 +372,7 @@ def _extend(lab_session_id: int, seconds: int, by: str, request_id: UUID, user_i
             closes_at = it.closes_at
             counts = _extend_one(t, it, sitting_id, seconds, by)
         answer = Extended(closes_at, *counts)
-        _did(t, it, "extend", by, request_id, asked, _as_json(answer), sitting_id)
+        did(t, it, "extend", by, request_id, asked, _as_json(answer), sitting_id)
         if seconds > ALERT_OVER_S:
             _alert("evaluation_extended", t, f"evaluation {lab_session_id}, {seconds // 60} min by {by}"
                                              f"{'' if user_id is None else f' for {user_id}'}")
@@ -425,8 +425,8 @@ def _extend_one(t: Tx, it: Evaluation, sitting_id: int, seconds: int, by: str) -
 def _give_time_back(lab_session_id: int, by: str, request_id: UUID) -> Extended:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
-        done = _earlier(t, it, "give_time_back", request_id, {})
+        only_lab(it)
+        done = earlier(t, it, "give_time_back", request_id, {})
         if done is not None:
             return _extended(done)
         _only_running(t, it)
@@ -445,7 +445,7 @@ def _give_time_back(lab_session_id: int, by: str, request_id: UUID) -> Extended:
         t.execute(_END, (closes_at, None, None, lab_session_id))
         tell_all(t, it, "give_time_back")
         answer = Extended(closes_at, *counts)
-        _did(t, it, "give_time_back", by, request_id, {}, _as_json(answer))
+        did(t, it, "give_time_back", by, request_id, {}, _as_json(answer))
         return answer
 
 
@@ -508,11 +508,11 @@ def _extended(answer: dict[str, Any]) -> Extended:
 def _end_now(lab_session_id: int, by: str, request_id: UUID, ended: Callable[[], None]) -> int:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
-        done = _earlier(t, it, "end_now", request_id, {})
+        only_lab(it)
+        done = earlier(t, it, "end_now", request_id, {})
         if done is not None:
             return done["ended"]
-        _only_published(it)
+        only_published(it)
         if it.now <= it.opens_at:
             raise ApiError(409, "it has not opened yet: cancel it")
         writing = _sittings(t, it, None)
@@ -521,7 +521,7 @@ def _end_now(lab_session_id: int, by: str, request_id: UUID, ended: Callable[[],
         if writing:
             t.execute(_CLOSE, {"ids": [row.sitting_id for row in writing], "reason": "evaluation_ended", "now": it.now})
         t.execute(_END, (min(it.closes_at, it.now), it.down_from, it.down_to, lab_session_id))
-        _did(t, it, "end_now", by, request_id, {},
+        did(t, it, "end_now", by, request_id, {},
              {"ended": len(writing), "closes_at": _iso(it.closes_at), "at": _iso(it.now)})
         tell_all(t, it, "end_now")
         if writing:
@@ -540,11 +540,11 @@ def _ended_now(t: Tx, it: Evaluation) -> tuple[datetime, datetime] | None:
 def _undo_end_now(lab_session_id: int, by: str, request_id: UUID) -> Extended:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
-        done = _earlier(t, it, "undo_end_now", request_id, {})
+        only_lab(it)
+        done = earlier(t, it, "undo_end_now", request_id, {})
         if done is not None:
             return _extended(done)
-        _only_published(it)
+        only_published(it)
         _only_hidden(it)
         ended = _ended_now(t, it)
         if ended is None:
@@ -560,7 +560,7 @@ def _undo_end_now(lab_session_id: int, by: str, request_id: UUID) -> Extended:
         t.execute(_END, (closes_at, it.down_from, it.down_to, lab_session_id))
         tell_all(t, it, "undo_end_now")
         answer = Extended(closes_at, *counts)
-        _did(t, it, "undo_end_now", by, request_id, {}, _as_json(answer))
+        did(t, it, "undo_end_now", by, request_id, {}, _as_json(answer))
         return answer
 
 
@@ -571,28 +571,28 @@ def _reschedule(lab_session_id: int, opens_at: datetime, closes_at: datetime, by
         it = settle(t, lab_session_id)
         check_window(it.kind, opens_at, closes_at)
         asked = {"opens_at": _iso(opens_at), "closes_at": _iso(closes_at)}
-        if _earlier(t, it, "reschedule", request_id, asked) is not None:
+        if earlier(t, it, "reschedule", request_id, asked) is not None:
             return
-        _only_published(it)
+        only_published(it)
         _only_hidden(it)
         _nobody_sat(t, it)
         if closes_at <= it.now:
             raise ApiError(400, "has passed already", "closes_at")
         t.execute(_MOVE_WINDOW, (opens_at, closes_at, lab_session_id))
-        _did(t, it, "reschedule", by, request_id, asked, {})
+        did(t, it, "reschedule", by, request_id, asked, {})
         tell_all(t, it, "reschedule")
 
 
 def _cancel(lab_session_id: int, by: str, request_id: UUID) -> None:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        if _earlier(t, it, "cancel", request_id, {}) is not None:
+        if earlier(t, it, "cancel", request_id, {}) is not None:
             return
         _not_cancelled(it)
         _only_hidden(it)
         _nobody_sat(t, it)
         t.execute(_CANCEL, (lab_session_id,))
-        _did(t, it, "cancel", by, request_id, {}, {})
+        did(t, it, "cancel", by, request_id, {}, {})
         tell_all(t, it, "cancel")
 
 
@@ -604,20 +604,20 @@ def _settle_of(t: Tx, sitting_id: int) -> Evaluation:
     if row is None:
         raise ApiError(404, NOT_FOUND)
     it = settle(t, row[0])
-    _only_lab(it)
+    only_lab(it)
     return it
 
 
 def _to_one(sitting_id: int, kind: str, by: str, request_id: UUID) -> None:
     with tx("E2") as t:
         it = _settle_of(t, sitting_id)
-        if _earlier(t, it, kind, request_id, {}, sitting_id) is not None:
+        if earlier(t, it, kind, request_id, {}, sitting_id) is not None:
             return
         row = _one(t, sitting_id)
         if row.reason is not None:
             raise ApiError(409, "this sitting has ended")
         t.execute(_ONE[kind], (sitting_id,))
-        _did(t, it, kind, by, request_id, {}, {}, sitting_id)  # also when it was locked already: a late repeat does nothing
+        did(t, it, kind, by, request_id, {}, {}, sitting_id)  # also when it was locked already: a late repeat does nothing
         tell(t, row.user_id, sitting_id, kind, it.now)
 
 
@@ -625,7 +625,7 @@ def _reopen(sitting_id: int, seconds: int, by: str, request_id: UUID) -> Sitting
     with tx("E2") as t:
         it = _settle_of(t, sitting_id)
         asked = {"seconds": seconds}
-        done = _earlier(t, it, "reopen", request_id, asked, sitting_id)
+        done = earlier(t, it, "reopen", request_id, asked, sitting_id)
         if done is not None:
             return Sitting(sitting_id, it.lab_session_id, it.kind, datetime.fromisoformat(done["deadline"]), None, it.now)
         _only_hidden(it)
@@ -639,7 +639,7 @@ def _reopen(sitting_id: int, seconds: int, by: str, request_id: UUID) -> Sitting
         if _make_room(t, it, [row.user_id], by, practice=False):
             raise ApiError(409, "this student has another sitting open: it has to end first")
         t.execute(_REOPEN, (deadline, sitting_id))
-        _did(t, it, "reopen", by, request_id, asked, {"deadline": _iso(deadline)}, sitting_id)
+        did(t, it, "reopen", by, request_id, asked, {"deadline": _iso(deadline)}, sitting_id)
         tell(t, row.user_id, sitting_id, "reopen", it.now)
         return Sitting(sitting_id, it.lab_session_id, it.kind, deadline, None, it.now)
 
@@ -649,15 +649,15 @@ def _reopen(sitting_id: int, seconds: int, by: str, request_id: UUID) -> Sitting
 def _announce(lab_session_id: int, text: str, by: str, request_id: UUID) -> None:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
+        only_lab(it)
         asked = {"text": text}
-        if _earlier(t, it, "announce", request_id, asked) is not None:
+        if earlier(t, it, "announce", request_id, asked) is not None:
             return
-        _only_published(it)
+        only_published(it)
         row = t.execute(_ANNOUNCED, (lab_session_id,)).fetchone()
         if row is None or row[0] >= ANNOUNCEMENTS_MAX:
             raise ApiError(409, f"has {ANNOUNCEMENTS_MAX} announcements already, the most there can be")
-        _did(t, it, "announce", by, request_id, asked, {})
+        did(t, it, "announce", by, request_id, asked, {})
         tell_all(t, it, "announce")
 
 
@@ -665,18 +665,18 @@ def _release(lab_session_id: int, results: bool | None, cases: bool, by: str, re
     kind = "cases_released" if cases else "results_released" if results else "results_held"
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
+        only_lab(it)
         asked = {"results": results, "cases": cases}
-        if _earlier(t, it, kind, request_id, asked) is not None:
+        if earlier(t, it, kind, request_id, asked) is not None:
             return
-        _only_published(it)
+        only_published(it)
         if results is not None:
             t.execute(_HOLD, (not results, lab_session_id))
             if cases:  # two things, and the request's id goes with the one that is final
                 record(t, lab_session_id, "results_released" if results else "results_held", by)
         if cases:
             release_cases(t, it)
-        _did(t, it, kind, by, request_id, asked, {})
+        did(t, it, kind, by, request_id, asked, {})
         tell_all(t, it, "release")
 
 
@@ -694,8 +694,8 @@ def release_cases(t: Tx, it: Evaluation) -> None:
 def _record_publication(lab_session_id: int, by: str) -> list[int]:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
-        _only_lab(it)
-        _only_published(it)
+        only_lab(it)
+        only_published(it)
         if not it.cases_out:
             raise ApiError(409, "its hidden cases are not out yet")
         ids = [row[0] for row in t.execute(_PROBLEMS, (lab_session_id,)).fetchall()]
