@@ -566,8 +566,8 @@ def test_the_watchdog_finds_nothing_on_a_server_that_works(serve: Serve, sysdb: 
         wait_for(lambda: finished(job_id), 60, "the job's end")
         wait_for(lambda: dog.last_look() >= started + 5, 30, "five looks")
         status = client.get("/api/admin/status", headers=bearer(login(client, ADMIN, ADMIN_PASSWORD))).json()
-    # the start's own word about the seed's open sessions, and nothing else
-    assert {entry["kind"] for entry in status["alerts"]["alerts"]} == {"restart_during_evaluation"}
+    # nor does the start: of the demo's evaluations exam 7 is a draft and nobody sits practice evaluation 8 (E2-8)
+    assert status["alerts"]["alerts"] == []
     assert status["watchdog_s"] < 3
     served.stop()
     log = server_log(data_dir)
@@ -600,7 +600,7 @@ def test_the_watchdog_goes_on_looking_while_e2s_lock_is_held(serve: Serve, sysdb
             assert {one.result(30).status_code for one in asked} == {200}
         assert len(looks) >= 9
         shown = client.get("/api/admin/status", headers=admin).json()["alerts"]["alerts"]
-    kinds = {entry["kind"] for entry in shown} - {"restart_during_evaluation"}  # the seed's open sessions
+    kinds = {entry["kind"] for entry in shown}
     # what waited is not told yet: a wait counts from 12 s after the start on (_recent_counts())
     assert kinds == {"e2_lock_held", "requests_waiting"}
     served.stop()

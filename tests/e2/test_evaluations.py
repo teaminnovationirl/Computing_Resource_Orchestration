@@ -3,7 +3,6 @@ opens it to its students. Whom an evaluation is for (R4) and create() beside E1'
 PostgreSQL."""
 from __future__ import annotations
 
-import secrets
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
@@ -16,9 +15,11 @@ import pytest
 
 from app.common.db import tx
 from app.common.errors import ApiError
+from app.common.types import User
 from app.e1_execution.problems import publish_problems
+from app.e2_scheduling import E2Service
 from app.e2_scheduling.evaluations import NewEvaluation, create, publish
-from tests.helpers import Start, TempDb, assert_invariants, logged, make_user, together
+from tests.helpers import Start, TempDb, assert_invariants, logged, login_of, make_user, school_class, together
 
 TEACHER, ADMINISTRATOR, STUDENT = "FAC001", "ADM001", "01FE24BCS901"  # db/demo.sql's
 NOW = datetime.now(UTC).replace(microsecond=0)
@@ -38,15 +39,6 @@ def problems(count: int = 1, owner: str = TEACHER, visibility: str = "private") 
         return [row[0] for row in t.execute(
             "INSERT INTO problems (created_by, title, time_limit_ms, visibility) SELECT %s, 'P', 1000, %s "
             "FROM generate_series(1, %s) RETURNING problem_id", (owner, visibility, count)).fetchall()]
-
-
-def school_class(owner: str = TEACHER, *students: str) -> int:
-    with tx("E4") as t:
-        row = t.execute("INSERT INTO classes (faculty_id, name) VALUES (%s, %s) RETURNING class_id",
-                        (owner, f"5A {secrets.token_hex(4)}")).fetchone()
-        assert row is not None
-        t.execute("INSERT INTO class_members (class_id, user_id) SELECT %s, unnest(%s::text[])", (row[0], list(students)))
-    return row[0]
 
 
 def exam(**changed: Any) -> NewEvaluation:
@@ -195,11 +187,24 @@ def may_sit(lab_session_id: int, kind: str, user_id: str) -> bool:
         return False
 
 
+def enters(e2: E2Service, lab_session_id: int, kind: str, user_id: str) -> int | None:
+    """The status with which join() or start() refuses user_id, None when it lets them in."""
+    user = User(user_id, "student")
+    try:
+        if kind == "exam":
+            e2.join(user, lab_session_id, login_of(user_id), "10.0.0.5")
+        else:
+            e2.start(user, lab_session_id)
+    except ApiError as refused:
+        return refused.status
+    return None
+
+
 @pytest.mark.parametrize(("make", "named", "open_to_all", "for_all"), [
     (exam, True, False, False), (exam, True, True, True), (exam, False, True, True),
     (practice, True, False, False), (practice, True, True, True), (practice, False, False, True),
     (practice, False, True, True)])
-def test_an_evaluation_that_names_classes_is_for_them(seeded: TempDb, make: Any, named: bool, open_to_all: bool, for_all: bool):
+def test_an_evaluation_that_names_classes_is_for_them(seeded: TempDb, e2: E2Service, make: Any, named: bool, open_to_all: bool, for_all: bool):
     """R4: naming classes is enough. Only open_to_all lets everybody else in too."""
     listed, outsider = make_user(), make_user()
     classes = (school_class(TEACHER, listed),) if named else ()
@@ -207,6 +212,8 @@ def test_an_evaluation_that_names_classes_is_for_them(seeded: TempDb, make: Any,
     made = create(TEACHER, new)
     publish(made, TEACHER)
     assert may_sit(made, new.kind, listed) and may_sit(made, new.kind, outsider) == for_all
+    assert enters(e2, made, new.kind, listed) is None
+    assert enters(e2, made, new.kind, outsider) == (None if for_all else 403)
     assert rows("SELECT count(*) FROM evaluation_classes WHERE lab_session_id = %s", made) == [(int(named),)]
 
 

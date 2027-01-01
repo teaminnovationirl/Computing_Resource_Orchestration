@@ -595,7 +595,7 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             hub = cast(Hub, app.state.hub)
             e1 = E1Service(cfg, sandbox.runner, sandbox.launcher, clock)
             e2 = E2Service(cfg, clock)
-            e4 = E4Service(liveness, hub.publish)  # the one Liveness: the sweep below gets it too (D-242)
+            e4 = E4Service(liveness, hub.publish, hub.close_users)  # the one Liveness: the sweep below gets it too (D-242)
             install(Engines(e1=e1, e2=e2, e3=e3, e4=e4))
         with steps.step("hub"):
             hub.start(asyncio.get_running_loop())  # before the reconciliation, whose alerts staff must get (E47-CR-3)

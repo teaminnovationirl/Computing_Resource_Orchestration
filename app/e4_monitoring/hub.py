@@ -2,7 +2,7 @@
 
 A page opens WS /ws/events and sends {"type": "auth", "token"} within AUTH_S. The hub runs the access query every route
 runs (ACCESS.load, in a worker thread) and answers {"type": "hello", "user_id", "role", "topics"}, the topics it gave
-the socket: user:<user_id> (the user's own jobs), staff (the alerts) for faculty and administrators, and evaluation:<id>
+the socket: user:<user_id> (the user's own jobs and sitting), staff (the alerts) for faculty and administrators, and evaluation:<id>
 for a student with an open sitting. {"type": "subscribe", "topic", "id"} adds system (capacity and admission) or
 monitor:<id> (for the evaluation's faculty and administrators), answered {"type": "subscribed", "topic", "id"} or,
 whatever the reason, the same {"type": "refused", "topic", "id"}. A student in a lab sitting gets only the sitting's
@@ -45,7 +45,7 @@ import itertools
 import json
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine, Hashable, Mapping
+from collections.abc import Callable, Collection, Coroutine, Hashable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -117,6 +117,7 @@ _JOB: Final = ("type", "job_id", "state", "verdict", "sitting_id", "rejudge_of",
 _RESOURCE: Final = ("resource_id", "kind", "gpu_index", "total", "reserved", "allocated")
 _ADMISSION: Final = ("type", "paused", "reason", "policy", "at")
 _EVALUATION: Final = ("type", "lab_session_id", "kind", "at")
+_SITTING: Final = ("type", "sitting_id", "kind", "at")
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,7 @@ _KINDS: Final[dict[str, _Kind]] = {
     "job_state": _Kind(_JOB, (*_JOB, "user_id", "reason"), True),
     "capacity": _Kind(("type", "resources", "at"), ("type", "resources", "at"), True),
     "admission": _Kind(_ADMISSION, (*_ADMISSION, "in_doubt"), True),
+    "sitting": _Kind(_SITTING, _SITTING, False),
     "evaluation": _Kind(_EVALUATION, _EVALUATION, False),
     "monitor": _Kind(_EVALUATION, _EVALUATION, False),
 }
@@ -943,9 +945,15 @@ class Hub:
         self._post(partial(self._close_where, lambda caller: caller.token_hash == hashed))
 
     def close_user(self, user_id: str) -> None:
-        """The user's sitting or role changed (E2-8, E4-8): their sockets close 4401. Returns at once, from any thread."""
-        self._post(partial(self._close_where, lambda caller: caller.user is not None
-                           and caller.user.user_id == user_id))
+        """The user's role or account changed: their sockets close 4401. Returns at once, from any thread."""
+        self.close_users((user_id,))
+
+    def close_users(self, user_ids: Collection[str]) -> None:
+        """As close_user() for all of them (the sittings of an exam that has ended, E2-8): one callback and one pass over the
+        sockets, and one of the ENDS_KEPT ends, whatever their number."""
+        ended = frozenset(user_ids)
+        if ended:
+            self._post(partial(self._close_where, lambda caller: caller.user is not None and caller.user.user_id in ended))
 
     def _post(self, fn: Callable[[], None]) -> None:
         loop = self._loop
@@ -969,7 +977,7 @@ class Hub:
 def _topic(name: str, event: Mapping[str, Any]) -> str | None:
     """The section 15 topic of an event of a known type; None when the event lacks the user or evaluation that names
     it (never user:None, which a user named None would get)."""
-    if name == "job_state":
+    if name in ("job_state", "sitting"):
         user_id = event.get("user_id")
         return f"user:{user_id}" if isinstance(user_id, str) else None
     if name in ("capacity", "admission"):

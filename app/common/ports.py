@@ -6,13 +6,13 @@ transaction, so engines import it from app.e4_monitoring.state.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path  # at run time: typing.get_type_hints() resolves the port's annotations (test_ports)
 from typing import Any, Literal, Protocol
 
 from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
-                              Snapshot, SubmitRequest, SubmitResult, User, Vector)
+                              Sitting, Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 
 class E3Port(Protocol):
@@ -42,6 +42,13 @@ class E2Port(Protocol):
         E4 to answer 409 before it reads an upload byte; E4 must therefore read workload_type before the file part.
         submit()'s check under E2's lock still decides."""
         ...
+    # A sitting's life (E2-8, PRODUCT_SPEC sections 11, 13 and 19). Each call is one transaction; ApiError 404 for an
+    # unknown id. Whose evaluation or sitting it is, E4 has checked before the call
+    def join(self, user: User, lab_session_id: int, token_hash: str, client_ip: str) -> Sitting: ...
+    def start(self, user: User, lab_session_id: int) -> Sitting: ...
+    def end_sitting(self, sitting_id: int, by: str) -> Sitting: ...        # by: the user_id of its student or of staff
+    def bind(self, sitting_id: int, token_hash: str) -> bool: ...          # False = another login has the sitting
+    def record_flags(self, sitting_id: int, counts: Mapping[str, int]) -> bool: ...  # False = not kept: too soon, too many
 
 
 class E1Port(Protocol):
@@ -66,6 +73,10 @@ class E4Port(Protocol):
         (the sweep has it already), an ended attempt, or a job no longer running (E4-5's decision 4)."""
         ...
     def publish(self, event: dict[str, Any]) -> None: ...    # message 12; outside transactions only
+    def sittings_ended(self, user_ids: Collection[str]) -> None:
+        """E2's lab sittings of these students have ended: their pages' sockets close, since each may see more now than
+        its evaluation (PRODUCT_SPEC section 19). Returns at once, whatever their number."""
+        ...
 
 
 @dataclass

@@ -111,6 +111,18 @@ class SubmitResult:
     need_class: int
 
 
+@dataclass(frozen=True)
+class Sitting:
+    """One student in one evaluation, as E2's calls answer it (PRODUCT_SPEC section 11; E2-8). It is open while ended_at is
+    None and the deadline lies ahead of server_now, the database's clock at the answer, from which a page counts."""
+    sitting_id: int
+    lab_session_id: int
+    kind: str  # "exam" or "practice"
+    deadline: datetime
+    ended_at: datetime | None
+    server_now: datetime
+
+
 # How far back E2's lock remembers the longest hold and wait for admission_state() (C-1c, a proposal)
 LOCK_RECENT_S: Final = 10.0
 SANDBOX_FAILING: Final = "sandbox failing"  # the reason of a pause that E1's breaker asks for (D-216)

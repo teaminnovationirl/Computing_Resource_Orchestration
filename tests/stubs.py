@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import itertools
 import threading
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,7 +16,7 @@ from app.common.db import assert_outside_tx
 from app.common.events import Hub
 from app.common.ports import Engines, install
 from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
-                              Snapshot, SubmitRequest, SubmitResult, User, Vector)
+                              Sitting, Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 def s0_free() -> Snapshot:
     """The free capacity of the S0 seed, a fresh copy each time (its gpu_free dict is mutable)."""
@@ -71,7 +72,8 @@ class StubE1(_Recorder):
 
 class StubE2(_Recorder):
     """Records every call; submit returns the scripted submit_results in order and raises an item that is an
-    exception; cancel_queued returns cancel_result, or raises it when it is an exception."""
+    exception; cancel_queued returns cancel_result, or raises it when it is an exception. join, start and end_sitting
+    return sitting, or raise it when it is an exception; bind and record_flags return bound and flagged."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -81,6 +83,9 @@ class StubE2(_Recorder):
         self.queue: list[QueueEntry] = []
         self.admission = AdmissionState(False, None, "fcfs", None, None, None)
         self.active: int | None = None  # what active_job() answers
+        now = datetime(2027, 1, 15, 10, tzinfo=UTC)
+        self.sitting: Sitting | Exception = Sitting(1, 7, "exam", now + timedelta(hours=1), None, now)
+        self.bound = self.flagged = True
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
         self._record("submit", user, req, source)
@@ -127,6 +132,31 @@ class StubE2(_Recorder):
         self._record("active_job", user, workload_type)
         return self.active
 
+    def _sitting(self) -> Sitting:
+        if isinstance(self.sitting, Exception):
+            raise self.sitting
+        return self.sitting
+
+    def join(self, user: User, lab_session_id: int, token_hash: str, client_ip: str) -> Sitting:
+        self._record("join", user, lab_session_id, token_hash, client_ip)
+        return self._sitting()
+
+    def start(self, user: User, lab_session_id: int) -> Sitting:
+        self._record("start", user, lab_session_id)
+        return self._sitting()
+
+    def end_sitting(self, sitting_id: int, by: str) -> Sitting:
+        self._record("end_sitting", sitting_id, by)
+        return self._sitting()
+
+    def bind(self, sitting_id: int, token_hash: str) -> bool:
+        self._record("bind", sitting_id, token_hash)
+        return self.bound
+
+    def record_flags(self, sitting_id: int, counts: Mapping[str, int]) -> bool:
+        self._record("record_flags", sitting_id, counts)
+        return self.flagged
+
 
 class StubE3(_Recorder):
     """snapshot gives snapshot_value (the S0 seed), or raises snapshot_error while one is set; allocate
@@ -166,16 +196,21 @@ class StubE3(_Recorder):
 
 
 class RecordingHub:
-    """Keeps every published event (message 12)."""
+    """Keeps every published event (message 12), and whose sockets were asked to close, one entry a call."""
 
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
+        self.closed: list[list[str]] = []
         self._lock = threading.Lock()
 
     def publish(self, event: dict[str, Any]) -> None:
         assert_outside_tx("RecordingHub.publish")
         with self._lock:
             self.events.append(event)
+
+    def close_users(self, user_ids: Collection[str]) -> None:
+        with self._lock:
+            self.closed.append(list(user_ids))
 
 
 class StubE4(_Recorder):
@@ -212,6 +247,9 @@ class StubE4(_Recorder):
     def publish(self, event: dict[str, Any]) -> None:
         self._record("publish", event)
         self.hub.publish(event)
+
+    def sittings_ended(self, user_ids: Collection[str]) -> None:
+        self._record("sittings_ended", user_ids)
 
 
 @dataclass(frozen=True)

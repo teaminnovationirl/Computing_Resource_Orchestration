@@ -44,3 +44,20 @@ Settled here:
 - Ruling: the 30 are counted for an exam's Submits only, cancelled ones included. A practice sitting has no cap (section 15 gives it none).
 - Ruling: the class comes from the evaluation's kind (1 and 2) in E2's code, not from a table.
 - For the close: PRODUCT_SPEC section 12's table gets the playground's memory (D-335), which the plan's list of sections leaves out.
+
+## Step 3, a sitting's life
+
+- Tests first: tests/e2/test_sittings.py (20 tests), R4 through join() and start() in test_evaluations.py, R1 in tests/e4/test_auth.py, two in test_hub.py, the five new calls in test_ports.py. With the interfaces and stubs alone 49 failed, 8 passed, 1 error (the teardown of a failed hub test), each for the missing code; then 56 passed and 1 failed: make_evaluation() opened every evaluation to all, also one that names classes, so R4 let everybody in. The helper was wrong, not the code.
+- **Planted bug, EV004 does not ask class_members** (db/schema.sql, `IF false AND NOT EXISTS`): caught, 3 failed and 5 passed: the class test of test_sittings.py and R4's cases for an exam and for a practice evaluation. Put back byte for byte.
+- Adapted, requests first (tests before, now): test_evaluations.py 16 and 16, test_auth.py 28 and 29, test_hub.py 26 and 28, test_liveness.py 17 and 17, test_lost_worker.py 5 and 5, test_ports.py 5 and 5. No assertion changed; E4Service takes the hub's close_users as its third argument. school_class() moved to tests/helpers.py, login_of() is new there.
+- Runs: tests/e2 test_sittings.py, test_evaluations.py and test_sitting_submit.py, tests/e4 test_auth.py, test_hub.py, test_hub_flow.py, test_hub_socket.py, test_liveness.py, test_lost_worker.py and test_people.py, test_ports.py and tests/system/test_startup.py: 438 passed, 1 skipped, 1 failed (286 s). The one is left from step 1, whose demo writes no restart_during_evaluation any more: test_startup.py still expected that alert. It expects no alert at all now, and the three watchdog tests pass (21 s). ruff 0, pyright 0.
+
+Settled here:
+- Ruling: EV004 alone decides who may sit. join() asks only after a refusal why, in this order: cancelled, over, not open yet, another class (403). It is not tried again (CLAUDE.md's retry rule); a second sitting at the same moment (23505 of either one-sitting key) is, and writes no tx_retry line.
+- Ruling: join() of a practice evaluation and start() of an exam are 404. A draft answers 409 "has not opened yet", like one that opens later, so a student cannot tell that a draft exists by another answer.
+- Ruling: a repeated join() follows bind()'s rule: the same login gets the same sitting, a new one takes it once the bound one is gone, any other is 409. The address range is asked at every join, a repeat included.
+- Ruling: bind() is False once the sitting has ended or its time is up, and True without a write for a practice sitting.
+- Ruling: record_flags(): counts that are no such counts are 400 before any transaction; all zero, a practice or ended sitting, too soon and past the 200th are False. A clock that was set back holds up no later flags.
+- Ruling: `sitting` events go out for a join, a start and an end, not for bind(). `Extended` comes with step 5, its first user.
+- For E4-8: end a student's logins by the sitting that has ended, never by the student: an old exam sitting that is closed late can share the login just bound to the next exam. Close the student's sockets after a join and a start as well, since what they may see changes. The 4401 close usually overtakes the event of the end.
+- For step 6: queued Runs of a sitting that has ended stay until SittingSweep takes them; the end of a sitting should wake it.

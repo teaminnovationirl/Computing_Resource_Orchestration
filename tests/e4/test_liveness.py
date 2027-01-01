@@ -48,7 +48,7 @@ def beats(db: TempDb, lpool: Pool, clock: FakeClock) -> Beats:
 
 @pytest.fixture
 def e4(db: TempDb, beats: Beats) -> E4Service:
-    return E4Service(beats, db.stubs.hub.publish)
+    return E4Service(beats, db.stubs.hub.publish, db.stubs.hub.close_users)
 
 
 def marked(lost: list[Lost]) -> list[tuple[int, int]]:

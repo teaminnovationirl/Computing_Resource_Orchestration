@@ -25,9 +25,11 @@ CALLS: dict[str, tuple[object, ...]] = {  # one valid argument list for every po
     "capacity_changed": (), "requeue": (1042,), "cancel_queued": (1042, "01FE24BCS901"),
     "pause_admission": ("host health",), "resume_admission": (), "set_policy": ("need",), "queue_view": (),
     "admission_state": (), "active_job": (User("01FE24BCS901", "student"), "code_run"),
+    "join": (User("01FE24BCS901", "student"), 7, "a" * 64, "10.0.0.5"), "start": (User("01FE24BCS901", "student"), 8),
+    "end_sitting": (1, "FAC001"), "bind": (1, "a" * 64), "record_flags": (1, {"tab": 1, "blur": 0, "paste": 0}),
     "snapshot": (), "allocate": (1042, Vector(1000, 512)), "release": (1042,),
     "heartbeat": (7,), "register_worker": (7,), "close_worker": (7,), "reopen_worker": (7,),
-    "publish": ({"type": "job_state"},),
+    "publish": ({"type": "job_state"},), "sittings_ended": (["01FE24BCS901"],),
 }
 
 

@@ -146,7 +146,7 @@ def make_problem(cases: int = 10) -> int:
 def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 3600, owner: str | None = None,
                     **more: Any) -> int:
     """A published evaluation with one new problem of its owner, a new teacher unless given, from opens_s to closes_s
-    seconds from now, for everybody unless more, NewEvaluation's other fields, says otherwise. It is published by its
+    seconds from now, for everybody unless more, NewEvaluation's other fields, names classes (R4). It is published by its
     status alone, without publish()'s event, so that its window may lie in the past."""
     now = datetime.now(UTC)
     owner, given = owner or make_user("faculty"), dict(more)
@@ -160,10 +160,30 @@ def make_evaluation(kind: str = "exam", opens_s: int = -3600, closes_s: int = 36
         given.setdefault("duration_s", 3600)
     lab_session_id = create(owner, NewEvaluation(**{
         "kind": kind, "title": "Test", "opens_at": now + timedelta(seconds=opens_s),
-        "closes_at": now + timedelta(seconds=closes_s), "languages": ("c", "py"), "open_to_all": True} | given))
+        "closes_at": now + timedelta(seconds=closes_s), "languages": ("c", "py"), "open_to_all": "classes" not in given} | given))
     with tx("E2") as cur:
         cur.execute("UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = %s", (lab_session_id,))
     return lab_session_id
+
+
+def school_class(owner: str = "FAC001", *students: str) -> int:
+    """A new class of owner, db/demo.sql's teacher unless given, with these students in it, written by E4; returns its
+    class_id."""
+    with tx("E4") as cur:
+        row = cur.execute("INSERT INTO classes (faculty_id, name) VALUES (%s, %s) RETURNING class_id",
+                          (owner, f"5A {secrets.token_hex(4)}")).fetchone()
+        assert row is not None
+        cur.execute("INSERT INTO class_members (class_id, user_id) SELECT %s, unnest(%s::text[])", (row[0], list(students)))
+    return row[0]
+
+
+def login_of(user_id: str, seconds: float = 43200.0) -> str:
+    """A login of user_id that lasts seconds more, as E4 writes it; returns its token's hash, all that E2 ever sees."""
+    hashed = secrets.token_hex(32)
+    with tx("E4") as cur:
+        cur.execute("INSERT INTO login_sessions (token_hash, user_id, expires_at) "
+                    "VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))", (hashed, user_id, seconds))
+    return hashed
 
 
 def sit(lab_session_id: int, user_id: str) -> int:
