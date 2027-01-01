@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 import secrets
 import stat
 import sys
@@ -26,6 +27,7 @@ from typing import Any, Final, LiteralString, TypeVar
 import psycopg
 import pytest
 from psycopg import errors
+from psycopg.types.json import Jsonb
 
 from app.common.clock import FakeClock
 from app.common.db import Engine, Tx, tx
@@ -211,6 +213,19 @@ def time_passes(db: TempDb, lab_session_id: int, seconds: float) -> None:
                 ("job_state_history", ("at",), "job_id IN (SELECT job_id FROM jobs WHERE lab_session_id = %(id)s)")):
             moved = ", ".join(f"{name} = {name} - make_interval(secs => %(by)s)" for name in moments)
             conn.execute(f"UPDATE {table} SET {moved} WHERE {which or 'lab_session_id = %(id)s'}".encode(), back)  # noqa: S608
+        for event_id, detail in conn.execute("SELECT event_id, detail FROM evaluation_events WHERE lab_session_id = %(id)s "
+                                             "AND kind IN ('server_down', 'end_now')", back).fetchall():
+            conn.execute("UPDATE evaluation_events SET detail = %s WHERE event_id = %s",
+                         (Jsonb(_moved_back(detail, timedelta(seconds=seconds))), event_id))
+
+
+def _moved_back(detail: Any, by: timedelta) -> Any:
+    """An event's detail with every moment in it by earlier: when the server was gone, when End now came."""
+    if isinstance(detail, dict):
+        return {key: _moved_back(value, by) for key, value in detail.items()}
+    if isinstance(detail, str) and re.match(r"\d{4}-\d\d-\d\dT", detail):
+        return (datetime.fromisoformat(detail) - by).isoformat()
+    return detail
 
 
 def zip_of(files: dict[str, bytes], links: tuple[str, ...] = (), compression: int = zipfile.ZIP_STORED) -> bytes:

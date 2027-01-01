@@ -88,3 +88,24 @@ Settled here:
 - Part 1 is accepted, with the limit of 20 receipts a student and the 15 minutes at most. The development database is not reset; the owner rebuilds it once after the merge.
 - **A full disk leaves a receipt (D-394):** the test first, with the payload's folder and its file refused (ENOSPC): 2 failed, both with "has ended" for the same file sent again; then green. test_sitting_submit.py, test_receipts.py and test_spooled_submit.py 80 passed, 3 skipped. ruff 0, pyright 0. Any OSError of submit() counts, not only ENOSPC: each is the server's own.
 - For E4-8 and C-5a: E4 answers a full disk with 507 and another disk error with 500, so the page sends the same file again after those too, not only after a 503. When E4 itself cannot write the upload into the spool, E2 never sees the file and leaves no receipt.
+
+## Step 5, the controls
+
+- Tests first: tests/e2/test_power_cut.py (20 cases) and test_controls.py (63), with the port's entries in test_ports.py: 84 failed, 7 passed, 81 of them for want of the code. Then app/e2_scheduling/controls.py: 90 passed, 1 failed (the test opened a login inside its own transaction). Then green.
+- **Planted bugs, both caught, each put back byte for byte:** give_time_back adds the lost time to the old end, not to the later of now and that end: 9 of test_power_cut.py failed. A control writes its event in a second transaction: 14 of test_controls.py failed, every control of the lost COMMIT answer among them.
+- Adapted: time_passes() in tests/helpers.py also moves the moments inside the events server_down and end_now. sittings.py's one_a_student(), tell(), push() and close_sockets() are public now, and evaluations.py's record() takes a request_id. No assertion changed.
+- Runs: test_power_cut.py, test_controls.py, test_sittings.py, test_evaluations.py, test_sitting_submit.py, test_ports.py and tests/e4/test_alerts.py: 265 passed (105 s). ruff 0, pyright 0.
+
+Settled here:
+- Ruling: the port's names are lock_sitting() and unlock_sitting(), because E2Service.lock is E2's lock, and release_evaluation(), because release() is E3's in the same tables of calls. The events keep the plan's kinds. If wrong: a rename.
+- Ruling: give_time_back adds up the outages one by one from their events; down_from and down_to only say from when to when nobody has answered. With the two columns alone, two cuts with an hour of work between them would give that hour too.
+- Ruling: an outage ends at the last end of somebody who was writing, and the 90 s are counted in that part: a cut from 11:59 to 14:00 of an exam until 12:00 is one minute, no outage.
+- Ruling: whoever goes on has 60 s at least: after End now's undo, after give_time_back and under a shorter time for the class, where nobody is left less than that, or less than they had.
+- Ruling: undo_end_now stays possible until the cases are out (B), and the class's end moves only if it still lay ahead when End now was pressed.
+- Ruling: reopen() counts from the later of the student's own end and the class's, works after End now, and frees the login. Any other open sitting of that student is a 409, a practice one too: one student is no class, so the teacher can ask them to end it.
+- Ruling: lock, unlock and move always write an event, also when nothing changes. Otherwise a lock that is sent a second time late would lock a student who was unlocked meanwhile.
+- Ruling: the controls are for lab evaluations; a practice one can only move and be cancelled, else 409 "this is for a lab evaluation only".
+- Ruling: an announcement may hold newlines and every character of a script, but no control character and no half of a surrogate pair (400).
+- Ruling: what EV004 or EV005 still refuses inside a control is a 409 in the trigger's words, never a 500.
+- Done early from step 6: the words of evaluation_downtime, evaluation_ended_now and evaluation_extended, since test_alerts.py asks for the words of every kind that is raised.
+- For E4-8: the pages of reopened students learn it by the sitting event; their sockets close only at the hub's own check of the login, up to 60 s later. move() frees the sitting, so end the student's logins before it. Evaluation ids in a path: 404 for an unknown one comes from E2, whose evaluation it is from E4.

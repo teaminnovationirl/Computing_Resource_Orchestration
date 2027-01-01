@@ -39,6 +39,7 @@ from app.common.ports import engines
 from app.common.types import (LOCK_RECENT_S, AdmissionState, Committed, Language, QueueEntry, Refused, RunInput, Snapshot,
                               SubmitRequest, SubmitResult, User, Vector)
 from app.config import Config
+from app.e2_scheduling.controls import Controls
 from app.e2_scheduling.evaluations import EXAM
 from app.e2_scheduling.policy import Policy, as_policy, in_policy_order, oversized, select_fcfs, select_need
 from app.e2_scheduling.queue import JobQueue
@@ -205,7 +206,7 @@ class TimedLock:
         self.release()
 
 
-class E2Service(Sittings):
+class E2Service(Sittings, Controls):
     """E2 for one process (D-77): main.py installs the instance as the E2Port and runs its run_cycle() on
     the one AdmissionLoop (loop.py)."""
 

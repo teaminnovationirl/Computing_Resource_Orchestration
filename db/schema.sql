@@ -104,8 +104,8 @@ CREATE TABLE lab_sessions (
     cases_released_at TIMESTAMPTZ,  -- the one fact that says its hidden cases are out: its teacher or SittingSweep sets it
     created_at        TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     served_until      TIMESTAMPTZ,  -- the server was up then: written every 30 s of an exam, so that a restart knows
-    down_from         TIMESTAMPTZ,  -- for how long it was gone, which stands in these two until somebody gives the
-    down_to           TIMESTAMPTZ,  -- time back
+    down_from         TIMESTAMPTZ,  -- for how long it was gone. These two hold every outage that nobody has answered, from
+    down_to           TIMESTAMPTZ,  -- the first one's start to the last one's end; each alone is a server_down event
     CONSTRAINT lab_sessions_window_ck CHECK (closes_at > opens_at),
     CONSTRAINT lab_sessions_duration_ck CHECK ((kind = 'practice') = (duration_s IS NOT NULL)),
     CONSTRAINT lab_sessions_finite_ck CHECK (isfinite(opens_at) AND isfinite(closes_at)),  -- psycopg loads no infinity

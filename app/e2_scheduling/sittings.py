@@ -12,7 +12,7 @@ import ipaddress
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
-from typing import Any, Final, LiteralString, NamedTuple
+from typing import Any, Final, LiteralString, NamedTuple, TypeVar
 
 import psycopg
 
@@ -23,6 +23,7 @@ from app.common.ports import engines
 from app.common.types import Sitting, User
 from app.e2_scheduling.evaluations import EXAM, NOT_FOUND, PRACTICE, record
 
+T = TypeVar("T")
 FLAGS: Final = ("tab", "blur", "paste")  # what a page counts: tabs switched, focus lost, large pastes (section 13)
 FLAG_MAX: Final = 1000
 FLAGS_MAX: Final = 200  # rows of flags a sitting
@@ -83,14 +84,14 @@ class Sittings:
         during another lab sitting, on a second device and once the sitting has ended."""
         assert_outside_tx("e2.join")
         _only_students(user)
-        return _one_a_student(partial(_enter, user.user_id, lab_session_id, EXAM, token_hash, _address(client_ip)))
+        return one_a_student(partial(_enter, user.user_id, lab_session_id, EXAM, token_hash, _address(client_ip)))
 
     def start(self, user: User, lab_session_id: int) -> Sitting:
         """user's sitting of a practice evaluation: the open one again, else a new one of its full duration. ApiError as
         join(), and 409 during any other open sitting."""
         assert_outside_tx("e2.start")
         _only_students(user)
-        return _one_a_student(partial(_enter, user.user_id, lab_session_id, PRACTICE, None, None))
+        return one_a_student(partial(_enter, user.user_id, lab_session_id, PRACTICE, None, None))
 
     def end_sitting(self, sitting_id: int, by: str) -> Sitting:
         """Ended now, by its student or, when by is anybody else, by staff; one whose time was up ended at its deadline. A
@@ -130,16 +131,16 @@ def _address(client_ip: str) -> str | None:
     return str((ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None) or ip)
 
 
-def _one_a_student(enter: Callable[[], Sitting]) -> Sitting:
-    """enter(), again when another join or start of the same student was first (23505): it then finds that one's sitting. Three
-    tries in all, as retrying() has them."""
+def one_a_student(call: Callable[[], T]) -> T:
+    """call(), which opens a sitting, again when another join or start of the same student was first (23505): it then finds
+    that one's sitting. Three tries in all, as retrying() has them."""
     for _ in range(MAX_TRIES - 1):
         try:
-            return retrying(enter)
+            return retrying(call)
         except psycopg.errors.UniqueViolation as exc:
             if exc.diag.constraint_name not in _ONE_A_STUDENT:
                 raise
-    return retrying(enter)
+    return retrying(call)
 
 
 def _enter(user_id: str, lab_session_id: int, kind: str, login: str | None, address: str | None) -> Sitting:
@@ -167,7 +168,7 @@ def _enter(user_id: str, lab_session_id: int, kind: str, login: str | None, addr
         record(t, lab_session_id, what, user_id, sitting_id)
         t.after_commit(partial(log.info, f"sitting_{what}ed", engine="E2", lab_session_id=lab_session_id,
                                sitting_id=sitting_id, user_id=user_id))
-        _tell(t, user_id, sitting_id, what, started_at)
+        tell(t, user_id, sitting_id, what, started_at)
         return _answer(t, sitting_id)
 
 
@@ -242,22 +243,22 @@ def _end(t: Tx, row: _Row, reason: str, by: str) -> None:
     record(t, row.lab_session_id, "end", actor, row.sitting_id, reason=why)
     t.after_commit(partial(log.info, "sitting_ended", engine="E2", lab_session_id=row.lab_session_id,
                            sitting_id=row.sitting_id, user_id=row.user_id, reason=why, by=actor))
-    _tell(t, row.user_id, row.sitting_id, "end", at)
+    tell(t, row.user_id, row.sitting_id, "end", at)
     if row.kind == EXAM:
-        t.after_commit(partial(_sockets_close, [row.user_id]))
+        t.after_commit(partial(close_sockets, [row.user_id]))
 
 
-def _tell(t: Tx, user_id: str, sitting_id: int, kind: str, at: datetime) -> None:
+def tell(t: Tx, user_id: str, sitting_id: int, kind: str, at: datetime) -> None:
     """The student's own pages, after the COMMIT, on user:<user_id>; they read the sitting again."""
-    t.after_commit(partial(_publish, {"type": "sitting", "sitting_id": sitting_id, "user_id": user_id, "kind": kind,
-                                      "at": at.isoformat()}))
+    t.after_commit(partial(push, {"type": "sitting", "sitting_id": sitting_id, "user_id": user_id, "kind": kind,
+                                  "at": at.isoformat()}))
 
 
-def _publish(event: dict[str, Any]) -> None:
+def push(event: dict[str, Any]) -> None:
     engines().e4.publish(event)
 
 
-def _sockets_close(user_ids: list[str]) -> None:
+def close_sockets(user_ids: list[str]) -> None:
     engines().e4.sittings_ended(user_ids)
 
 
@@ -292,7 +293,7 @@ def _counts(counts: Mapping[str, int]) -> dict[str, int]:
     return {name: counts[name] for name in FLAGS}
 
 
-def _record_flags(sitting_id: int, counts: dict[str, int]) -> bool:
+def _record_flags(sitting_id: int, counts: Mapping[str, Any]) -> bool:
     with tx("E2") as t:
         row = _this(t, sitting_id)
         if row.kind != EXAM or row.ended or row.time_up:

@@ -142,6 +142,15 @@ WORDS: Final[dict[str, Words]] = {
         "A Run or a Submit may or may not have been accepted.", "Look at the job list before it is sent again."),
     "queue_resync": Words(
         "Jobs were missing from the queue and are back.", "Nothing. If this comes often, keep server.log."),
+    "evaluation_downtime": Words(
+        "The server was gone during an evaluation, so its students lost time.",
+        "Give the time back on the evaluation's page. Its hidden cases stay hidden until then."),
+    "evaluation_ended_now": Words(
+        "A teacher ended an evaluation with End now.",
+        "If it was a mistake, undo it on the evaluation's page before its hidden cases come out."),
+    "evaluation_extended": Words(
+        "An evaluation got over 30 minutes more.",
+        "If it was a mistake, extend it by a negative time on its page."),
     # the start's
     "server_restarted": Words(
         "The server program started again and found jobs that were cut off.",

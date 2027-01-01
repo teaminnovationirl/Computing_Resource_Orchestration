@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Final
+from uuid import UUID
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -51,8 +52,8 @@ _CLASSES: Final = "INSERT INTO evaluation_classes (lab_session_id, class_id) SEL
 _TO_PUBLISH: Final = ("SELECT s.status, s.closes_at <= clock_timestamp() FROM lab_sessions s WHERE s.lab_session_id = %s "
                       "AND (s.faculty_id = %s OR %s) FOR NO KEY UPDATE")
 _PUBLISH: Final = "UPDATE lab_sessions SET status = 'published' WHERE lab_session_id = %s"
-_EVENT: Final = ("INSERT INTO evaluation_events (lab_session_id, sitting_id, actor_id, kind, detail) "
-                 "VALUES (%s, %s, %s, %s, %s)")
+_EVENT: Final = ("INSERT INTO evaluation_events (lab_session_id, sitting_id, actor_id, kind, detail, request_id) "
+                 "VALUES (%s, %s, %s, %s, %s, %s)")
 
 
 @dataclass(frozen=True)
@@ -96,9 +97,10 @@ def publish(lab_session_id: int, by: str) -> None:
 
 
 def record(t: Tx, lab_session_id: int, kind: str, actor: str | None, sitting_id: int | None = None,
-           **detail: Any) -> None:
-    """One line of the evaluation's history, in the transaction that does what it says; actor None is the server."""
-    t.execute(_EVENT, (lab_session_id, sitting_id, actor, kind, Jsonb(detail)))
+           request_id: UUID | None = None, **detail: Any) -> None:
+    """One line of the evaluation's history, in the transaction that does what it says; actor None is the server. A control's
+    has the request_id that asked for it."""
+    t.execute(_EVENT, (lab_session_id, sitting_id, actor, kind, Jsonb(detail), request_id))
 
 
 # ---- create() --------------------------------------------------------------------------------------------------------
@@ -152,12 +154,17 @@ def _check_window(new: NewEvaluation) -> None:
         return
     if opens is None or closes is None:
         raise _bad("opens_at" if opens is None else "closes_at", "is missing: a window has a start and an end")
+    check_window(new.kind, opens, closes)
+
+
+def check_window(kind: str, opens: datetime, closes: datetime) -> None:
+    """Whether an evaluation of this kind may run from opens to closes, here and when it moves: ApiError 400."""
     for field, moment in (("opens_at", opens), ("closes_at", closes)):
         if moment.utcoffset() is None:
             raise _bad(field, "needs its offset from UTC, as in 2027-01-15T10:00:00+05:30")
     if closes <= opens:
         raise _bad("closes_at", "must come after opens_at")
-    if new.kind == EXAM and closes - opens > EXAM_LONGEST:
+    if kind == EXAM and closes - opens > EXAM_LONGEST:
         raise _bad("closes_at", "must come at most 6 hours after opens_at")
 
 

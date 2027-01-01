@@ -11,11 +11,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from uuid import UUID
 
 from app.common.db import assert_outside_tx
 from app.common.events import Hub
 from app.common.ports import Engines, install
-from app.common.types import (AdmissionState, AlreadyReleased, Committed, Limits, QueueEntry, Refused, Released,
+from app.common.types import (AdmissionState, AlreadyReleased, Committed, Extended, Limits, QueueEntry, Refused, Released,
                               Sitting, Snapshot, SubmitRequest, SubmitResult, User, Vector)
 
 def s0_free() -> Snapshot:
@@ -73,7 +74,8 @@ class StubE1(_Recorder):
 class StubE2(_Recorder):
     """Records every call; submit returns the scripted submit_results in order and raises an item that is an
     exception; cancel_queued returns cancel_result, or raises it when it is an exception. join, start and end_sitting
-    return sitting, or raise it when it is an exception; bind and record_flags return bound and flagged."""
+    return sitting, or raise it when it is an exception; bind and record_flags return bound and flagged. The teacher's
+    controls return given, sitting, ended or problems, or raise control_error while one is set."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -86,6 +88,10 @@ class StubE2(_Recorder):
         now = datetime(2027, 1, 15, 10, tzinfo=UTC)
         self.sitting: Sitting | Exception = Sitting(1, 7, "exam", now + timedelta(hours=1), None, now)
         self.bound = self.flagged = True
+        self.given = Extended(now + timedelta(hours=1), 1, 0, 0)
+        self.ended = 1
+        self.problems = [12]
+        self.control_error: Exception | None = None
 
     def submit(self, user: User, req: SubmitRequest, source: Path) -> SubmitResult:
         self._record("submit", user, req, source)
@@ -156,6 +162,56 @@ class StubE2(_Recorder):
     def record_flags(self, sitting_id: int, counts: Mapping[str, int]) -> bool:
         self._record("record_flags", sitting_id, counts)
         return self.flagged
+
+    def _control(self, name: str, *args: object) -> None:
+        self._record(name, *args)
+        if self.control_error is not None:
+            raise self.control_error
+
+    def extend(self, lab_session_id: int, seconds: int, by: str, request_id: UUID, user_id: str | None = None) -> Extended:
+        self._control("extend", lab_session_id, seconds, by, request_id, user_id)
+        return self.given
+
+    def give_time_back(self, lab_session_id: int, by: str, request_id: UUID) -> Extended:
+        self._control("give_time_back", lab_session_id, by, request_id)
+        return self.given
+
+    def end_now(self, lab_session_id: int, by: str, request_id: UUID) -> int:
+        self._control("end_now", lab_session_id, by, request_id)
+        return self.ended
+
+    def undo_end_now(self, lab_session_id: int, by: str, request_id: UUID) -> Extended:
+        self._control("undo_end_now", lab_session_id, by, request_id)
+        return self.given
+
+    def reschedule(self, lab_session_id: int, opens_at: datetime, closes_at: datetime, by: str, request_id: UUID) -> None:
+        self._control("reschedule", lab_session_id, opens_at, closes_at, by, request_id)
+
+    def cancel_evaluation(self, lab_session_id: int, by: str, request_id: UUID) -> None:
+        self._control("cancel_evaluation", lab_session_id, by, request_id)
+
+    def lock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None:
+        self._control("lock_sitting", sitting_id, by, request_id)
+
+    def unlock_sitting(self, sitting_id: int, by: str, request_id: UUID) -> None:
+        self._control("unlock_sitting", sitting_id, by, request_id)
+
+    def move(self, sitting_id: int, by: str, request_id: UUID) -> None:
+        self._control("move", sitting_id, by, request_id)
+
+    def reopen(self, sitting_id: int, by: str, request_id: UUID, seconds: int = 0) -> Sitting:
+        self._control("reopen", sitting_id, by, request_id, seconds)
+        return self._sitting()
+
+    def announce(self, lab_session_id: int, text: str, by: str, request_id: UUID) -> None:
+        self._control("announce", lab_session_id, text, by, request_id)
+
+    def release_evaluation(self, lab_session_id: int, results: bool | None, cases: bool, by: str, request_id: UUID) -> None:
+        self._control("release_evaluation", lab_session_id, results, cases, by, request_id)
+
+    def record_publication(self, lab_session_id: int, by: str) -> list[int]:
+        self._control("record_publication", lab_session_id, by)
+        return self.problems
 
 
 class StubE3(_Recorder):

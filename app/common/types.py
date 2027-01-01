@@ -123,6 +123,17 @@ class Sitting:
     server_now: datetime
 
 
+@dataclass(frozen=True)
+class Extended:
+    """What a control that gives time did (PRODUCT_SPEC section 13; E2-8): the end of the evaluation now, and how many
+    sittings go on with a new deadline, were opened again, and were left as they are because their student sits another
+    lab evaluation by now."""
+    closes_at: datetime
+    extended: int
+    reopened: int
+    skipped: int
+
+
 # How far back E2's lock remembers the longest hold and wait for admission_state() (C-1c, a proposal)
 LOCK_RECENT_S: Final = 10.0
 SANDBOX_FAILING: Final = "sandbox failing"  # the reason of a pause that E1's breaker asks for (D-216)
