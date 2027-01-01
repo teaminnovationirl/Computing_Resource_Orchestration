@@ -34,6 +34,7 @@ CASES_OUT = (409, "its hidden cases are out, so nobody can write in it again")
 ENDED_NOW = (409, "it was ended with End now: undo that first")
 IS_OVER = (409, "it is over")
 SAT = (409, "somebody has sat it, so it neither moves nor is cancelled: End now ends it")
+SAT_PRACTICE = (409, "somebody has sat it, so it neither moves nor is cancelled")  # it has no End now
 OTHER_REQUEST = (409, "was used for another control")
 
 
@@ -197,7 +198,7 @@ def test_an_unknown_id_is_404_and_a_practice_evaluation_has_no_such_control(e2: 
     practice = Exam(PRACTICE, student, sitting.sitting_id, sitting.sitting_id)
     before = written(PRACTICE)
     for name, press in CONTROLS.items():
-        says = SAT if name in ("reschedule", "cancel") else (409, "this is for a lab evaluation only")
+        says = SAT_PRACTICE if name in ("reschedule", "cancel") else (409, "this is for a lab evaluation only")
         assert refused(partial(press, e2, practice, uuid4())) == says, name
     assert written(PRACTICE) == before
 
@@ -579,6 +580,21 @@ def test_the_publication_is_recorded_once_and_names_its_problems(e2: E2Service, 
     assert e2.record_publication(it.number, TEACHER) == ids == e2.record_publication(it.number, TEACHER)
     assert [event for event in history(it.number) if event[0] == "published_to_bank"] == [
         ("published_to_bank", TEACHER, {"problems": ids})]
+
+
+def test_a_problem_that_another_exam_still_hides_is_not_said_to_be_published(e2: E2Service, seeded: TempDb):
+    """Two classes sit the same problem at different hours, and the first one's cases are out. Catches a history that says
+    for good that the problems went into the bank, where the database refuses them until the second exam is over too."""
+    first = exam(e2, seeded, "cases out")
+    [(owner, shared)] = rows("SELECT faculty_id, problem_id FROM lab_sessions JOIN evaluation_problems USING (lab_session_id) "
+                             "WHERE lab_session_id = %s", first.number)
+    second = make_evaluation(owner=owner, problems=((shared, 100),))
+    before = written(first.number)
+    assert refused(partial(e2.record_publication, first.number, TEACHER)) == (
+        409, f"problem {shared} is also in another lab evaluation, whose hidden cases are not out yet")
+    assert written(first.number) == before
+    e2.cancel_evaluation(second, TEACHER, uuid4())
+    assert e2.record_publication(first.number, TEACHER) == [shared]
 
 
 # ---- one request twice ---------------------------------------------------------------------------------------------------

@@ -202,10 +202,10 @@ Settled here:
 
 | # | Finding | Status |
 | --- | --- | --- |
-| 1 (90, that it happens 35) | EV004 lets a student join an exam whose cases are out, once the clock went back behind its end; nothing closes that sitting | adopted, pending: EV004 and the words of the refusal |
-| 2 (80) | record_publication() writes that the problems went into the bank when EV003 then refuses, because another exam still hides one of them | adopted, pending: a 409 before the event |
-| 3 (90) | a draft whose end has passed: publish says its end has passed, reschedule says publish it first | adapted, pending: publish's words name the way out; that a draft may move is not in the plan, a note for X-3 |
-| 4 (92) | "End now ends it" for a practice evaluation, which has no End now | adopted, pending: the words; that nothing closes a practice evaluation somebody has started is a question for the owner |
+| 1 (90, that it happens 35) | EV004 lets a student join an exam whose cases are out, once the clock went back behind its end; nothing closes that sitting | adopted, fixed: EV004 and the words of the refusal |
+| 2 (80) | record_publication() writes that the problems went into the bank when EV003 then refuses, because another exam still hides one of them | adopted, fixed: a 409 before the event |
+| 3 (90) | a draft whose end has passed: publish says its end has passed, reschedule says publish it first | adapted, fixed: publish's words name the way out; that a draft may move is not in the plan, a note for X-3 |
+| 4 (92) | "End now ends it" for a practice evaluation, which has no End now | adopted, fixed: the words; that nothing closes a practice evaluation somebody has started is a question for the owner |
 | 5 (75) | after bind() from another computer client_ip still names the old one | a note for E4-8: nothing reads it yet, and bind() needs the address in its port |
 | 6 (50) | an exam takes a problem whose cases another class has seen, and nobody is told | a question for the owner, a note for X-3: one line in the script's and the page's summary |
 | 7 (90) | EV006 watches INSERT alone, so an UPDATE could make a rejudge of a Submit | rejected: no code does it, jobs are E2's own |
@@ -217,6 +217,8 @@ Settled here:
 | 13 (65) | evaluation_events_evaluation_idx serves no query yet | a note for E4-8 |
 | 14 (45) | a student can start and end practice sittings without a limit | a note for E4-8: the per-user rate on both routes |
 | 15 (60) | EV003 has no check among the invariants | a note for X-3 |
+
+- The fixes of pass 2, each with its test first: 4 failed for the findings' reasons, then test_evaluations_ddl, test_sittings, test_controls, test_evaluations and test_add_evaluation 390 passed (107 s), ruff 0, pyright 0 on the whole project.
 
 ### The close
 

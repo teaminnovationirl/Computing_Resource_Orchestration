@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -157,6 +158,23 @@ def test_who_may_not_join_hears_why_and_nothing_is_written(e2: E2Service, seeded
     assert rows("SELECT count(*) FROM sittings") == [(0,)]
     assert rows("SELECT count(*) FROM evaluation_events WHERE sitting_id IS NOT NULL") == [(0,)]
     assert pushed(seeded) == []
+
+
+def test_nobody_joins_once_the_cases_are_out_whatever_the_clock_says(e2: E2Service, seeded: TempDb):
+    """The PC's clock goes back behind the end of an exam whose hidden cases are out. Catches a student who writes beside
+    cases that everybody can read, in a sitting that nothing closes any more, and an answer that it has not opened yet."""
+    exam = make_evaluation(owner=TEACHER)
+    user, sitting, _ = joined(e2, exam)
+    e2.end_sitting(sitting.sitting_id, user.user_id)
+    time_passes(seeded, exam, 3900)
+    e2.release_evaluation(exam, None, True, TEACHER, uuid4())
+    time_passes(seeded, exam, -1800)
+    assert rows("SELECT clock_timestamp() BETWEEN opens_at AND closes_at FROM lab_sessions WHERE lab_session_id = %s",
+                exam) == [(True,)]
+    late = student()
+    assert refused(partial(e2.join, late, exam, login_of(late.user_id), PC)) == IS_OVER
+    assert rows("SELECT count(*) FROM sittings WHERE lab_session_id = %s", exam) == [(1,)]
+    assert_invariants()
 
 
 def test_who_is_in_the_class_at_that_moment_may_join(e2: E2Service, seeded: TempDb):

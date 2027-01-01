@@ -44,7 +44,8 @@ _HAS_ENDED: Final = "SELECT 1 FROM sittings WHERE lab_session_id = %s AND user_i
 _SIT: Final = ("INSERT INTO sittings (lab_session_id, kind, user_id, bound_token_hash, client_ip) "
                "VALUES (%s, %s, %s, %s, %s) RETURNING sitting_id, started_at")
 _WHY_NOT: Final = (
-    "SELECT status, clock_timestamp() >= closes_at, clock_timestamp() < opens_at, roster_only AND NOT EXISTS "
+    "SELECT status, clock_timestamp() >= closes_at OR cases_released_at IS NOT NULL, clock_timestamp() < opens_at, "
+    "roster_only AND NOT EXISTS "
     "(SELECT 1 FROM evaluation_classes JOIN class_members m USING (class_id) "
     "WHERE lab_session_id = s.lab_session_id AND m.user_id = %s) FROM lab_sessions s WHERE lab_session_id = %s")
 # One reading of the clock decides both: whoever ends a sitting after its deadline has ended nothing, and a clock that was

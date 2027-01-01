@@ -99,7 +99,8 @@ _CASES: Final = ("UPDATE lab_sessions SET cases_released_at = %(now)s, closes_at
                  "WHERE lab_session_id = %(id)s")
 _PUBLISHED: Final = ("SELECT 1 FROM evaluation_events WHERE lab_session_id = %s AND sitting_id IS NULL "
                      "AND kind = 'published_to_bank' LIMIT 1")
-_PROBLEMS: Final = "SELECT problem_id FROM evaluation_problems WHERE lab_session_id = %s ORDER BY problem_id"
+_PROBLEMS: Final = ("SELECT problem_id, cases_hidden(problem_id) FROM evaluation_problems WHERE lab_session_id = %s "
+                    "ORDER BY problem_id")
 
 
 class Evaluation(NamedTuple):
@@ -188,7 +189,8 @@ class Controls:
         run_control("release_evaluation", partial(_release, lab_session_id, results, cases, by, request_id))
 
     def record_publication(self, lab_session_id: int, by: str) -> list[int]:
-        """That its problems go into the bank, once its cases are out; the ids for E1's publish_problems()."""
+        """That its problems go into the bank, once its cases are out and no other exam hides one of them; the ids for E1's
+        publish_problems()."""
         return run_control("record_publication", partial(_record_publication, lab_session_id, by))
 
 
@@ -312,7 +314,8 @@ def _only_running(t: Tx, it: Evaluation) -> None:
 
 def _nobody_sat(t: Tx, it: Evaluation) -> None:
     if t.execute(_HAS_SAT, (it.lab_session_id,)).fetchone() is not None:
-        raise ApiError(409, "somebody has sat it, so it neither moves nor is cancelled: End now ends it")
+        raise ApiError(409, "somebody has sat it, so it neither moves nor is cancelled"
+                            f"{': End now ends it' if it.kind == EXAM else ''}")
 
 
 def earlier(t: Tx, it: Evaluation, kind: str, request_id: UUID, asked: dict[str, Any],
@@ -700,7 +703,11 @@ def _record_publication(lab_session_id: int, by: str) -> list[int]:
         only_published(it)
         if not it.cases_out:
             raise ApiError(409, "its hidden cases are not out yet")
-        ids = [row[0] for row in t.execute(_PROBLEMS, (lab_session_id,)).fetchall()]
+        problems = t.execute(_PROBLEMS, (lab_session_id,)).fetchall()
+        for problem_id, hidden in problems:
+            if hidden:  # EV003 would refuse them all, and the event below would stay
+                raise ApiError(409, f"problem {problem_id} is also in another lab evaluation, whose hidden cases are not out yet")
+        ids = [row[0] for row in problems]
         if t.execute(_PUBLISHED, (lab_session_id,)).fetchone() is None:
             record(t, lab_session_id, "published_to_bank", by, problems=ids)
             t.after_commit(partial(log.info, "evaluation_control", engine="E2", kind="published_to_bank",

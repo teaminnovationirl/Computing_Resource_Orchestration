@@ -257,7 +257,8 @@ def test_nobody_else_publishes_it(seeded: TempDb):
 
 @pytest.mark.parametrize(("what", "says"), [
     ("status = 'cancelled'", "cancelled"),
-    ("opens_at = now() - interval '2 hours', closes_at = now() - interval '1 second'", "end has passed"),
+    ("opens_at = now() - interval '2 hours', closes_at = now() - interval '1 second'",
+     "its end has passed, so nobody could sit it: make it again with another window"),
     ("roster_only = true", "a class")], ids=["cancelled", "over", "for its classes, without one"])
 def test_an_evaluation_that_nobody_could_sit_is_not_published(seeded: TempDb, what: str, says: str):
     made = create(TEACHER, exam())

@@ -228,7 +228,7 @@ def _publish(lab_session_id: int, typed: str) -> str | None:
         if status == "cancelled":
             raise ApiError(409, "it was cancelled, and a cancelled evaluation never opens again")
         if over:
-            raise ApiError(409, "its end has passed, so nobody could sit it")
+            raise ApiError(409, "its end has passed, so nobody could sit it: make it again with another window")
         try:
             t.execute(_PUBLISH, (lab_session_id,))
         except psycopg.Error as exc:

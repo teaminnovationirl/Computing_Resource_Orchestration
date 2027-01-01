@@ -623,7 +623,8 @@ CREATE TRIGGER evaluation_problems_guard BEFORE INSERT OR UPDATE ON evaluation_p
     FOR EACH ROW EXECUTE FUNCTION guard_evaluation_problem();
 
 -- 9. EV004: a sitting needs a published evaluation, its window and, with roster_only, a student who is in one of its
--- classes at that moment; the database sets its deadline. A sitting that opens again, reopened or with a later deadline,
+-- classes at that moment, and no cases that are out: a clock that was set back may put its end ahead again. The database
+-- sets its deadline. A sitting that opens again, reopened or with a later deadline,
 -- needs time left and cases that are not out. FOR SHARE makes a join or a reopen take turns with every control, which locks
 -- the evaluation's row first
 CREATE FUNCTION sitting_rules() RETURNS trigger LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
@@ -632,7 +633,8 @@ DECLARE
 BEGIN
     SELECT * INTO v FROM lab_sessions WHERE lab_session_id = NEW.lab_session_id FOR SHARE;
     IF TG_OP = 'INSERT' THEN
-        IF v.status IS DISTINCT FROM 'published' OR clock_timestamp() < v.opens_at OR clock_timestamp() >= v.closes_at THEN
+        IF v.status IS DISTINCT FROM 'published' OR clock_timestamp() < v.opens_at OR clock_timestamp() >= v.closes_at
+           OR v.cases_released_at IS NOT NULL THEN
             RAISE EXCEPTION 'evaluation % is not open for a new sitting', NEW.lab_session_id USING ERRCODE = 'EV004';
         END IF;
         IF v.roster_only AND NOT EXISTS (SELECT 1 FROM evaluation_classes ec JOIN class_members m USING (class_id)
