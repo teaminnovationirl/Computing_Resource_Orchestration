@@ -61,8 +61,9 @@ _REJUDGES: Final = (
     "FROM evaluation_events e WHERE e.lab_session_id = %s AND e.sitting_id IS NULL AND e.kind = 'rejudge' "
     "AND e.detail -> 'problem_id' = to_jsonb(%s::bigint) ORDER BY e.event_id DESC")
 _UNDER_WAY: Final = (
-    "SELECT count(*) FILTER (WHERE job_id >= %s), count(*) FILTER (WHERE state IN ('queued', 'admitted', 'allocated', "
-    "'running')) FROM jobs WHERE lab_session_id = %s AND problem_id = %s AND rejudge_of IS NOT NULL")
+    "SELECT count(*) FILTER (WHERE job_id >= %(first)s), count(*) FILTER (WHERE state IN ('queued', 'admitted', "
+    "'allocated', 'running')), count(*) FILTER (WHERE job_id >= %(first)s AND state = 'queued') FROM jobs "
+    "WHERE lab_session_id = %(id)s AND problem_id = %(problem)s AND rejudge_of IS NOT NULL")
 _JOBS: Final = ("FROM jobs j WHERE j.lab_session_id = %(id)s AND j.problem_id = %(problem)s AND j.rejudge_of IS NOT NULL "
                 "AND j.job_id >= %(first)s AND (%(next)s::bigint IS NULL OR j.job_id < %(next)s) ")
 _MADE: Final = "SELECT j.job_id, j.rejudge_of " + _JOBS + "ORDER BY j.job_id"
@@ -119,7 +120,8 @@ class Rejudge:
 
     def cancel_rejudge(self, lab_session_id: int, problem_id: int, by: str, request_id: UUID) -> int:
         """The newest rejudge of the problem inserts no further job, and those that wait are cancelled; one that runs is
-        judged to its end. How many were cancelled. ApiError 409 when none is under way."""
+        judged to its end. How many were cancelled. ApiError 409 when none is under way. A cancel that was cut off is
+        finished by the same request, or by the next one."""
         span = run_control("cancel_rejudge", partial(_cancel, _Asked(lab_session_id, problem_id, by, request_id)))
         while True:
             with self._holding("rejudge_cancelled", lab_session_id=lab_session_id, problem_id=problem_id, by=by) as line:
@@ -152,7 +154,7 @@ def _batch(service: Rejudge, asked: _Asked) -> int:
         count = 0
         if begun is None:
             only_published(it)
-            if _under_way(t, asked, cancelled_counts=True) is not None:
+            if _under_way(t, asked) is not None:
                 raise ApiError(409, "an earlier rejudge of this problem is not finished: wait for it, or cancel it")
             which["history"] = _one(t, _HISTORY)[0]
             count = _countable(t, service, which, problem, most_s)
@@ -210,14 +212,17 @@ def _span(t: Tx, asked: _Asked, first: int) -> _Span:
     return next(span for span in _spans(t, asked) if span.first == first)
 
 
-def _under_way(t: Tx, asked: _Asked, cancelled_counts: bool) -> _Span | None:
-    """The newest rejudge of the problem, if it has jobs left to insert or to judge; one that was cancelled only counts while
-    a job of it still runs, and only if cancelled_counts."""
+def _under_way(t: Tx, asked: _Asked, to_cancel: bool = False) -> _Span | None:
+    """The newest rejudge of the problem, if it has jobs left to insert or to judge. One that was cancelled counts while a
+    job of it runs; to_cancel, while one waits: then its cancel was cut off after the event."""
     newest = next(iter(_spans(t, asked)), None)
-    if newest is None or (newest.cancelled and not cancelled_counts):
+    if newest is None:
         return None
-    inserted, active = _one(t, _UNDER_WAY, (newest.first, asked.lab_session_id, asked.problem_id))
-    return newest if active > 0 or (inserted < newest.submits and not newest.cancelled) else None
+    inserted, active, waiting = _one(t, _UNDER_WAY, {"first": newest.first, "id": asked.lab_session_id,
+                                                     "problem": asked.problem_id})
+    if newest.cancelled:
+        return newest if (waiting if to_cancel else active) > 0 else None
+    return newest if active > 0 or inserted < newest.submits else None
 
 
 def _jobs_of(t: Tx, asked: _Asked, span: _Span) -> list[tuple[int, int]]:
@@ -243,7 +248,7 @@ def _cancel(asked: _Asked) -> _Span:
         done = earlier(t, it, "rejudge_cancelled", request_id, about)
         if done is not None:
             return _span(t, asked, done["first"])
-        span = _under_way(t, asked, cancelled_counts=False)
+        span = _under_way(t, asked, to_cancel=True)
         if span is None:
             raise ApiError(409, "no rejudge of this problem is under way", "problem_id")
         did(t, it, "rejudge_cancelled", by, request_id, about, {"first": span.first})

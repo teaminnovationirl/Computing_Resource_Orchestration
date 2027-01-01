@@ -20,7 +20,7 @@ import pytest
 from app.common.clock import FakeClock
 from app.common.db import Tx, tx
 from app.common.types import SubmitRequest, User
-from app.e2_scheduling import E2Service, sweep
+from app.e2_scheduling import E2Service, service, sweep
 from app.e2_scheduling.service import insert_job
 from app.e2_scheduling.sweep import SittingSweep
 from tests.helpers import (TempDb, assert_invariants, assert_queue_is_the_queued_rows, crowd, job_history, job_state, later,
@@ -151,6 +151,22 @@ def test_more_time_for_the_class_begins_them_again(e2: E2Service, seeded: TempDb
         minutes_pass(clock, 15)
         assert reason(sitting_id) == "deadline" and not out(evaluation)
         minutes_pass(clock, 0.5)
+        assert out(evaluation)
+
+
+def test_an_undo_that_is_ended_again_before_the_next_tick_begins_them_again(e2: E2Service, seeded: TempDb, clock: FakeClock):
+    """Catches cases that come out a few minutes after the End now that counts, when its teacher may still undo it: once out,
+    they stay out."""
+    evaluation = make_evaluation(opens_s=-3600, closes_s=3600, owner=TEACHER)
+    sit(evaluation, make_user("student"))
+    with sweeping(e2, clock):
+        e2.end_now(evaluation, TEACHER, uuid4())
+        minutes_pass(clock, 10)
+        e2.undo_end_now(evaluation, TEACHER, uuid4())
+        e2.end_now(evaluation, TEACHER, uuid4())
+        minutes_pass(clock, 14.5)
+        assert not out(evaluation)
+        minutes_pass(clock, 1.5)
         assert out(evaluation)
 
 
@@ -320,6 +336,46 @@ def test_the_end_of_a_sitting_wakes_the_sweep(e2: E2Service, seeded: TempDb, clo
         clock.wait_for_waiters(1)
         e2.end_sitting(sitting_id, student)
         assert not e2.sitting_ended.is_set()  # a repeat ends nothing, and wakes nobody
+
+
+def test_e2s_lock_held_elsewhere_holds_up_no_exam(e2: E2Service, seeded: TempDb, clock: FakeClock,
+                                                  monkeypatch: pytest.MonkeyPatch, json_log: Path):
+    """Queued Runs need E2's lock, exams do not. Catches a sweep that waits for it without an end, or before the exams were
+    looked at: nobody's sitting ends, and after 90 s the next look notes an outage that never was."""
+    running, (_, ended) = make_evaluation(opens_s=-3600, closes_s=3600, owner=TEACHER), finished(seeded)
+    student = make_user("student")
+    sitting_id = sit(running, student)
+    job_id = job_of(e2, sitting_id)
+    e2.end_sitting(sitting_id, student)
+    seen: list[str | None] = []
+    real = e2.cancel_ended_runs
+
+    def cancel_ended_runs() -> int:
+        seen.append(reason(ended))
+        return real()
+
+    monkeypatch.setattr(e2, "cancel_ended_runs", cancel_ended_runs)
+    monkeypatch.setattr(service, "ENDED_RUNS_WAIT_S", 0.05, raising=False)
+    e2.lock.acquire()
+    try:
+        with sweeping(e2, clock) as thread:
+            assert seen == ["deadline"] and job_state(job_id) == "queued"
+            failing = thread.failing()
+            assert failing is not None and failing.still
+            [(served,)] = rows("SELECT served_until FROM lab_sessions WHERE lab_session_id = %s", running)
+            minutes_pass(clock, 0.5)
+            assert rows("SELECT served_until > %s FROM lab_sessions WHERE lab_session_id = %s", served, running) == [(True,)]
+            e2.lock.release()
+            try:
+                minutes_pass(clock, 0.5)
+            finally:
+                e2.lock.acquire()
+            failing = thread.failing()
+            assert job_state(job_id) == "cancelled" and failing is not None and not failing.still
+    finally:
+        e2.lock.release()
+    [failed] = logged(json_log, "sitting_sweep_failed")
+    assert "lock" in failed["error"]
 
 
 # ---- the thread ------------------------------------------------------------------------------------------------------------

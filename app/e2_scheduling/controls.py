@@ -238,7 +238,8 @@ def _note_outage(t: Tx, it: Evaluation, since: datetime, until: datetime) -> Eva
     tell_all(t, it, "server_down")
     _alert("evaluation_downtime", t, f"evaluation {it.lab_session_id}: {math.ceil((until - since) / timedelta(minutes=1))} "
                                      "min of its time")
-    return it._replace(down_from=it.down_from or since, down_to=until)
+    # min and max: a clock that was set back may put this one before the one that still waits
+    return it._replace(down_from=min(it.down_from or since, since), down_to=max(it.down_to or until, until))
 
 
 def close_sittings(t: Tx, sitting_ids: list[int], reason: str, by: str | None, now: datetime) -> None:
@@ -431,7 +432,8 @@ def _give_time_back(lab_session_id: int, by: str, request_id: UUID) -> Extended:
             return _extended(done)
         _only_running(t, it)
         if it.down_from is None:
-            raise ApiError(409, "the server was not gone during this evaluation, so there is no time to give back")
+            raise ApiError(409, f"no outage waits for its time back: one of {GONE.seconds} seconds of the exam or less, or after "
+                                "everybody who had joined had ended, is not counted. Extend the class to give it more time")
         gaps: list[tuple[datetime, datetime]] = [(row[0], row[1]) for row in
                                                  t.execute(_GAPS, (lab_session_id, it.down_from)).fetchall()]
 

@@ -25,6 +25,7 @@ TITLE_MAX: Final = 200
 PROBLEMS_MAX: Final = 20
 POINTS_MAX: Final = 1000
 CLASSES_MAX: Final = 10  # proposal (D-388)
+YEARS: Final = range(2000, 2101)  # of a window: another one is a slip, and not every date can be shown in local time
 EXAM_LONGEST: Final = timedelta(hours=6)  # an extension may go past it once the exam is published
 DURATION_S: Final = (300, 21600)          # of a practice sitting
 LANGUAGES: Final = ("c", "cpp", "java", "py")
@@ -162,6 +163,8 @@ def check_window(kind: str, opens: datetime, closes: datetime) -> None:
     for field, moment in (("opens_at", opens), ("closes_at", closes)):
         if moment.utcoffset() is None:
             raise _bad(field, "needs its offset from UTC, as in 2027-01-15T10:00:00+05:30")
+        if moment.year not in YEARS:
+            raise _bad(field, f"must be in the years {YEARS[0]} to {YEARS[-1]}")
     if closes <= opens:
         raise _bad("closes_at", "must come after opens_at")
     if kind == EXAM and closes - opens > EXAM_LONGEST:

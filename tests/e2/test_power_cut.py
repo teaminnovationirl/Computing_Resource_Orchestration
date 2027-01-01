@@ -24,7 +24,8 @@ from app.e2_scheduling.controls import settle
 from tests.helpers import TempDb, assert_invariants, logged, login_of, make_evaluation, make_user, sit, time_passes
 
 TEACHER, PRACTICE = "FAC001", 8  # db/demo.sql's
-NO_OUTAGE = (409, "the server was not gone during this evaluation, so there is no time to give back")
+NO_OUTAGE = (409, "no outage waits for its time back: one of 90 seconds of the exam or less, or after everybody who had joined "
+                  "had ended, is not counted. Extend the class to give it more time")
 ENDED_NOW = (409, "it was ended with End now: undo that first")
 
 
@@ -229,6 +230,19 @@ def test_what_is_no_outage_is_not_counted(day: Day, case: str):
     assert day.outage() == (None, None) and day.alerts() == []
     assert refused(day.give) == NO_OUTAGE
     assert rows("SELECT count(*) FROM evaluation_events WHERE kind = 'server_down'") == [(0,)]
+
+
+def test_a_clock_set_back_between_two_outages_keeps_both(day: Day):
+    """The first is not answered when the PC's clock goes back an hour and the server is gone again. Catches an end before
+    its start, which the database refuses: every look at the exam would fail from then on, and nobody's sitting end."""
+    _, writing = day.student()
+    day.cut("11:30", "11:35")
+    day.at("10:30")
+    day.look()
+    day.cut("10:35", "10:50")
+    assert day.outage() == ("10:35", "11:35")
+    assert day.told(day.give().closes_at) == "12:20" and day.of(writing) == ("12:20", None)
+    assert_invariants()
 
 
 def test_an_exam_that_nobody_could_join_gets_its_time_too(day: Day):

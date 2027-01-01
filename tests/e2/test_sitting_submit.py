@@ -629,6 +629,40 @@ def test_a_submit_that_a_full_disk_kept_out_counts_as_of_its_first_arrival(
     assert_invariants(settled=True)
 
 
+@pytest.mark.parametrize("fails", [1, 2])
+def test_a_disk_that_fails_before_the_file_is_known_leaves_a_receipt_too(
+        e2_stubbed: E2Service, seeded: TempDb, db_clock: OffsetClock, spool: Spool, tmp_path: Path, json_log: Path,
+        monkeypatch: pytest.MonkeyPatch, fails: int):
+    """D-394: a receipt goes by the file's hash, and here the upload cannot be read for it, once or for good. Catches a
+    Submit that the server lost with no receipt, and one with no line to find it by."""
+    e2 = e2_stubbed
+    user, sitting_id = seat()
+    at = replace(SUBMIT, sitting_id=sitting_id)
+    time_passes(seeded, EXAM, left(sitting_id) - 30)
+    real, reads = Path.read_bytes, []
+    uploads = (tmp_path / "spool").resolve()
+
+    def read_bytes(self: Path) -> bytes:
+        if self.parent == uploads:
+            reads.append(1)
+            if len(reads) <= fails:
+                raise OSError(errno.EIO, "Input/output error")
+        return real(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read_bytes)
+        with pytest.raises(OSError, match="Input/output error"):
+            e2.submit(user, at, spool(C))
+    assert rows("SELECT count(*) FROM jobs") == [(0,)] and len(e2._receipts) == 2 - fails
+    assert turned_away(json_log) == [("WARNING", "disk", sitting_id, 12, None, fails == 1)]
+    later(seeded, db_clock, EXAM, 60)
+    if fails == 1:
+        assert e2.submit(user, at, spool(C)).need_class == 1
+    else:
+        assert refused(e2, user, at, spool(C)) == HAS_ENDED
+    assert_invariants(settled=True)
+
+
 @pytest.mark.parametrize(("judged_s", "again", "after_s", "counts"), [
     (40, False, 1, True), (200, False, 119, True), (200, False, 121, False), (200, True, 119, True), (901, False, 0, False)],
     ids=["soon after it", "119 s after 200 s", "121 s after 200 s", "sent again meanwhile", "over 15 min"])

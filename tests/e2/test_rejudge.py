@@ -239,6 +239,37 @@ def test_a_cancel_takes_what_still_waits(e2: E2Service, seeded: TempDb, json_log
     assert_invariants()
 
 
+@pytest.mark.parametrize("batches", [0, 1])
+def test_a_cancel_that_was_cut_off_is_finished_by_the_next_press(e2: E2Service, seeded: TempDb,
+                                                                 monkeypatch: pytest.MonkeyPatch, batches: int):
+    """The server stops after the cancel's event, or after its first 50 jobs. The teacher's page has forgotten the request
+    and sends a new one. Catches a 409 that says no rejudge is under way while the rest of its jobs wait to be judged."""
+    evaluation = crowd(seeded, 120)
+    judged(seeded, evaluation)
+    problem_id, request_id = problem_of(evaluation), uuid4()
+    made = e2.rejudge(evaluation, problem_id, TEACHER, uuid4())
+    real, done = rejudge._take_back, []  # noqa: SLF001
+
+    def until(*args: Any) -> Any:
+        if len(done) == batches:
+            raise RuntimeError("the server stops")
+        done.append(1)
+        return real(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rejudge, "_take_back", until)
+        with pytest.raises(RuntimeError, match="the server stops"):
+            e2.cancel_rejudge(evaluation, problem_id, TEACHER, uuid4())
+    assert refused(lambda: e2.rejudge(evaluation, problem_id, TEACHER, uuid4())) == UNFINISHED
+    for _ in range(2):
+        assert e2.cancel_rejudge(evaluation, problem_id, TEACHER, request_id) == 120
+    assert {row[0] for row in of(made, "state::text")} == {"cancelled"} and len(e2.queue) == 0
+    assert refused(lambda: e2.cancel_rejudge(evaluation, problem_id, TEACHER, uuid4())) == NOTHING_TO_CANCEL
+    assert len(e2.rejudge(evaluation, problem_id, TEACHER, uuid4())) == 120
+    assert_queue_is_the_queued_rows(e2.queue)
+    assert_invariants()
+
+
 def test_a_cancel_between_two_batches_ends_the_rejudge(e2: E2Service, seeded: TempDb, monkeypatch: pytest.MonkeyPatch):
     """Question 6. Catches the second hundred that comes after the cancel has looked."""
     evaluation = crowd(seeded, 250)

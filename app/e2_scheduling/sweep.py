@@ -1,7 +1,8 @@
 """SittingSweep (slice E2-8, docs/plans/E2-8.md section 4): the one thread that ends what its time has ended. It looks when it
 starts, every TICK_S and when a sitting ends:
 
-1. One read: which lab evaluations run or have just ended, and whether practice sittings or queued Runs wait for it.
+1. One read: which lab evaluations run or have just ended, and whether practice sittings or queued Runs wait for it. The
+   exams come first, the Runs last: they alone need E2's lock, which may be held for long.
 2. settle() for each such evaluation, a transaction of its own: an outage is noted, and the sittings whose time is up end.
 3. Once the server was up for CASES_AFTER_S after the last sitting of an exam, its hidden cases come out.
 4. Expired practice sittings end, PRACTICE_BATCH a transaction.
@@ -9,11 +10,12 @@ starts, every TICK_S and when a sitting ends:
 
 CASES_AFTER_S is counted on this process's own clock, while it looks: in those minutes a teacher may still undo End now, extend
 the class or give time back, and cannot while the server is gone. So a restart, a tick that comes late and one that fails begin
-them again.
+them again, and so does another end: End now that was undone and pressed again between two ticks.
 """
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 from functools import partial
 from typing import Final, NamedTuple, Protocol
 
@@ -33,20 +35,21 @@ PRACTICE_BATCH: Final = 200
 _NEEDS: Final = """
 SELECT 'exam', s.lab_session_id,
        w.open OR s.closes_at > c.now OR s.served_until IS NULL OR s.served_until < s.closes_at,
-       s.closes_at <= c.now AND s.down_from IS NULL AND w.sat AND NOT w.writing
+       s.closes_at <= c.now AND s.down_from IS NULL AND w.sat AND NOT w.writing, greatest(s.closes_at, w.last_end)
   FROM (SELECT clock_timestamp() AS now) c
   JOIN lab_sessions s ON s.kind = 'exam' AND s.status = 'published' AND s.cases_released_at IS NULL AND s.opens_at <= c.now
  CROSS JOIN LATERAL (SELECT count(*) > 0 AS sat, count(*) FILTER (WHERE ended_at IS NULL) > 0 AS open,
-                            count(*) FILTER (WHERE ended_at IS NULL AND deadline > c.now) > 0 AS writing
+                            count(*) FILTER (WHERE ended_at IS NULL AND deadline > c.now) > 0 AS writing,
+                            max(coalesce(ended_at, deadline)) AS last_end
                        FROM sittings WHERE lab_session_id = s.lab_session_id) w
 UNION ALL
-SELECT 'practice', 0, true, false
+SELECT 'practice', 0, true, false, NULL
  WHERE EXISTS (SELECT 1 FROM sittings WHERE ended_at IS NULL AND kind = 'practice' AND deadline <= clock_timestamp())
 UNION ALL
-SELECT 'runs', 0, true, false
+SELECT 'runs', 0, true, false, NULL
  WHERE EXISTS (SELECT 1 FROM jobs j JOIN sittings s USING (sitting_id)
                 WHERE j.state = 'queued' AND j.type_code = 'code_run' AND s.ended_at IS NOT NULL)
- ORDER BY 2"""
+ ORDER BY 1, 2"""
 _EXPIRED_PRACTICE: Final = (
     "SELECT sitting_id FROM sittings WHERE ended_at IS NULL AND kind = 'practice' AND deadline <= %s "
     "ORDER BY sitting_id LIMIT %s FOR NO KEY UPDATE")
@@ -68,6 +71,12 @@ class _Needs(NamedTuple):
     lab_session_id: int
     look: bool           # settle() has something to do
     over: bool           # the cases may come out once CASES_AFTER_S has passed
+    end: datetime | None  # an exam's last end, of its window or of a sitting
+
+
+class _Over(NamedTuple):
+    end: datetime | None
+    since: float         # when this thread first saw it
 
 
 class SittingSweep(threading.Thread):
@@ -80,7 +89,7 @@ class SittingSweep(threading.Thread):
         self._service = service
         self._clock = clock
         self._stopping = threading.Event()  # not _stop: threading.Thread has a method of that name
-        self._over: dict[int, float] = {}   # since when each evaluation that waits for its cases is over; only this thread's
+        self._over: dict[int, _Over] = {}   # each evaluation that is over and waits for its cases; only this thread's
         self._failure: tuple[str, str] | None = None  # of the failure last logged
         self._failed_ticks = 0
         self._failed_since = 0.0
@@ -131,8 +140,9 @@ class SittingSweep(threading.Thread):
             self._over.clear()
             self._failed(exc, 1)
             return
-        over = {one.lab_session_id for one in needs if one.over}
-        self._over = {number: self._over.get(number, now) for number in over}  # one that goes on again begins anew
+        before = self._over  # one that goes on again begins anew, also when it has ended again by now
+        self._over = {one.lab_session_id: was if (was := before.get(one.lab_session_id)) is not None and was.end == one.end
+                      else _Over(one.end, now) for one in needs if one.over}
         failures: list[Exception] = []
         for one in needs:
             if self._stopping.is_set():
@@ -154,7 +164,7 @@ class SittingSweep(threading.Thread):
                 pass
         elif one.what == "runs":
             self._service.cancel_ended_runs()
-        elif number in self._over and now - self._over[number] >= CASES_AFTER_S:
+        elif number in self._over and now - self._over[number].since >= CASES_AFTER_S:
             del self._over[number]  # released, or no longer over: then it begins anew
             retrying(partial(_release, number))
         elif one.look:
@@ -186,7 +196,7 @@ class SittingSweep(threading.Thread):
         self._failed_ticks = 0
 
 
-def _needs() -> list[tuple[str, int, bool, bool]]:
+def _needs() -> list[tuple[str, int, bool, bool, datetime | None]]:
     with tx("E2") as t:
         return t.execute(_NEEDS).fetchall()
 

@@ -166,3 +166,58 @@ Settled here:
 - Ruling: of one control sent twice the order is read from the event's actor (two teachers send it), of two joins with one login from the address that was kept: both got the same answer, so nothing else tells them apart.
 - Ruling: the sweep's side is what a tick does for one exam (_settle, _release), not a whole tick, which would look at the exams of all earlier turns too.
 - Runs: test_evaluation_races.py 22 passed of 26 (120 s), then the 4 corrected tests 4 passed (43 s); test_sittings.py, test_rejudge.py, test_power_cut.py, test_sitting_sweep.py, test_sitting_submit.py and test_controls.py 194 passed (126 s). ruff 0, pyright 0.
+
+## Step 10, the close
+
+### Review pass 1: pr-review-toolkit:code-reviewer (Opus 5.6, effort high), once over main...3c0a097
+
+18 findings, none critical; the number in brackets is its confidence. Fixed is only what the owner named: lost data, a broken exam, a hole, a stopped server, something false told to a user.
+
+| # | Finding | Status |
+| --- | --- | --- |
+| 1 (80) | an outage is not counted once everybody who had joined has ended, though others could still come, and give_time_back then says "the server was not gone", which is false | adapted: the words are fixed (fixed); the rule is the approved plan's (question 1), so the owner decides it |
+| 2 (80) | the sweep does Runs before exams, and waits for E2's lock without limit: a lock held for over 90 s stops every settle(), and the next one notes an outage that never was | adopted, fixed. That a Run of a sitting closed by the same tick goes at the next one, 30 s later: accepted, it costs capacity only |
+| 3 (78) | a cancel of a rejudge that is cut off after its event cannot be finished by a new press: 409 "no rejudge is under way" while its jobs wait | adopted, fixed |
+| 4 (85) | a disk error while the file is hashed leaves no receipt and no line | adapted, fixed: hashed once more when the Submit is turned away |
+| 5 (85) | undo and End now again between two ticks: the 15 minutes do not begin anew, and the cases come out early, for good | adopted, fixed |
+| 6 (65) | a clock set back during an unanswered outage: down_to before down_from, and every look at that exam fails | adopted, fixed |
+| 7 (75) | add_evaluation.py with the year 3027 or 9999: a traceback after the draft was added, against its own words | adopted, fixed: years outside 2000 to 2100 are a 400 |
+| 8 (80) | a number of over 4,300 digits in that file is a traceback | rejected: nothing is written, and staff wrote the file |
+| 9 (75) | ip_range "10.1.0.0/255.255.0.0" passes the check and PostgreSQL refuses it | rejected here, a note for X-3: nothing is stored and the script says so |
+| 10 (60) | a Submit that arrived before the teacher locked the sitting is refused and not remembered | rejected: the plan lists the 409, and a lock is the teacher's will; told to the owner |
+| 11 (60) | after a lost COMMIT answer the same file may become a second job once the first was judged | rejected: no verdict is lost, one of 30 Submits is |
+| 12 (70) | the schema lets a published evaluation lose its last problem before the first sitting | rejected here, a note for X-3: no code does it |
+| 13 (50) | "it is over" when the class is shortened while one student with more time writes | rejected: the refusal is right |
+| 14 (55) | two controls of two exams with shared students may take the sittings in opposite orders | rejected: 40P01 runs again, and nothing was sent before |
+| 15 (50) | nothing watches a sweep that hangs | rejected: E2's lock and the database have their own alerts, and 2 bounds the wait |
+| 16 (35) | a login that is just being bound can be dropped by another login of the same student | a note for E4-8 |
+| 17 (40) | a rejudge's job of a lost worker counts as ended for a moment | rejected: double work at most |
+| 18 (70) | until E2-9 a large rejudge goes ahead of an exam's Submits once it has waited 60 s | a note for E2-9 and C-4: no large rejudge during an exam |
+
+- The fixes of pass 1, each with its test first: 22 failed for the findings' reasons, then the six files 204 passed (128 s), ruff 0, pyright 0. 1: the 409's words name what is not counted. 2: exams first, Runs last, and 10 s at most for E2's lock, then the tick counts as failed. 3: the next press finishes a cancel that was cut off. 4: hashed once more, and the line in any case. 5: the 15 minutes belong to one end. 6: the smaller start, the larger end. 7: years 2000 to 2100.
+
+### Review pass 2: backend-design:schema-reviewer (Opus 5.6, effort high), once over main...3c0a097
+
+15 findings; no lost data, no deadlock, no stopped server.
+
+| # | Finding | Status |
+| --- | --- | --- |
+| 1 (90, that it happens 35) | EV004 lets a student join an exam whose cases are out, once the clock went back behind its end; nothing closes that sitting | adopted, pending: EV004 and the words of the refusal |
+| 2 (80) | record_publication() writes that the problems went into the bank when EV003 then refuses, because another exam still hides one of them | adopted, pending: a 409 before the event |
+| 3 (90) | a draft whose end has passed: publish says its end has passed, reschedule says publish it first | adapted, pending: publish's words name the way out; that a draft may move is not in the plan, a note for X-3 |
+| 4 (92) | "End now ends it" for a practice evaluation, which has no End now | adopted, pending: the words; that nothing closes a practice evaluation somebody has started is a question for the owner |
+| 5 (75) | after bind() from another computer client_ip still names the old one | a note for E4-8: nothing reads it yet, and bind() needs the address in its port |
+| 6 (50) | an exam takes a problem whose cases another class has seen, and nobody is told | a question for the owner, a note for X-3: one line in the script's and the page's summary |
+| 7 (90) | EV006 watches INSERT alone, so an UPDATE could make a rejudge of a Submit | rejected: no code does it, jobs are E2's own |
+| 8 (70) | roster_only is false by default, the open side | a note for X-3: create() always sets it |
+| 9 (80) | shortening an exam after the clock went back by an hour can be a 500 | rejected: nothing is written |
+| 10 (45) | no index gives a rejudge's batches their order | a note for C-4, to be measured |
+| 11 (60) | three reads take the clock before they wait for the lock | rejected: 5 s at most, and no Submit |
+| 12 (85) | demo.sql publishes evaluation 8 without its event | a note for E4-8, which shows the history |
+| 13 (65) | evaluation_events_evaluation_idx serves no query yet | a note for E4-8 |
+| 14 (45) | a student can start and end practice sittings without a limit | a note for E4-8: the per-user rate on both routes |
+| 15 (60) | EV003 has no check among the invariants | a note for X-3 |
+
+### The close
+
+- The hand check of the plan's section 8, first run, on a clean checkout of 3c0a097: the demo, the smoke and 12 Runs on Docker passed. The server was killed 78 s before the exam's end, which by the rule of step 5 (90 s of exam time) is no outage: nothing was noted, and give_time_back said "the server was not gone during this evaluation". The same false words as in finding 1; to be run again with a longer cut.

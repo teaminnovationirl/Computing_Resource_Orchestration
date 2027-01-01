@@ -96,6 +96,7 @@ REPLACED: Final = "replaced by a Submit"  # the cancel reason of a Run a Submit 
 _STATE: Final = "SELECT state FROM jobs WHERE job_id = %s"
 ENDED: Final = "its sitting has ended"  # the cancel reason of a Run that nobody reads any more (E2-8)
 ENDED_RUNS_BATCH: Final = 50
+ENDED_RUNS_WAIT_S = 10.0  # for E2's lock: whoever cancels them, SittingSweep, has exams to look after every 30 s
 # Never a Submit: one that arrived in time counts (D-209)
 _ENDED_RUNS: Final = (
     "SELECT j.job_id, j.type_code, j.payload_path FROM jobs j JOIN sittings s USING (sitting_id) "
@@ -316,6 +317,8 @@ class E2Service(Sittings, Controls, Rejudge):
             # Not the user's: a source outside the spool, the database, the disk. _write_payload() has removed
             # any folder it made, so none is named here.
             log.exception("submit_failed", engine="E2", user_id=user.user_id, payload_path=None)
+            if sent is None and isinstance(exc, OSError):
+                sent = self._sent_after_all(user.user_id, req, source)
             self._turned_away(sent, arrived, exc)
             raise
         resolved = replace(req, cpu_millicores=accepted.vector.cpu_millicores, ram_mib=accepted.vector.ram_mib,
@@ -387,11 +390,21 @@ class E2Service(Sittings, Controls, Rejudge):
     def _sent(self, user_id: str, req: SubmitRequest, spooled: object) -> Sent | None:
         """What names a sitting's Submit, None for every other request and for one that validate() refuses by these fields.
         Worked out first, from the upload in the spool: a database that is down may be the next thing it meets."""
-        if not (req.workload_type == CODE_EVAL and type(req.sitting_id) is int and type(req.problem_id) is int
-                and isinstance(spooled, Path)):
+        if not (_of_a_sitting(req) and isinstance(spooled, Path)):
             return None
         digest = digest_of(spooled, self._config.source_max_bytes)
-        return None if digest is None else Sent(user_id, req.sitting_id, req.problem_id, digest)
+        return None if digest is None else Sent(user_id, cast(int, req.sitting_id), cast(int, req.problem_id), digest)
+
+    def _sent_after_all(self, user_id: str, req: SubmitRequest, source: Path) -> Sent | None:
+        """_sent() once more, when the disk failed before the upload was hashed: the receipt goes by its hash. If that fails
+        too there is no receipt, and the line that says so."""
+        try:
+            return self._sent(user_id, req, self._spooled(source))
+        except (OSError, ValueError):  # ValueError: the upload is not found any more
+            if _of_a_sitting(req):
+                log.warning("sitting_submit_turned_away", engine="E2", user_id=user_id, sitting_id=req.sitting_id,
+                            problem_id=req.problem_id, job_id=None, receipt=False, why="disk")
+            return None
 
     def _turned_away(self, sent: Sent | None, arrived: float, why: BaseException) -> None:
         """The receipt and the line of a sitting's Submit that nothing of its own kept out (D-209, R3): a 503, a database
@@ -466,10 +479,11 @@ class E2Service(Sittings, Controls, Rejudge):
 
     def cancel_ended_runs(self) -> int:
         """SittingSweep's: the queued Runs of every sitting that has ended leave the queue, whoever ended it, ENDED_RUNS_BATCH
-        a transaction; between two of them others get E2's lock. How many."""
+        a transaction; between two of them others get E2's lock. How many. TimeoutError when the lock is not free within
+        ENDED_RUNS_WAIT_S: the rest go at the next call."""
         total = 0
         while True:
-            with self._holding("ended_runs_cancelled") as line:
+            with self._holding("ended_runs_cancelled", within_s=ENDED_RUNS_WAIT_S) as line:
                 line.update(retrying(partial(self._cancel_ended_once, line)))
             self._drain_drops()
             cancelled = cast(int, line["cancelled"])
@@ -661,7 +675,7 @@ class E2Service(Sittings, Controls, Rejudge):
 
     @contextmanager
     def _holding(self, event: str, refusals: tuple[type[Exception], ...] = (NotFound, IllegalTransition),
-                 warn_on: tuple[str, ...] = (), **fields: object) -> Iterator[dict[str, object]]:
+                 warn_on: tuple[str, ...] = (), within_s: float = -1, **fields: object) -> Iterator[dict[str, object]]:
         """E2's lock for one public call (D-104). Refused inside a transaction (a caller holding row locks must
         never wait for it) and inside an admission cycle on the cycle's own thread (a hook re-entering the RLock
         would act on jobs the cycle still holds); taken before any tx() and held to the end, hooks included.
@@ -669,13 +683,16 @@ class E2Service(Sittings, Controls, Rejudge):
         held_ms as run_cycle() writes them: INFO (WARNING for an outcome in warn_on); WARNING with outcome
         refused for one of refusals, the caller's mistake; ERROR with the traceback for anything else, outcome
         commit_unknown when the body had finished (the failure came at COMMIT, so the move may have committed)
-        or failed. The error goes on to the caller."""
+        or failed. The error goes on to the caller. TimeoutError, and no line, when the lock is not free within within_s
+        seconds; -1 waits without an end."""
         assert_outside_tx(f"e2.{event}")
         if self._cycle_thread == threading.get_ident():
             raise RuntimeError(f"e2.{event} called inside an admission cycle on its own thread (from a hook such as "
                                "dispatch): call it once the cycle has returned (D-104)")
         asked = self._clock.monotonic()
-        with self.lock:
+        if not self.lock.acquire(timeout=within_s):
+            raise TimeoutError(f"e2.{event}: E2's lock was not free within {within_s:g} s")
+        try:
             start = self._clock.monotonic()
             line: dict[str, object] = dict(fields)
 
@@ -695,6 +712,8 @@ class E2Service(Sittings, Controls, Rejudge):
                 raise
             emit = log.warning if line.get("outcome") in warn_on else log.info
             emit(event, engine="E2", **ended())
+        finally:
+            self.lock.release()
 
     def _requeue_once(self, job_id: int, line: dict[str, object]) -> dict[str, object]:
         """One tx("E2") of requeue(). The job row stays locked until COMMIT, so its state, retry_count and
@@ -1083,6 +1102,11 @@ def _refusing(type_code: str, rows: list[tuple[int, str, str, str]]) -> int | No
     refused_by = REFUSED_BY.get(type_code, ())
     ids = [job_id for job_id, code, _state, _path in rows if code in refused_by]
     return min(ids) if ids else None
+
+
+def _of_a_sitting(req: SubmitRequest) -> bool:
+    """Whether req is a sitting's Submit, by fields that validate() would take."""
+    return req.workload_type == CODE_EVAL and type(req.sitting_id) is int and type(req.problem_id) is int
 
 
 def _still_running(job_id: int) -> ApiError:

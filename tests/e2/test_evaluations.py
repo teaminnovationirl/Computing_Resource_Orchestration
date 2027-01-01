@@ -109,6 +109,8 @@ def test_the_largest_evaluation_is_taken(seeded: TempDb):
     ({"opens_at": datetime(2027, 3, 1, 10)}, "opens_at"),  # noqa: DTZ001 (that it has no offset is the case)
     ({"closes_at": datetime(2099, 3, 1, 10)}, "closes_at"),  # noqa: DTZ001
     ({"closes_at": NOW - HOUR}, "closes_at"), ({"closes_at": NOW - 2 * HOUR}, "closes_at"),
+    ({"opens_at": datetime(1999, 12, 31, 23, tzinfo=UTC), "closes_at": datetime(2000, 1, 1, 1, tzinfo=UTC)}, "opens_at"),
+    ({"opens_at": datetime(2100, 12, 31, 23, tzinfo=UTC), "closes_at": datetime(2101, 1, 1, 1, tzinfo=UTC)}, "closes_at"),
     ({"closes_at": NOW + 5 * HOUR + timedelta(seconds=1)}, "closes_at"),
     ({"duration_s": 3600}, "duration_s"),
     ({"problems": ()}, "problems"), ({"problems": tuple((n, 1) for n in range(1, 22))}, "problems"),
