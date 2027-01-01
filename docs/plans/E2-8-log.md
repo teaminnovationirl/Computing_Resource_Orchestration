@@ -148,3 +148,8 @@ Settled here:
 - Ruling: classes are named by their number, which the class's page shows, since two terms may hold classes of the same name. A number outside BIGINT is refused like an unknown one.
 - Ruling: a practice evaluation may leave its window out; a lab one may not.
 - Ruling: exit 2 for a file, an option or a rule that refuses it, 1 for the database. When the answer to a COMMIT is lost the script says what may have happened: a draft that nobody can join, or a publication that a second run leaves as it is.
+
+## After step 8, a hole in step 7 (found by the automatic security review of its commit, HIGH; adopted, fixed)
+
+- A rejudge's job has the student as its user, so the student could cancel it with POST /api/jobs/{id}/cancel and keep the marks that wrong cases gave. Test first, queued and running: 2 failed with 202. Now 403 for everybody but an administrator; the teacher has cancel_rejudge(). The student's own original Submit is as before.
+- For E4-8: a student's job list and job page show a rejudge as any job of theirs; before the results are released they must not show its verdict.

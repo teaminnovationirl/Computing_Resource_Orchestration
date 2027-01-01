@@ -10,10 +10,14 @@ from urllib.parse import urlencode
 
 import pytest
 
+from app.common.db import tx
 from app.common.errors import ApiError, IllegalTransition
-from app.common.types import SubmitResult
+from app.common.types import SubmitRequest, SubmitResult
+from app.e2_scheduling.service import insert_job
 from app.e4_monitoring import api
-from tests.e4.support import bearer, drive, make_account, multipart, session_for, store_job
+from app.e4_monitoring.state import JobState, set_actor
+from tests.e4.support import STORED_VECTOR, bearer, drive, make_account, multipart, session_for, store_job
+from tests.helpers import advance, make_evaluation, sit
 
 HEADERS = {"content-security-policy": api.CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer",
            "cache-control": "no-store"}  # the last on /api answers: lab PCs are shared (security review of E4-3)
@@ -34,6 +38,32 @@ def student(db) -> tuple[str, str]:
 def _submit(client, token: str):
     content_type, body = multipart([("workload_type", "code_run")], [("source", "a.py", b"print(1)\n")])
     return client.post("/api/jobs", content=body, headers={"Content-Type": content_type, **bearer(token)})
+
+
+def _judged_again(user_id: str, state: JobState) -> tuple[int, int]:
+    """A judged Submit of a sitting of user_id, and a rejudge of it in state, as rejudge() inserts one."""
+    evaluation = make_evaluation()
+    sitting = sit(evaluation, user_id)
+    with tx("E2") as t:
+        t.execute("INSERT INTO workload_types (type_code, default_need_class, max_time_limit_s) "
+                  "VALUES ('code_eval', 1, 300) ON CONFLICT DO NOTHING")
+        problem = t.execute("SELECT problem_id FROM evaluation_problems WHERE lab_session_id = %s", (evaluation,)).fetchone()
+        assert problem is not None
+        req = SubmitRequest("code_eval", STORED_VECTOR.cpu_millicores, STORED_VECTOR.ram_mib, 0, 5,
+                            problem_id=problem[0], sitting_id=sitting)
+        original, _ = insert_job(t, user_id, req, 1, "payloads/original", "c", evaluation)
+    advance(original, "completed", STORED_VECTOR)
+    with tx("E2") as t:
+        set_actor(t, "E2", "judged again")
+        again = t.execute(
+            "INSERT INTO jobs (user_id, type_code, lab_session_id, sitting_id, problem_id, rejudge_of, cpu_millicores, "
+            "ram_mib, time_limit_s, need_class, payload_path, language) SELECT user_id, type_code, lab_session_id, "
+            "sitting_id, problem_id, job_id, cpu_millicores, ram_mib, time_limit_s, 3, payload_path, language FROM jobs "
+            "WHERE job_id = %s RETURNING job_id", (original,)).fetchone()
+    assert again is not None
+    if state != "queued":
+        advance(again[0], state, STORED_VECTOR)
+    return original, again[0]
 
 
 @pytest.mark.parametrize(("path", "field"), [
@@ -169,6 +199,18 @@ def test_a_queued_cancel_is_202(client, db, student):
     reply = client.post(f"/api/jobs/{job}/cancel", headers=bearer(student[1]))
     assert reply.status_code == 202 and reply.json() == {"job_id": job, "state": "cancelled"}
     assert db.stubs.e2.calls[-1] == ("cancel_queued", (job, student[0]))
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_a_rejudge_is_not_its_students_to_cancel(client, db, staff, student, state):
+    """Catches a student who keeps the marks that wrong cases gave: a rejudge is the teacher's job, though the student is
+    its user, so only an administrator may cancel it here (the security review of E2-8's step 7)."""
+    original, again = _judged_again(student[0], state)
+    refused = client.post(f"/api/jobs/{again}/cancel", headers=bearer(student[1]))
+    assert refused.status_code == 403 and refused.json() == {"error": api.REJUDGE_STAYS}
+    assert not [c for c in db.stubs.e2.calls + db.stubs.e1.calls if c[0] in ("cancel_queued", "cancel")]
+    assert client.post(f"/api/jobs/{original}/cancel", headers=bearer(student[1])).json()["error"] == api.ALREADY_ENDED
+    assert client.post(f"/api/jobs/{again}/cancel", headers=bearer(staff)).status_code == 202
 
 
 def test_a_json_body_over_4_kib_is_413_before_it_is_parsed(app, staff):

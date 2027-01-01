@@ -63,6 +63,7 @@ BEING_ADMITTED: Final = "the job is being admitted: try again"
 ALREADY_ENDED: Final = "the job has already ended"
 CHANGED: Final = "the job changed state: try again"
 OWNER_OR_ADMINISTRATOR: Final = "only the job's owner or an administrator may cancel it"
+REJUDGE_STAYS: Final = "this job judges a Submit again for the teacher: you cannot cancel it"
 ALL_JOBS_STAFF_ONLY: Final = "only faculty and administrators list every job"
 QUEUE_BUSY: Final = "the queue is being read: try again"
 # Starlette's own refusals, by status: fixed texts, never its detail
@@ -137,7 +138,7 @@ _CASES: Final = ("SELECT r.attempt_id, r.case_no, r.verdict, r.time_ms FROM test
 _RUN: Final = ("SELECT j.user_id, j.type_code, j.state, a.attempt_no, a.started_at FROM jobs j LEFT JOIN LATERAL "
                "(SELECT attempt_no, started_at FROM attempts WHERE job_id = j.job_id ORDER BY attempt_no DESC LIMIT 1) a "
                "ON true WHERE j.job_id = %s")
-_OWNER_STATE: Final = "SELECT user_id, state FROM jobs WHERE job_id = %s"
+_OWNER_STATE: Final = "SELECT user_id, state, rejudge_of FROM jobs WHERE job_id = %s"
 _PROBLEM: Final = ("SELECT problem_id, title, time_limit_ms, memory_limit_mib, difficulty, visibility FROM problems "
                    "WHERE problem_id = %s")
 _TAGS: Final = "SELECT tag FROM problem_tags WHERE problem_id = %s ORDER BY tag"
@@ -686,7 +687,8 @@ def cancel_job(job_id: JobId, request: Request,
     e2.cancel_queued() (D-122: one being admitted 409, try again), with at most E2_CALLS_MAX such calls inside E2's
     lock at once, else 503; an allocated, running or released one, or one that moved on meanwhile, through
     e1.cancel(), which answers 409 with job_id until X-1 (D-212). E2's lock is never taken for a job E2 cannot
-    cancel (security review of E4-3)."""
+    cancel (security review of E4-3). A rejudge has the student as its user but is the teacher's, who stops it with
+    e2.cancel_rejudge(): 403 for the student, who would else keep the marks that wrong cases gave."""
     user = signed_in(caller)
     state = state_of(request)
     with tx("E4") as t:
@@ -695,6 +697,8 @@ def cancel_job(job_id: JobId, request: Request,
         raise ApiError(404, NOT_FOUND)
     if row[0] != user.user_id and user.role != "administrator":
         raise ApiError(403, OWNER_OR_ADMINISTRATOR)
+    if row[2] is not None and user.role != "administrator":
+        raise ApiError(403, REJUDGE_STAYS)
     limited = user.role not in STAFF
     if limited:
         state.cancel_rate.enter(user.user_id)
