@@ -55,6 +55,7 @@ from app.e1_execution.sandbox import SandboxError, SandboxRunner
 from app.e1_execution.service import E1Service
 from app.e3_allocation.capacity import CapacityError, load_docker
 from app.e2_scheduling.loop import AdmissionLoop
+from app.e2_scheduling.sweep import SittingSweep
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring.api import E4State
 from app.e4_monitoring.api import install as install_api
@@ -107,6 +108,7 @@ LOCK_LOOK_S: Final = 0.5
 WATCHDOG_STOP_S: Final = 5.0
 LOCK_CLOSE_S: Final = 5.0
 ADMISSION_STOP_S: Final = 5.0
+SITTINGS_STOP_S: Final = 5.0
 SWEEP_STOP_S: Final = 5.0
 RECOVERY_STOP_S: Final = 10.0
 E1_STOP_S: Final = 10.0
@@ -160,6 +162,7 @@ class Running:
     recovery: Recovery
     lock: InstanceLock
     admission: AdmissionLoop | None = None
+    sittings: SittingSweep | None = None
     sweep: LivenessSweep | None = None
     watchdog: Watchdog | None = None
 
@@ -541,8 +544,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Steps) -> None:
     """Plan 12.1's startup. Each step that leaves something running pushes its stop onto stack, so a failing step
-    undoes the steps done, in reverse, and the server's stop runs them in plan 12.1's order: the watchdog, admission, the
-    sweep, recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
+    undoes the steps done, in reverse, and the server's stop runs them in plan 12.1's order: the watchdog, admission, E2's
+    sweep and E4's, recovery, E1, the hub, the liveness pool, the instance lock, the main pool, then the DATA_DIR lock."""
     cfg, clock = seams.config, seams.clock
     steps = _Steps()
     started, counted = _REAL.monotonic(), troubles()  # what fails from here on is the watchdog's, though it starts last
@@ -618,12 +621,14 @@ async def _start(app: FastAPI, seams: _Seams, stack: AsyncExitStack, stops: _Ste
             stack.push_async_callback(_stop_loops, stops, running)
             running.admission = AdmissionLoop(e2, clock, cfg)
             running.admission.start()
+            running.sittings = SittingSweep(e2, clock)
+            running.sittings.start()
             running.sweep = LivenessSweep(liveness, clock, cfg, on_lost=recovery.on_lost,
                                           on_pass=RecoveryPass(recovery, liveness).start, grace_s=GRACE_S)
             running.sweep.start()
         with steps.step("watchdog"):  # last: what it watches runs by now
-            watchdog = running.watchdog = _watchdog(app, running, running.admission, running.sweep, cfg, clock,
-                                                     counted)
+            watchdog = running.watchdog = _watchdog(app, running, running.admission, running.sittings, running.sweep,
+                                                     cfg, clock, counted)
             stack.push_async_callback(_stop_watchdog, stops, hub, watchdog)
             watchdog.start()
             hub.watch(watchdog.last_look)
@@ -687,8 +692,8 @@ def _capacity(info: dict[str, Any], cfg: Config) -> None:
         raise StartRefused("capacity_refused", str(exc)) from None
 
 
-def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: LivenessSweep, cfg: Config,
-              clock: Clock, counted: Troubles) -> Watchdog:
+def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sittings: SittingSweep, sweep: LivenessSweep,
+              cfg: Config, clock: Clock, counted: Troubles) -> Watchdog:
     """The watchdog and its two probes, on what the start has built; counted is what db.py had counted before it. Called on
     the event loop, whose own limiter of request threads it needs."""
     e1, hub, lock = running.e1, running.hub, running.lock
@@ -714,8 +719,8 @@ def _watchdog(app: FastAPI, running: Running, admission: AdmissionLoop, sweep: L
                     None if edge is None else edge.places.busiest())
 
     probes = (Probe("disk", disk, clock), Probe("database", ahead, clock))
-    parts = Parts(admission=admission, sweep=sweep, recovery=running.recovery, uploads=state.uploads,
-                  state=running.e2.admission_state, running=lambda: len(e1.supervised()), faults=e1.faults,
+    parts = Parts(admission=admission, sittings=sittings, sweep=sweep, recovery=running.recovery,
+                  uploads=state.uploads, state=running.e2.admission_state, running=lambda: len(e1.supervised()), faults=e1.faults,
                   disk=probes[0], database=probes[1], lock_lost=lambda: lock.lost,
                   post=asyncio.get_running_loop().call_soon_threadsafe, seen=seen, counted=counted)
     return Watchdog(checks_of(parts), clock, hub.publish, probes)
@@ -749,10 +754,12 @@ async def _stop_async(stops: _Steps, name: str, stop: Callable[[], Awaitable[obj
 
 
 async def _stop_loops(stops: _Steps, running: Running) -> None:
-    """Admission first, so nothing more is dispatched; then the sweep; each only if its thread started."""
-    admission, sweep = running.admission, running.sweep
+    """Admission first, so nothing more is dispatched; then E2's sweep and E4's; each only if its thread started."""
+    admission, sittings, sweep = running.admission, running.sittings, running.sweep
     if admission is not None and admission.ident is not None:
         await _stop(stops, "admission", lambda: admission.stop(ADMISSION_STOP_S))
+    if sittings is not None and sittings.ident is not None:
+        await _stop(stops, "sittings", lambda: sittings.stop(SITTINGS_STOP_S))
     if sweep is not None and sweep.ident is not None:
         await _stop(stops, "sweep", lambda: sweep.stop(SWEEP_STOP_S))
 

@@ -27,6 +27,7 @@ from app.config import Config
 from app.e1_execution.fake_runner import FakeRunner
 from app.e1_execution.service import E1Service
 from app.e2_scheduling.loop import AdmissionLoop
+from app.e2_scheduling.sweep import SittingSweep
 from app.e2_scheduling.service import E2Service
 from app.e4_monitoring import recovery as recovery_module
 from app.e4_monitoring.hub import Hub
@@ -44,7 +45,7 @@ STARTED = ["data_dir", "data_dir_lock", "logging", "python", "open_files", "pool
            "liveness", "engines", "hub", "reconcile", "sandboxes", "rebuild", "loops", "watchdog"]
 # On docker the capacity is set from docker info after the sandboxes step (E1-3's design 13).
 STARTED_DOCKER = [*STARTED[:STARTED.index("rebuild")], "capacity", *STARTED[STARTED.index("rebuild"):]]
-STOPPED = ["watchdog", "admission", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
+STOPPED = ["watchdog", "admission", "sittings", "sweep", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
            "data_dir_lock"]
 
 Serve = Callable[..., Served]
@@ -301,7 +302,8 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     monkeypatch.setattr(main_module, "reconcile", held_reconcile)
     for name, owner, attribute in (("hub", Hub, "start"), ("sandboxes", E1Service, "remove_leftovers"),
                                    ("rebuild", E2Service, "rebuild"), ("admission", AdmissionLoop, "start"),
-                                   ("sweep", LivenessSweep, "start"), ("watchdog", Watchdog, "start")):
+                                   ("sittings", SittingSweep, "start"), ("sweep", LivenessSweep, "start"),
+                                   ("watchdog", Watchdog, "start")):
         monkeypatch.setattr(owner, attribute, record(name, getattr(owner, attribute)))
     port = free_port()
     served = serve(start=False, port=port)
@@ -313,7 +315,7 @@ def test_the_start_order_with_the_port_closed_until_it_ends(serve: Serve, sysdb:
     wait_for(lambda: served.server.started, 60, "the end of the startup")
     socket.create_connection(("127.0.0.1", port), timeout=10).close()
     assert calls == ["pool", "schema", "instance_lock", "liveness_pool", "install", "hub", "reconcile", "sandboxes",
-                     "rebuild", "admission", "sweep", "watchdog"]
+                     "rebuild", "admission", "sittings", "sweep", "watchdog"]
     [started] = logged(server_log(data_dir), "server_started")
     assert list(started["steps"]) == STARTED
     unchecked = logged(server_log(data_dir), "data_dir_owner_unchecked")
@@ -334,8 +336,8 @@ def test_a_failed_step_is_undone_in_reverse(serve: Serve, sysdb: SysDb, data_dir
         served.start()
     [failed] = logged(server_log(data_dir), "start_failed")
     assert failed["step"] == "loops" and "the sweep cannot start" in failed["error"]
-    assert undone(data_dir) == ["admission", "recovery", "e1", "hub", "liveness_pool", "instance_lock", "pool",
-                                "data_dir_lock"]
+    assert undone(data_dir) == ["admission", "sittings", "recovery", "e1", "hub", "liveness_pool", "instance_lock",
+                                "pool", "data_dir_lock"]
     running = served.running
     assert running.admission is not None and not running.admission.is_alive()
     assert running.recovery.kept() == {} and not running.recovery.submit_pass(lambda: None)  # closed

@@ -93,6 +93,12 @@ ACTIVE_JOBS: Final = ("SELECT job_id, type_code, state, payload_path FROM jobs W
                       "AND rejudge_of IS NULL")
 REPLACED: Final = "replaced by a Submit"  # the cancel reason of a Run a Submit replaces (D-186)
 _STATE: Final = "SELECT state FROM jobs WHERE job_id = %s"
+ENDED: Final = "its sitting has ended"  # the cancel reason of a Run that nobody reads any more (E2-8)
+ENDED_RUNS_BATCH: Final = 50
+# Never a Submit: one that arrived in time counts (D-209)
+_ENDED_RUNS: Final = (
+    "SELECT j.job_id, j.type_code, j.payload_path FROM jobs j JOIN sittings s USING (sitting_id) "
+    "WHERE j.state = 'queued' AND j.type_code = 'code_run' AND s.ended_at IS NOT NULL ORDER BY j.job_id LIMIT %s FOR UPDATE OF j")
 _LOCK_STATE: Final = "SELECT state, type_code, payload_path FROM jobs WHERE job_id = %s FOR UPDATE"
 _LOCK_JOB: Final = ("SELECT state, retry_count, user_id, need_class, submitted_at, cpu_millicores, ram_mib, vram_mib, "
                     "type_code, payload_path FROM jobs WHERE job_id = %s FOR UPDATE")
@@ -226,6 +232,7 @@ class E2Service(Sittings, Controls):
         self._receipts = Receipts(self._clock)  # of a sitting's Submits that were turned away (D-209)
         # Set by capacity_changed() and after a submit's COMMIT; the admission loop waits on it (D-75).
         self.wake = threading.Event()
+        self.sitting_ended = threading.Event()  # SittingSweep waits on it (E2-8)
         self._paused = False  # pause_admission() and resume_admission() set and clear it under the lock
         self._pause_reason: str | None = None
         # The job whose admit or allocate() raised: admitted, perhaps not, or perhaps allocated with the
@@ -455,6 +462,19 @@ class E2Service(Sittings, Controls):
             line.update(retrying(partial(self._cancel_once, job_id, by, line)))
         self._drain_drops()
         return line["outcome"] == "cancelled"
+
+    def cancel_ended_runs(self) -> int:
+        """SittingSweep's: the queued Runs of every sitting that has ended leave the queue, whoever ended it, ENDED_RUNS_BATCH
+        a transaction; between two of them others get E2's lock. How many."""
+        total = 0
+        while True:
+            with self._holding("ended_runs_cancelled") as line:
+                line.update(retrying(partial(self._cancel_ended_once, line)))
+            self._drain_drops()
+            cancelled = cast(int, line["cancelled"])
+            total += cancelled
+            if cancelled < ENDED_RUNS_BATCH:
+                return total
 
     def pause_admission(self, reason: str) -> None:
         """Message 11: stop admitting (FR-04: while the host is unhealthy, or by an administrator). Once this
@@ -717,6 +737,18 @@ class E2Service(Sittings, Controls):
             t.after_commit(self.wake.set)  # the head may have been what blocked the queue
             line[_REACHED] = True  # the body is done: what fails from here on is COMMIT itself
         return {"outcome": "cancelled", "state": "queued"}
+
+    def _cancel_ended_once(self, line: dict[str, object]) -> dict[str, object]:
+        """One tx("E2") of cancel_ended_runs()."""
+        line[_REACHED] = False
+        with tx("E2") as t:
+            runs = t.execute(_ENDED_RUNS, (ENDED_RUNS_BATCH,)).fetchall()
+            for job_id, type_code, payload_path in runs:
+                self._cancel_in(t, job_id, ENDED, type_code, payload_path)
+            if runs:
+                t.after_commit(self.wake.set)  # the head may have been what blocked the queue
+            line[_REACHED] = True  # the body is done: what fails from here on is COMMIT itself
+        return {"outcome": "cancelled", "cancelled": len(runs)}
 
     def _cancel_in(self, t: Tx, job_id: int, reason: str, type_code: str, payload_path: str) -> None:
         """Move a queued job to cancelled in the caller's tx("E2"), under E2's lock. After COMMIT, in this order:

@@ -22,7 +22,7 @@ from app.common.errors import ApiError
 from app.common.types import Extended, Sitting, User
 from app.e2_scheduling import E2Service, controls
 from app.e2_scheduling.evaluations import NewEvaluation, create
-from tests.helpers import (PASSWORD_HASH, TempDb, assert_invariants, logged, login_of, lose_commit_ack, make_evaluation,
+from tests.helpers import (TempDb, assert_invariants, crowd, later, logged, login_of, lose_commit_ack, make_evaluation,
                            make_problem, make_user, sit, time_passes, wait_until_waiting)
 
 TEACHER, PRACTICE = "FAC001", 8  # db/demo.sql's
@@ -81,13 +81,6 @@ class Exam:
     writer: str = ""
     writing: int = 0
     done: int = 0
-
-
-def later(db: TempDb, evaluation: int, seconds: float) -> None:
-    """seconds pass while the server is up and looks at its exams."""
-    time_passes(db, evaluation, seconds)
-    with psycopg.connect(db.owner_url) as conn:
-        conn.execute("UPDATE lab_sessions SET served_until = clock_timestamp() WHERE lab_session_id = %s", (evaluation,))
 
 
 STATES: Final = ("draft", "before", "open", "over", "ended now", "cases out", "cancelled")
@@ -651,17 +644,6 @@ def test_a_late_repeat_does_not_lock_again(e2: E2Service, seeded: TempDb):
 
 
 # ---- cost ----------------------------------------------------------------------------------------------------------------
-
-def crowd(db: TempDb, count: int) -> int:
-    """An exam in its last hour with count students who write."""
-    evaluation = make_evaluation(opens_s=-3600, closes_s=3600)
-    with psycopg.connect(db.owner_url) as conn:
-        conn.execute("INSERT INTO users (user_id, role, password_hash) SELECT format('crowd_%%s_%%s', %s::bigint, n), "
-                     "'student', %s FROM generate_series(1, %s) n", (evaluation, PASSWORD_HASH, count))
-        conn.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT %s, 'exam', user_id FROM users "
-                     "WHERE user_id LIKE format('crowd\\_%%s\\_%%%%', %s::bigint)", (evaluation, evaluation))
-    return evaluation
-
 
 def test_500_sittings_cost_as_many_statements_as_one(e2: E2Service, seeded: TempDb, monkeypatch: pytest.MonkeyPatch):
     """The hostile input budget (D-156): one transaction holds the evaluation's row, so its length must not grow by a round

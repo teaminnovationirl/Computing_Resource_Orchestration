@@ -610,6 +610,7 @@ class World:
         self.clock = clock
         self.began = clock.monotonic()
         self.admission, self.sweep, self.recovery, self.uploads = Loop(), Loop(), Repair(), Uploads()
+        self.sittings = Loop()
         self.sweep.calm = self.began
         self.state = AdmissionState(False, None, "fcfs", None, None, 0.3)
         self.programs = 0
@@ -647,8 +648,8 @@ class World:
             self.posted.pop(0)()
 
     def parts(self) -> Parts:
-        return Parts(admission=self.admission, sweep=self.sweep, recovery=self.recovery, uploads=self.uploads,
-                     state=lambda: self.state, running=lambda: self.programs, faults=lambda: self.faults,
+        return Parts(admission=self.admission, sittings=self.sittings, sweep=self.sweep, recovery=self.recovery,
+                     uploads=self.uploads, state=lambda: self.state, running=lambda: self.programs, faults=lambda: self.faults,
                      disk=self.disk, database=self.database, lock_lost=lambda: self.lock_lost, post=self.post,
                      seen=lambda: self.seen, troubles=lambda: self.troubles, unwritten=lambda: self.unwritten,
                      not_rotated=lambda: self.not_rotated)
@@ -745,6 +746,11 @@ ROWS: dict[str, Row] = {
     "uploads_full": Row(
         lambda w, t: setattr(w.uploads, "free", 0 if t % 14 else 1), lambda w, t: setattr(w.uploads, "free", 0), 15,
         Found("uploads_full", "all 16 for 15 s")),
+    "sitting_sweep_died": Row(
+        _nothing, lambda w, t: setattr(w.sittings, "alive", False), 0, Found("sitting_sweep_died")),
+    "sitting_sweep_failing": Row(
+        _database_restarts(lambda w: w.sittings), _comes_and_goes(lambda w: w.sittings), 60,
+        Found("sitting_sweep_failing", "for 60 s")),
     "liveness_sweep_died": Row(
         _nothing, lambda w, t: setattr(w.sweep, "alive", False), 0, Found("liveness_sweep_died")),
     "sweep_failing": Row(
@@ -903,7 +909,7 @@ def _healed(w: World, _t: int) -> None:
     w.recovery.recover = None
     w.e2(queued=0, paused=False, reason=None, in_doubt=None)
     w.loop(busy=3, waiting=0)
-    for loop in (w.admission, w.sweep):
+    for loop in (w.admission, w.sittings, w.sweep):
         loop.turn(w.clock.monotonic(), False)
 
 
@@ -911,6 +917,7 @@ SLOW = {kind: ROWS[kind].past for kind in (
     "admission_in_doubt", "admission_paused", "queue_standing", "uploads_full", "sweep_silent", "recovery_pass_silent",
     "recover_stuck", "clocks_apart", "disk_silent", "database_unreachable", "hub_ticker_silent", "requests_waiting")} | {
     "admission_cycle_failed": lambda w, t: w.admission.turn(w.clock.monotonic(), True),
+    "sitting_sweep_failing": lambda w, t: w.sittings.turn(w.clock.monotonic(), True),
     "sweep_failing": lambda w, t: w.sweep.turn(w.clock.monotonic(), True)}
 
 
@@ -1117,7 +1124,7 @@ def _wired(clock: FakeClock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **
 
     async def wire() -> None:
         loops: Any = Loop()
-        main_module._watchdog(app, running, loops, loops, replace(Config(), data_dir=tmp_path), clock,
+        main_module._watchdog(app, running, loops, loops, loops, replace(Config(), data_dir=tmp_path), clock,
                               Troubles(0, "", 0, ""))
 
     asyncio.run(wire())

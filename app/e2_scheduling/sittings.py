@@ -9,6 +9,7 @@ E2's lock. The queued Runs of a sitting that has ended are SittingSweep's.
 from __future__ import annotations
 
 import ipaddress
+import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import partial
@@ -76,6 +77,7 @@ class _Row(NamedTuple):
 
 class Sittings:
     """The sittings' part of E2Port. ApiError 404 for an unknown id; each call refuses to run inside a transaction."""
+    sitting_ended: threading.Event  # wakes SittingSweep, which takes the queued Runs; E2Service makes it
 
     def join(self, user: User, lab_session_id: int, token_hash: str, client_ip: str) -> Sitting:
         """user's sitting of a lab evaluation, bound to the login token_hash. The same login gets the same sitting again, and
@@ -97,7 +99,7 @@ class Sittings:
         """Ended now, by its student or, when by is anybody else, by staff; one whose time was up ended at its deadline. A
         repeat changes nothing and gets the same answer."""
         assert_outside_tx("e2.end_sitting")
-        return retrying(partial(_end_now, sitting_id, by))
+        return retrying(partial(_end_now, sitting_id, by, self.sitting_ended.set))
 
     def bind(self, sitting_id: int, token_hash: str) -> bool:
         """Whether the login token_hash may go on with the sitting: it is the bound one, or becomes it because no login is
@@ -224,11 +226,12 @@ def _answer(t: Tx, sitting_id: int) -> Sitting:
     return Sitting(*row)
 
 
-def _end_now(sitting_id: int, by: str) -> Sitting:
+def _end_now(sitting_id: int, by: str, ended: Callable[[], None]) -> Sitting:
     with tx("E2") as t:
         row = _this(t, sitting_id)
         if not row.ended:
             _end(t, row, "student" if by == row.user_id else "faculty", by)
+            t.after_commit(ended)
         return _answer(t, sitting_id)
 
 

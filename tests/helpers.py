@@ -219,6 +219,24 @@ def time_passes(db: TempDb, lab_session_id: int, seconds: float) -> None:
                          (Jsonb(_moved_back(detail, timedelta(seconds=seconds))), event_id))
 
 
+def later(db: TempDb, evaluation: int, seconds: float) -> None:
+    """seconds pass while the server is up and looks at its exams."""
+    time_passes(db, evaluation, seconds)
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("UPDATE lab_sessions SET served_until = clock_timestamp() WHERE lab_session_id = %s", (evaluation,))
+
+
+def crowd(db: TempDb, count: int, kind: str = "exam") -> int:
+    """An evaluation in its last hour with count new students who write."""
+    evaluation = make_evaluation(kind, opens_s=-3600, closes_s=3600)
+    with psycopg.connect(db.owner_url) as conn:
+        conn.execute("INSERT INTO users (user_id, role, password_hash) SELECT format('crowd_%%s_%%s', %s::bigint, n), "
+                     "'student', %s FROM generate_series(1, %s) n", (evaluation, PASSWORD_HASH, count))
+        conn.execute("INSERT INTO sittings (lab_session_id, kind, user_id) SELECT %s, %s, user_id FROM users "
+                     "WHERE user_id LIKE format('crowd\\_%%s\\_%%%%', %s::bigint)", (evaluation, kind, evaluation))
+    return evaluation
+
+
 def _moved_back(detail: Any, by: timedelta) -> Any:
     """An event's detail with every moment in it by earlier: when the server was gone, when End now came."""
     if isinstance(detail, dict):

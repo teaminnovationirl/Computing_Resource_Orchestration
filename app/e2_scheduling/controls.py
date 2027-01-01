@@ -12,6 +12,7 @@ hold the same rules against everybody else.
 from __future__ import annotations
 
 import math
+import threading
 import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -126,6 +127,7 @@ class _Row(NamedTuple):
 
 class Controls:
     """The controls' part of E2Port: what each may refuse is said there, and here what it does beyond its name."""
+    sitting_ended: threading.Event  # wakes SittingSweep; E2Service makes it
 
     def extend(self, lab_session_id: int, seconds: int, by: str, request_id: UUID, user_id: str | None = None) -> Extended:
         """The end, and the deadline of everybody who writes, seconds later or, below 0, earlier; or one student's alone. Who
@@ -143,7 +145,7 @@ class Controls:
 
     def end_now(self, lab_session_id: int, by: str, request_id: UUID) -> int:
         """Nobody writes any more, and nobody joins. How many sittings it ended."""
-        return _run("end_now", partial(_end_now, lab_session_id, by, request_id))
+        return _run("end_now", partial(_end_now, lab_session_id, by, request_id, self.sitting_ended.set))
 
     def undo_end_now(self, lab_session_id: int, by: str, request_id: UUID) -> Extended:
         """Whoever End now cut off writes again, with the time they had left then, a minute at least."""
@@ -233,7 +235,7 @@ def _note_outage(t: Tx, it: Evaluation, since: datetime, until: datetime) -> Eva
     record(t, it.lab_session_id, "server_down", None, **gap)
     t.after_commit(partial(log.error, "evaluation_downtime", engine="E2", lab_session_id=it.lab_session_id,
                            down_from=_iso(since), down_to=_iso(until)))
-    _push(t, it, "server_down")
+    tell_all(t, it, "server_down")
     _alert("evaluation_downtime", t, f"evaluation {it.lab_session_id}: {math.ceil((until - since) / timedelta(minutes=1))} "
                                      "min of its time")
     return it._replace(down_from=it.down_from or since, down_to=until)
@@ -337,7 +339,7 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat()
 
 
-def _push(t: Tx, it: Evaluation, kind: str) -> None:
+def tell_all(t: Tx, it: Evaluation, kind: str) -> None:
     """To everybody in the evaluation, after the COMMIT; the pages then read it again."""
     t.after_commit(partial(push, {"type": "evaluation", "lab_session_id": it.lab_session_id, "kind": kind,
                                   "at": it.now.isoformat()}))
@@ -365,7 +367,7 @@ def _extend(lab_session_id: int, seconds: int, by: str, request_id: UUID, user_i
             counts = _write_on(t, it, _sittings(t, it, "deadline"), partial(_moved, it, seconds), "extend", by)
             answered = seconds > 0
             t.execute(_END, (closes_at, None if answered else it.down_from, None if answered else it.down_to, lab_session_id))
-            _push(t, it, "extend")
+            tell_all(t, it, "extend")
         else:
             closes_at = it.closes_at
             counts = _extend_one(t, it, sitting_id, seconds, by)
@@ -441,7 +443,7 @@ def _give_time_back(lab_session_id: int, by: str, request_id: UUID) -> Extended:
         counts = _write_on(t, it, _sittings(t, it, "deadline"), lambda row: given(row.deadline), "give_time_back", by)
         closes_at = given(it.closes_at) or it.closes_at
         t.execute(_END, (closes_at, None, None, lab_session_id))
-        _push(t, it, "give_time_back")
+        tell_all(t, it, "give_time_back")
         answer = Extended(closes_at, *counts)
         _did(t, it, "give_time_back", by, request_id, {}, _as_json(answer))
         return answer
@@ -503,7 +505,7 @@ def _extended(answer: dict[str, Any]) -> Extended:
 
 # ---- End now and its undo --------------------------------------------------------------------------------------------------
 
-def _end_now(lab_session_id: int, by: str, request_id: UUID) -> int:
+def _end_now(lab_session_id: int, by: str, request_id: UUID, ended: Callable[[], None]) -> int:
     with tx("E2") as t:
         it = settle(t, lab_session_id)
         _only_lab(it)
@@ -521,8 +523,9 @@ def _end_now(lab_session_id: int, by: str, request_id: UUID) -> int:
         t.execute(_END, (min(it.closes_at, it.now), it.down_from, it.down_to, lab_session_id))
         _did(t, it, "end_now", by, request_id, {},
              {"ended": len(writing), "closes_at": _iso(it.closes_at), "at": _iso(it.now)})
-        _push(t, it, "end_now")
+        tell_all(t, it, "end_now")
         if writing:
+            t.after_commit(ended)
             t.after_commit(partial(close_sockets, [row.user_id for row in writing]))
         _alert("evaluation_ended_now", t, f"evaluation {lab_session_id} by {by}, {len(writing)} sittings")
         return len(writing)
@@ -555,7 +558,7 @@ def _undo_end_now(lab_session_id: int, by: str, request_id: UUID) -> Extended:
                            lambda row: None if row.reason is None else resumed(row.deadline), "undo_end_now", by)
         closes_at = resumed(was) if was > at else was  # else only students with more time were still writing
         t.execute(_END, (closes_at, it.down_from, it.down_to, lab_session_id))
-        _push(t, it, "undo_end_now")
+        tell_all(t, it, "undo_end_now")
         answer = Extended(closes_at, *counts)
         _did(t, it, "undo_end_now", by, request_id, {}, _as_json(answer))
         return answer
@@ -577,7 +580,7 @@ def _reschedule(lab_session_id: int, opens_at: datetime, closes_at: datetime, by
             raise ApiError(400, "has passed already", "closes_at")
         t.execute(_MOVE_WINDOW, (opens_at, closes_at, lab_session_id))
         _did(t, it, "reschedule", by, request_id, asked, {})
-        _push(t, it, "reschedule")
+        tell_all(t, it, "reschedule")
 
 
 def _cancel(lab_session_id: int, by: str, request_id: UUID) -> None:
@@ -590,7 +593,7 @@ def _cancel(lab_session_id: int, by: str, request_id: UUID) -> None:
         _nobody_sat(t, it)
         t.execute(_CANCEL, (lab_session_id,))
         _did(t, it, "cancel", by, request_id, {}, {})
-        _push(t, it, "cancel")
+        tell_all(t, it, "cancel")
 
 
 # ---- one sitting -----------------------------------------------------------------------------------------------------------
@@ -655,7 +658,7 @@ def _announce(lab_session_id: int, text: str, by: str, request_id: UUID) -> None
         if row is None or row[0] >= ANNOUNCEMENTS_MAX:
             raise ApiError(409, f"has {ANNOUNCEMENTS_MAX} announcements already, the most there can be")
         _did(t, it, "announce", by, request_id, asked, {})
-        _push(t, it, "announce")
+        tell_all(t, it, "announce")
 
 
 def _release(lab_session_id: int, results: bool | None, cases: bool, by: str, request_id: UUID) -> None:
@@ -672,12 +675,12 @@ def _release(lab_session_id: int, results: bool | None, cases: bool, by: str, re
             if cases:  # two things, and the request's id goes with the one that is final
                 record(t, lab_session_id, "results_released" if results else "results_held", by)
         if cases:
-            _release_cases(t, it)
+            release_cases(t, it)
         _did(t, it, kind, by, request_id, asked, {})
-        _push(t, it, "release")
+        tell_all(t, it, "release")
 
 
-def _release_cases(t: Tx, it: Evaluation) -> None:
+def release_cases(t: Tx, it: Evaluation) -> None:
     """For good: nothing opens a sitting afterwards (EV004), and the window is closed for whoever has not come."""
     if it.cases_out:
         raise ApiError(409, "its hidden cases are out already")

@@ -81,6 +81,13 @@ WORDS: Final[dict[str, Words]] = {
     "uploads_full": Words(
         "All places for sending programs are taken, so others cannot send theirs.",
         "It is usually over in seconds. If it holds, look for an alert that names an address.", True),
+    "sitting_sweep_died": Words(
+        "Evaluations are no longer looked after: a sitting whose time is up stays open, and hidden cases do not come out.",
+        "Restart the server program. Nobody loses time: a Submit after the deadline is refused all the same.", True),
+    "sitting_sweep_failing": Words(
+        "Ending the sittings whose time is up keeps failing.",
+        "If the database alert is here too, start the database. Otherwise restart the server program and keep "
+        "server.log.", True),
     "liveness_sweep_died": _SWEEP,
     "sweep_silent": _SWEEP,
     "sweep_failing": Words(

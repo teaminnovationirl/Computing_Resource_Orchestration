@@ -109,3 +109,18 @@ Settled here:
 - Ruling: what EV004 or EV005 still refuses inside a control is a 409 in the trigger's words, never a 500.
 - Done early from step 6: the words of evaluation_downtime, evaluation_ended_now and evaluation_extended, since test_alerts.py asks for the words of every kind that is raised.
 - For E4-8: the pages of reopened students learn it by the sitting event; their sockets close only at the hub's own check of the login, up to 60 s later. move() frees the sitting, so end the student's logins before it. Evaluation ids in a path: 404 for an unknown one comes from E2, whose evaluation it is from E4.
+
+## Step 6, SittingSweep
+
+- Tests first: tests/e2/test_sitting_sweep.py (20 tests) and two rows of test_watchdog.py, red for want of sweep.py. Then app/e2_scheduling/sweep.py, E2Service.cancel_ended_runs() and sitting_ended, the thread in app/main.py (after the admission loop, before E4's sweep, at the start and at the stop), two checks in app/watchdog.py and their words. 118 passed and 10 failed at the first run, all ten wrong in the tests: a miscounted tick, a comparison of times that the test had moved, and a call without the new argument.
+- **Planted bugs, both caught, each put back byte for byte:** the 15 minutes run on the database's clock from closes_at: 8 failed. The sweep cancels only the Runs of sittings whose time it ended itself: 4 failed.
+- Found while writing it: a stop that came between the loop's look at its flag and the clearing of its wake-up would have waited 30 s for the next tick, 25 s past the stop's own limit. The wake-up is cleared first now, and a test holds it.
+- Adapted: later() and crowd() moved from test_controls.py to tests/helpers.py. test_startup.py: the order of the start and the stop has "sittings" (the rule itself changed); test_watchdog.py's _watchdog() gets one more loop. No other assertion changed.
+- Runs: test_sitting_sweep.py and test_watchdog.py 128 passed (34 s); test_sittings.py, test_controls.py, test_alerts.py, test_startup.py and test_watchdog_system.py 169 passed, 1 skipped (130 s). ruff 0, pyright 0.
+
+Settled here:
+- Ruling: a tick whose read fails, and an evaluation whose own transaction fails, begin the 15 minutes again, as a restart does: the plan says 15 minutes in which the server was up. One evaluation that fails holds up no other.
+- Ruling: an exam counts as over once its window has passed, somebody sat it and nobody can write, and while no outage waits for an answer. Before the cases come out all of that is asked again under the evaluation's lock.
+- Ruling: end_sitting() and End now wake the sweep, if they ended something. A practice sitting that a join or an extension ends waits for the next tick, 30 s at most: 500 joins in a minute would else be 500 ticks.
+- Ruling: the sweep's one read also says whether expired practice sittings or queued Runs of ended sittings exist, so a tick with nothing to do is one statement and never takes E2's lock.
+- Ruling: the event of cases that come out by themselves is cases_released without an actor, and the line in server.log cases_released.
